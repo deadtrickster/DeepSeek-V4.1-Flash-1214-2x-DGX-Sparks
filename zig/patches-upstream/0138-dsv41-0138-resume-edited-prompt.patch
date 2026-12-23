@@ -1,7 +1,7 @@
 From ea5628291b209860bb90477d8052715ca1f98d37 Mon Sep 17 00:00:00 2001
 From: hackenschere <118071223+hackenschere@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 14:24:01 +0100
-Subject: [PATCH] dsv41: 0136 an edited prompt resumes where it changed, not at
+Subject: [PATCH] dsv41: 0138 an edited prompt resumes where it changed, not at
  row 0
 
 A saved state holds a prompt's end only, so a prompt that parts from it
