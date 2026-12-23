@@ -53,6 +53,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # SESSION_SLOTS=1
 # SESSION_DISK=1                 # 0: RAM-only sessions (leaves TF_DSV41_SESSION_DISK unset and skips /sessions mount; default 1 writes unencrypted token IDs under /sessions that persist across ./stop.sh)
 # SESSION_RESIDENT_GIB=          # optional cap in GiB on idle KV sessions (unset: unlimited, 0: none idle)
+# SESSION_REWIND=1               # an edited or shortened chat resumes where it changed (0: read again from an older state or the start)
 # SESSION_MARKS=1    # 0090 opt-in (default 0): optional extra system-prefix and long-prompt rewind snapshots
 
 # Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).

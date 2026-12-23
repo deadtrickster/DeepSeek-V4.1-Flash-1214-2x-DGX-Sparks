@@ -138,6 +138,9 @@ SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
 SESSION_MARKS="${SESSION_MARKS:-0}"
 # 0136: save a turn's end with the reply, so the next turn resumes past it (1 = on, 0 = prompt snapshots only)
 SESSION_KEEP_REPLY="${SESSION_KEEP_REPLY:-1}"
+# 0136: a prompt that changed in the middle (edited, shortened or forked chat) resumes at the page where it parts from a
+# saved state, after 2,672 rows of encoder work; 0 = such a prompt is read from an older state or from the start
+SESSION_REWIND="${SESSION_REWIND:-1}"
 # NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
 SESSION_DISK="${SESSION_DISK:-1}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
@@ -459,6 +462,7 @@ dsv41_engine_env() {
     "TF_DSV41_SESSION_RAM_MIB=$SESSION_RAM_MIB"
     "TF_DSV41_SESSION_MARKS=$SESSION_MARKS"
     "TF_DSV41_SESSION_KEEP_REPLY=$SESSION_KEEP_REPLY"
+    "TF_DSV41_SESSION_REWIND=$SESSION_REWIND"
     "TF_DSV41_PREFILL_PIECES=$PREFILL_PIECES"
     "TF_DSV41_PREFILL_DECODE_ROWS=$PREFILL_DECODE_ROWS"
     "TF_SSE_PACE=$SSE_PACE"
