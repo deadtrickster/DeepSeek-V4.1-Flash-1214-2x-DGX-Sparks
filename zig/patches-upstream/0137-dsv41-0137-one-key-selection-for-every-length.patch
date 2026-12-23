@@ -1,0 +1,746 @@
+From 643e8b4360ef5b73849f1b5c4ac5f606e2089748 Mon Sep 17 00:00:00 2001
+From: hackenschere <118071223+hackenschere@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:48:01 +0100
+Subject: [PATCH] dsv41: 0137 one key selection for every length in bounded
+ writing rounds
+
+While chats are written, layers 2, 8, 14 and 20 pick 512 keys per row
+from the whole context. topk_b_kernel does this with eight programs a row,
+but keeps the scores in shared memory and ends at 184,320 keys. Longer
+contexts fell back to _dtopk_b (one program a row) or, above 64 MiB of
+working memory, to blocked() with 8-byte sort keys. topk_wide_kernel is
+the same selection without the stored scores: it reads them again in each
+pass, so its length is not limited. Same keys, order and counts. Used only
+with TF_DSV41_INDEX_BOUND=1; prompt reading is unchanged.
+---
+ zig/kernels/cuda/deepseek_v41/topk_b.cu       | 149 +++++++++++
+ zig/src/core/contract/dsv41_1214_records.zig  |   1 +
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ zig/src/families/deepseek_v41/block_index.zig |  70 +++++-
+ .../deepseek_v41/catalog_geometry.zig         |   1 +
+ zig/src/families/deepseek_v41/kernels_ops.zig |  15 +-
+ .../families/deepseek_v41/kernels_shapes.zig  |   2 +
+ .../deepseek_v41/launch_bounds_test.zig       |  57 ++++-
+ zig/src/families/deepseek_v41/rowmode.zig     |   9 +-
+ zig/src/families/deepseek_v41/rows_test.zig   | 234 ++++++++++++++++++
+ 10 files changed, 527 insertions(+), 13 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/topk_b.cu b/zig/kernels/cuda/deepseek_v41/topk_b.cu
+index 8f2d30d8..c8b8c94c 100644
+--- a/zig/kernels/cuda/deepseek_v41/topk_b.cu
++++ b/zig/kernels/cuda/deepseek_v41/topk_b.cu
+@@ -180,4 +180,153 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
+         for (int i = total + tid; i < J.k; i += NT) orow[i] = -1;
+ }
+ 
++// Dense selections of any length: topk_b_kernel without the stored images, which end at 8 x 512 x MAXEPT entries.
++// Each pass reads the scores again instead; the selection, its order and the counts are the same.
++// Mode 0 only: a job's mode and cand are not read here, the launch (Ops.topKB) refuses every other mode.
++__global__ void __launch_bounds__(NT, 1) topk_wide_kernel(Args a) {
++    cg::cluster_group cl = cg::this_cluster();
++    const Job J = blockIdx.z == 0 ? a.job[0] : a.job[1];        // (no dynamic indexing: no local memory)
++    const int CL = static_cast<int>(cl.num_blocks()), rank = static_cast<int>(cl.block_rank());
++    const int r = blockIdx.y, tid = threadIdx.x, lane = tid & 31;
++    __shared__ int hist[2][256];
++    __shared__ int tot[256];
++    __shared__ int ws[2 * NW];
++    __shared__ int ex[2];                                        // (above, equal) of this CTA, read by the cluster
++    __shared__ int dec[4];
++    const int q = a.pos64 ? static_cast<int>(static_cast<const long long*>(a.pos)[r])
++                          : static_cast<const int*>(a.pos)[0] + r;
++    const int nvis = (q + 1) / a.ratio;
++    const int B = min(J.nk, max(nvis, J.k));                     // mode 0 only: entries [B, nk) are never read
++    const int SL = NT * J.ept, lo = rank * SL, n = max(0, min(SL, B - lo));
++    const int nr = (n + NT - 1) / NT * NT;                       // the warp-collective loops' end (<= SL)
++    if (rank == 0 && tid == 0 && J.cnt) J.cnt[r] = 0;            // before the first cluster barrier (release)
++    const float* srow = J.s + static_cast<long long>(r) * J.ss;
++    // entry i of this CTA: its image, read from the scores each time (0: past the row's bound). The radix loop reads a
++    // warp's 32 neighbours together; the three loops after it read each thread's own run of ept entries.
++    const auto img = [&](int i) -> uint32_t { return i < n ? image(srow[lo + i]) : 0u; };
++    uint32_t prefix = 0, pmask = 0;
++    int above = 0, quota_mode = 0;                               // 0: every match selected; 1: equal images capped
++    for (int p = 0; p < 4; ++p) {
++        int* h = hist[p & 1];
++        if (tid < 256) h[tid] = 0;
++        __syncthreads();
++        const int shift = 24 - 8 * p;
++        for (int i0 = 0; i0 < nr; i0 += NT) {
++            const uint32_t v = img(i0 + tid);
++            const bool m = v != 0 && (v & pmask) == prefix;
++            const unsigned act = __ballot_sync(FULL, m);
++            if (m) {
++                const int d = (v >> shift) & 255;
++                const unsigned peers = __match_any_sync(act, d);
++                if (lane == __ffs(peers) - 1) atomicAdd(&h[d], __popc(peers));
++            }
++        }
++        cl.sync();
++        if (tid < 256) {
++            int v[MAXCL];
++#pragma unroll
++            for (int x = 0; x < MAXCL; ++x) v[x] = x < CL ? cl.map_shared_rank(h, x)[tid] : 0;
++            int sum = 0;
++#pragma unroll
++            for (int x = 0; x < MAXCL; ++x) sum += v[x];
++            tot[tid] = sum;
++        }
++        __syncthreads();
++        if (tid < 32) {                                          // suffix sums over 256 digits, 8 a lane; the digit
++            int loc[8], run = 0;
++            for (int x = 7; x >= 0; --x) { run += tot[lane * 8 + x]; loc[x] = run; }
++            int suf = run;                                       // inclusive suffix over lanes >= this one
++            for (int o = 1; o < 32; o <<= 1) {
++                const int y = __shfl_down_sync(FULL, suf, o);
++                if (lane + o < 32) suf += y;
++            }
++            const int after = suf - run;                         // lanes above this one
++            int best = -1, bge = 0;
++            for (int x = 7; x >= 0; --x)
++                if (best < 0 && above + after + loc[x] >= J.k) { best = lane * 8 + x; bge = after + loc[x]; }
++            const unsigned has = __ballot_sync(FULL, best >= 0);
++            const int src = has ? 31 - __clz(has) : 0;
++            const int dg = __shfl_sync(FULL, best, src), ge = __shfl_sync(FULL, bge, src);
++            const int all = __shfl_sync(FULL, suf, 0);
++            if (lane == 0) { dec[0] = dg; dec[1] = ge; dec[2] = all; }
++        }
++        __syncthreads();
++        const int dg = dec[0], ge = dec[1], all = dec[2];
++        if (p == 0 && all <= J.k) break;                         // every valid entry (prefix / mask stay 0)
++        const int hd = tot[dg];
++        above += ge - hd;
++        prefix |= static_cast<uint32_t>(dg) << shift;
++        pmask |= 255u << shift;
++        if (above + hd == J.k) break;                            // the prefix's entries complete the top K
++        if (p == 3) quota_mode = 1;                              // ties at the K-th image: the first ones win
++    }
++    // classify: 2 above (selected), 1 equal (selected up to the quota, in scan order), 0 out
++    const int e0 = tid * J.ept;
++    const int xe = max(0, min(J.ept, n - e0));                   // this thread's entries below the bound
++    int gt = 0, eq = 0;
++    for (int x = 0; x < xe; ++x) {
++        const uint32_t v = img(e0 + x);
++        if (v == 0) continue;
++        const uint32_t mv = v & pmask;
++        gt += mv > prefix;
++        eq += mv == prefix;
++    }
++    int tgt, teq;
++    const int pre_eq = block_scan(eq, ws, &teq);
++    block_scan(gt, ws, &tgt);
++    if (tid == 0) { ex[0] = tgt; ex[1] = teq; }
++    cl.sync();
++    int base = 0, eq_before = 0, total = 0, quota = teq;
++    {
++        const int need = J.k - above;                            // equal images to take (quota mode)
++        for (int x = 0; x < CL; ++x) {
++            const int* rx = cl.map_shared_rank(ex, x);
++            const int xg = rx[0], xe2 = rx[1];
++            const int xq = quota_mode ? max(0, min(xe2, need - eq_before)) : xe2;
++            if (x < rank) base += xg + xq;
++            if (x == rank) quota = xq;
++            eq_before += xe2;
++            total += xg + xq;
++        }
++    }
++    cl.sync();                                                   // no DSMEM access after this: CTAs may exit
++    int sel = 0;
++    {
++        int er = pre_eq;
++        for (int x = 0; x < xe; ++x) {
++            const uint32_t v = img(e0 + x);
++            if (v == 0) continue;
++            const uint32_t mv = v & pmask;
++            if (mv > prefix) ++sel;
++            else if (mv == prefix) { sel += er < quota; ++er; }
++        }
++    }
++    int tsel;
++    const int off = base + block_scan(sel, ws, &tsel);
++    int* orow = J.out + static_cast<long long>(r) * J.os;
++    int vis = 0;
++    {
++        int er = pre_eq, o = off;
++        for (int x = 0; x < xe; ++x) {
++            const uint32_t v = img(e0 + x);
++            if (v == 0) continue;
++            const uint32_t mv = v & pmask;
++            bool s = mv > prefix;
++            if (!s && mv == prefix) { s = er < quota; ++er; }
++            if (!s) continue;
++            const int e = lo + e0 + x;
++            const int pp = e;
++            orow[o++] = pp;
++            vis += pp < nvis;
++        }
++    }
++    if (J.cnt) {
++        int tv;
++        block_scan(vis, ws, &tv);
++        if (tid == 0 && tv) atomicAdd(J.cnt + r, tv);
++    }
++    if (rank == 0)
++        for (int i = total + tid; i < J.k; i += NT) orow[i] = -1;
++}
++
+ }  // namespace dsv41_topk
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index 8543d47a..db057144 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -58,6 +58,7 @@ const entries = [_]Entry{
+     entry("dsv41_pfdense_k10", "tf_exl3_pfd_fp8_lanes_k10", 256, 43008, 1, true, 126, 0, 256),
+     entry("dsv41_pfdense_k12", "tf_exl3_pfd_fp8_k12", 256, 45056, 1, true, 128, 0, 256),
+     entry("dsv41_pfdense_k12", "tf_exl3_pfd_fp8_lanes_k12", 256, 45056, 1, true, 126, 0, 256),
++    entry("dsv41_topk_b", "_ZN10dsv41_topk16topk_wide_kernelENS_4ArgsE", 512, 0, 8, false, 64, 3232, 512),
+     entry("dsv41_sampling", "dsv41_sampling_max_fin", 32, 0, 1, false, 40, 0, 32),
+     entry("dsv41_sampling", "dsv41_sampling_max_merge", 32, 0, 1, false, 48, 0, 32),
+     entry("dsv41_sampling", "dsv41_sampling_gumbel_chunk", 256, 0, 1, false, 52, 160, 256),
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 0a497206..d18d16c8 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -705,6 +705,8 @@ pub const Emitter = struct {
+     pub const blockPos = block_index.blockPos;
+     pub const topk = block_index.topk;
+     pub const topkOf = block_index.topkOf;
++    pub const topkRows = block_index.topkRows;
++    pub const boundBlocks = block_index.boundBlocks;
+ 
+     // the window -------------------------------------------------------------------------------------------------
+ 
+diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
+index 85f4f384..70ee4618 100644
+--- a/zig/src/families/deepseek_v41/block_index.zig
++++ b/zig/src/families/deepseek_v41/block_index.zig
+@@ -8,7 +8,8 @@ const Arg = calls.Arg;
+ const Emitter = block.Emitter;
+ const Norm = block.Emitter.Norm;
+ 
+-/// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 45 entries (184,320 keys) a selection runs the Triton dtopk instead.
++/// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 45 entries (184,320 keys) a selection runs the Triton dtopk instead,
++/// or with `index_bound` topk_b.cu's topk_wide_kernel.
+ const topk_max_ept: i64 = 45;
+ 
+ /// topk.plan: (cluster CTAs, entries a thread) for `nk` entries.
+@@ -102,7 +103,10 @@ pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
+     } else {
+         const nvis = @max(nk, 1);
+         if (!e.o.rows and n > 16 and nvis >= ft.stream_min and !e.cfg.isCandidateSource(L) and @popCount(e.cfg.index_topk) == 1) return error.Unsupported;
+-        if (n * nvis * 12 > e.o.index_budget) return e.blocked(L, qi, iw, src, ratio, nvis);
++        if (e.o.index_bound) {
++            const step = boundRows(e.o, nvis);
++            if (n > step) return e.boundBlocks(L, qi, iw, src, ratio, nvis, step);
++        } else if (n * nvis * 12 > e.o.index_budget) return e.blocked(L, qi, iw, src, ratio, nvis);
+     }
+     const sc = try e.buf("L.scores", .{}, .f32, &.{ n, nk });
+     try e.scoreRows(qi, iw, src, ratio, 0, n, try e.pos(), nk, sc, if (reindex) cand else null);
+@@ -143,6 +147,44 @@ pub fn scoreRows(e: *Emitter, qi: Arg, iw: Arg, src: u32, ratio: i64, a: i64, ro
+     });
+ }
+ 
++/// Rows whose `nvis` scores one launch holds with `index_bound` (topk_b.cu reads the scores: no sort keys beside them).
++/// "L.scores" stays within `blocked`'s: at least 16 rows of `limit` keys, more where the index budget holds more.
++/// At a 1M limit 24 rows split past 699,050 keys (20 + 4, at its end 16 + 8). Steps are multiples of 4, so a block's
++/// counts and positions start 16-aligned (the compiled Triton variants).
++pub fn boundRows(o: block.Options, nvis: i64) i64 {
++    const at_limit = @max(16, @divFloor(@divFloor(o.index_budget, 12), @max(o.limit, 1)) & ~@as(i64, 3));
++    return @max(16, @divFloor(at_limit * o.limit, @max(nvis, 1)) & ~@as(i64, 3));
++}
++
++/// `blocked` with `index_bound`: per block of `step` rows `_scores_b`, then topk_b.cu's selection, counts and blocks.
++pub fn boundBlocks(e: *Emitter, L: u32, qi: Arg, iw: Arg, src: u32, ratio: i64, nvis: i64, step: i64) !void {
++    const n = e.n;
++    const k: i64 = e.cfg.index_topk;
++    const cb: i64 = e.cfg.candidate_blocks;
++    const sel = try e.selection(L);
++    const cand = try e.buf("w.cand", .{}, .i32, &.{ n, cb });
++    var a: i64 = 0;
++    var j: usize = 0;
++    while (a < n) : ({
++        a += step;
++        j += 1;
++    }) {
++        const rows = @min(step, n - a);
++        const p = try e.blockPos(j, a, rows);
++        const nk = if (e.o.rows) nvis else @max(@divFloor(e.start + a + rows, ratio), 1);
++        const sc = try e.buf("L.scores", .{}, .f32, &.{ rows, nk });
++        try e.scoreRows(qi, iw, src, ratio, a, rows, p, nk, sc, null);
++        try e.topkRows(L, sc, try e.view(cand.t.role, .i32, &.{ rows, cb }, &.{ cb, 1 }, cand.t.offset + a * cb * 4), nk, ratio, true, .{
++            .n = rows,
++            .pos = p,
++            .sel = .{
++                try e.view(sel[0].t.role, .i32, &.{ rows, k }, &.{ k, 1 }, sel[0].t.offset + a * k * 4),
++                try e.view(sel[1].t.role, .i32, &.{rows}, &.{1}, sel[1].t.offset + a * 4),
++            },
++        });
++    }
++}
++
+ /// Row-blocked selection past the index budget: per block `_scores`, `_keys`, top positions; then counts.
+ pub fn blocked(e: *Emitter, L: u32, qi: Arg, iw: Arg, src: u32, ratio: i64, nvis: i64) !void {
+     const n = e.n;
+@@ -202,21 +244,31 @@ pub fn topk(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64) !v
+ 
+ /// `topk`; `bound` (TF_DSV41_INDEX_BOUND): dense select and candidate blocks as the row-bounded twins, same bytes.
+ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, bound: bool) !void {
+-    const n = e.n;
++    return e.topkRows(L, scores, cand, nk, ratio, bound, .{ .n = e.n, .pos = try e.pos(), .sel = try e.selection(L) });
++}
++
++/// The rows a selection covers: how many, their positions, and their rows of the selection and its counts.
++pub const TopkRows = struct { n: i64, pos: Arg, sel: [2]Arg };
++
++/// `topkOf` for the window's rows `w` (all of them, or a block of `boundBlocks`): `scores` and `cand` are those rows'.
++pub fn topkRows(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, bound: bool, w: TopkRows) !void {
++    const n = w.n;
+     const dtopk = if (bound) "_dtopk_b" else "_dtopk";
+     const topk_ext = if (bound and e.cfg.mode(L) != .reindex) "tf_dsv41_topk_b_v1.topk" else "tf_dsv41_attn_cuda_v1.topk";
+     const reindex = e.cfg.mode(L) == .reindex;
+     const cbs: i64 = e.cfg.candidate_block_size;
+-    const sel = try e.selection(L);
++    const sel = w.sel;
+     const k: i64 = e.cfg.index_topk;
+     const pl = topkPlan(nk, null);
+-    if (pl[1] > topk_max_ept) {
++    // topk_b.cu selects from any number of keys (topk_wide_kernel); its candidate blocks still have to fit (1,474,560 keys)
++    const wide = bound and !reindex and (!e.cfg.isCandidateSource(L) or topkPlan(std.math.divCeil(i64, nk, cbs) catch unreachable, null)[1] <= topk_max_ept);
++    if (pl[1] > topk_max_ept and !wide) {
+         // past attn_cuda's plan limit (8 x 512 x 45 entries): Triton _dtopk with counts, then candidate blocks
+         if (reindex) return error.Unsupported;
+         try e.triton(dtopk, .{ n, 1, 1 }, &.{
+             .{ .name = "S", .arg = scores },             .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
+             .{ .name = "P", .arg = scores },             .{ .name = "p_stride", .arg = .{ .i = 0 } },
+-            .{ .name = "POS", .arg = try e.pos() },      .{ .name = "NK", .arg = .{ .i = nk } },
++            .{ .name = "POS", .arg = w.pos },            .{ .name = "NK", .arg = .{ .i = nk } },
+             .{ .name = "OUT", .arg = sel[0] },           .{ .name = "o_stride", .arg = .{ .i = k } },
+             .{ .name = "CNT", .arg = sel[1] },           .{ .name = "RATIO", .arg = .{ .i = ratio } },
+             .{ .name = "K", .arg = .{ .i = k } },        .{ .name = "MODE", .arg = .{ .i = 0 } },
+@@ -234,7 +286,7 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64,
+             return e.triton(dtopk, .{ n, 1, 1 }, &.{
+                 .{ .name = "S", .arg = scores },              .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
+                 .{ .name = "P", .arg = scores },              .{ .name = "p_stride", .arg = .{ .i = 0 } },
+-                .{ .name = "POS", .arg = try e.pos() },       .{ .name = "NK", .arg = .{ .i = nb } },
++                .{ .name = "POS", .arg = w.pos },             .{ .name = "NK", .arg = .{ .i = nb } },
+                 .{ .name = "OUT", .arg = cand },              .{ .name = "o_stride", .arg = .{ .i = cand.t.stride[0] } },
+                 .{ .name = "CNT", .arg = cand },              .{ .name = "RATIO", .arg = .{ .i = ratio } },
+                 .{ .name = "K", .arg = .{ .i = cb } },        .{ .name = "MODE", .arg = .{ .i = 2 } },
+@@ -248,7 +300,7 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64,
+         var one: std.ArrayList(Arg) = .empty;
+         try one.appendSlice(e.a, &job);
+         try one.appendSlice(e.a, &job);
+-        try one.appendSlice(e.a, &.{ .{ .i = 1 }, try e.pos(), .{ .i = ratio }, .{ .i = cbs }, .{ .i = n }, .{ .i = bp[0] } });
++        try one.appendSlice(e.a, &.{ .{ .i = 1 }, w.pos, .{ .i = ratio }, .{ .i = cbs }, .{ .i = n }, .{ .i = bp[0] } });
+         return e.ext(topk_ext, one.items);
+     }
+     var jobs: [2][8]Arg = undefined;
+@@ -262,6 +314,6 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64,
+     var args: std.ArrayList(Arg) = .empty;
+     try args.appendSlice(e.a, &jobs[0]);
+     try args.appendSlice(e.a, &jobs[1]);
+-    try args.appendSlice(e.a, &.{ .{ .i = if (blocks) 2 else 1 }, try e.pos(), .{ .i = ratio }, .{ .i = if (blocks or reindex) cbs else 1 }, .{ .i = n }, .{ .i = pl[0] } });
++    try args.appendSlice(e.a, &.{ .{ .i = if (blocks) 2 else 1 }, w.pos, .{ .i = ratio }, .{ .i = if (blocks or reindex) cbs else 1 }, .{ .i = n }, .{ .i = pl[0] } });
+     try e.ext(topk_ext, args.items);
+ }
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 14e5d9e8..dcdf2053 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -17,6 +17,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     if (f.attn_part) |s| for (s.split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(split_ps[pi]), split_ps[pi]);
+     note(f.topk, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
+     note(f.topk_b, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
++    note(f.topk_wide, o.topk.NT, 0, o.topk.MAXCL);
+     for (f.mhc) |row| for (row) |fun| note(fun, o.mhc.NT, o.mhc.MAXR * o.mhc.ROWB, 1);
+     note(f.mhc_coef, o.mhc.NT, 0, 1);
+     note(f.mhc_proj_coef, o.mhc.NT, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 131e88a2..831ddc58 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -28,6 +28,8 @@ pub const Functions = struct {
+     topk: cuda.Function,
+     /// topk_b.cu's row-bounded twin (tf_dsv41_topk_b_v1.topk)
+     topk_b: cuda.Function,
++    /// topk_b.cu's dense selection of any length (past topk.MAXEPT)
++    topk_wide: cuda.Function,
+     mhc: [2][mhc.instances.len]cuda.Function, // [tail][instance]
+     mhc_coef: cuda.Function,
+     mhc_proj_coef: cuda.Function,
+@@ -111,6 +113,7 @@ pub const Functions = struct {
+         f.topk = try m_topk.function(topk.symbol);
+         if (!try fitShared(f.topk, topk.symbol, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
+         f.topk_b = try m_topk_b.function(topk.symbol_b);
++        f.topk_wide = try m_topk_b.function(topk.symbol_wide);
+         if (!try fitShared(f.topk_b, topk.symbol_b, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
+         inline for (.{ false, true }, 0..) |tail, ti| inline for (0..mhc.instances.len) |i| {
+             f.mhc[ti][i] = try m_mhc.function(mhc.symbol(i, tail));
+@@ -615,8 +618,18 @@ pub const Ops = struct {
+     }
+ 
+     /// topk_b.cu (TF_DSV41_INDEX_BOUND): topK's launch of the row-bounded twin (the same args and bytes).
++    /// A dense selection past MAXEPT runs `topk_wide`, a launch of its own; a second job (its candidate blocks) follows.
+     pub fn topKB(o: Ops, a: topk.Args, jobs: usize, R: usize, CL: usize, ept: usize) !void {
+-        return o.topKOf(o.f.topk_b, a, jobs, R, CL, ept);
++        const first: usize = @intCast(@max(a.job[0].ept, 0));
++        if (first <= topk.MAXEPT) return o.topKOf(o.f.topk_b, a, jobs, R, CL, ept);
++        if (a.job[0].mode != 0 or R < 1 or jobs < 1 or jobs > 2 or CL < 1 or CL > topk.MAXCL) return error.Shape;
++        var args: cuda.Args = .{};
++        args.add(a);
++        try o.go(o.f.topk_wide, .{ CL, R, 1 }, topk.NT, 0, .{ .x = dim(CL) }, &args);
++        if (jobs == 1) return;
++        var b = a;
++        b.job[0] = a.job[1];
++        return o.topKOf(o.f.topk_b, b, 1, R, CL, @intCast(@max(b.job[0].ept, 0)));
+     }
+ 
+     fn topKOf(o: Ops, f: cuda.Function, a: topk.Args, jobs: usize, R: usize, CL: usize, ept: usize) !void {
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index e15fd72c..2637a35f 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -125,6 +125,8 @@ pub const topk = struct {
+     pub const symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE";
+     /// topk_b.cu (ours, TF_DSV41_INDEX_BOUND): topk_kernel with each row stopped at its own visible end, the same Args
+     pub const symbol_b = "_ZN10dsv41_topk13topk_b_kernelENS_4ArgsE";
++    /// topk_b.cu: a dense selection past MAXEPT entries a thread, no images kept (no dynamic shared memory), the same Args
++    pub const symbol_wide = "_ZN10dsv41_topk16topk_wide_kernelENS_4ArgsE";
+ 
+     pub fn smem(ept: usize) u32 {
+         return @intCast(NT * ept * 4);
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index d4c345e6..c66114d1 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,5 +112,60 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 70), checked);
++    try t.expectEqual(@as(usize, 71), checked);
++}
++
++test "DeepSeek bounds: a dense selection past 45 entries a thread launches topk_wide, its candidate blocks topk_b" {
++    const abi = cuda.abi;
++    const topk = dk.ops.topk;
++    const Seen = struct { f: usize, grid: [3]u32, threads: u32, shared: u32, cluster: u32, args: topk.Args };
++    const Fake = struct {
++        var seen: [4]Seen = undefined;
++        var n: usize = 0;
++        fn launchEx(c: *const abi.LaunchConfig, f: abi.Function, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
++            const a: *align(1) const topk.Args = @ptrCast(args.?[0].?);
++            seen[n] = .{ .f = @intFromPtr(f.?), .grid = .{ c.grid_x, c.grid_y, c.grid_z }, .threads = c.block_x, .shared = c.shared_bytes, .cluster = @intCast(c.attrs.?[0].value.cluster_dim.x), .args = a.* };
++            n += 1;
++            return abi.success;
++        }
++    };
++    var driver: cuda.Driver = undefined;
++    driver.func_name = null;
++    driver.api.cuLaunchKernelEx = Fake.launchEx;
++    const ctx: abi.Context = @ptrFromInt(0x70b1);
++    const was = cuda.launch.currentContext();
++    try cuda.launch.retainSharedOptin(ctx, 101_376);
++    cuda.launch.setCurrentContext(ctx);
++    defer {
++        cuda.launch.setCurrentContext(was);
++        _ = cuda.launch.releaseSharedOptin(ctx);
++    }
++    var f: dk.ops.Functions = undefined;
++    f.topk_b = .{ .d = &driver, .handle = @ptrFromInt(1) };
++    f.topk_wide = .{ .d = &driver, .handle = @ptrFromInt(2) };
++    const ops: dk.ops.Ops = .{ .f = &f, .s = .{ .d = &driver, .handle = null } };
++    var a: topk.Args = .{ .job = .{ .{ .nk = 1 << 20, .k = 512, .mode = 0, .ept = 257 }, .{ .nk = 1 << 17, .k = 2048, .mode = 2, .ept = 33 } }, .pos64 = 1, .ratio = 1, .bs = 8 };
++    // 1M keys of the candidate source: the selection alone, then its blocks, each over the same rows and cluster
++    Fake.n = 0;
++    try ops.topKB(a, 2, 16, 8, 257);
++    try t.expectEqual(@as(usize, 2), Fake.n);
++    try t.expectEqualDeep([3]u32{ 8, 16, 1 }, Fake.seen[0].grid);
++    try t.expect(Fake.seen[0].f == 2 and Fake.seen[0].shared == 0 and Fake.seen[0].cluster == 8 and Fake.seen[0].threads == topk.NT);
++    try t.expectEqualDeep(a, Fake.seen[0].args);
++    try t.expectEqualDeep([3]u32{ 8, 16, 1 }, Fake.seen[1].grid);
++    try t.expect(Fake.seen[1].f == 1 and Fake.seen[1].shared == topk.smem(33) and Fake.seen[1].cluster == 8);
++    try t.expectEqualDeep(a.job[1], Fake.seen[1].args.job[0]);
++    // at the limit of the stored images both jobs stay one launch of topk_b
++    a.job[0].ept = 45;
++    a.job[0].nk = 184_320;
++    a.job[1].ept = 7;
++    Fake.n = 0;
++    try ops.topKB(a, 2, 16, 8, 45);
++    try t.expectEqual(@as(usize, 1), Fake.n);
++    try t.expect(Fake.seen[0].f == 1 and Fake.seen[0].grid[2] == 2 and Fake.seen[0].shared == topk.smem(45));
++    // only dense selections have the wide kernel
++    a.job[0].ept = 47;
++    a.job[0].mode = 2;
++    try t.expectError(error.Shape, ops.topKB(a, 1, 16, 8, 47));
++    try t.expectEqual(@as(usize, 1), Fake.n);
+ }
+diff --git a/zig/src/families/deepseek_v41/rowmode.zig b/zig/src/families/deepseek_v41/rowmode.zig
+index 41f70798..f2fc3345 100644
+--- a/zig/src/families/deepseek_v41/rowmode.zig
++++ b/zig/src/families/deepseek_v41/rowmode.zig
+@@ -42,7 +42,11 @@ pub const Rewriter = struct {
+     /// The rows a call's POS names: a row block's, else the program's.
+     fn rowsOf(w: *const Rewriter, args: []const calls.Named) Block {
+         const p = find(args, "POS") orelse return .{ .a = 0, .n = w.R };
+-        const role = switch (args[p].arg) {
++        return w.blockOf(args[p].arg);
++    }
++
++    fn blockOf(w: *const Rewriter, pos: Arg) Block {
++        const role = switch (pos) {
+             .t => |t| switch (t.role) {
+                 .buf => |b| b,
+                 else => null,
+@@ -131,7 +135,8 @@ pub const Rewriter = struct {
+         }
+         if (eq(c.name, "tf_dsv41_attn_cuda_v1.topk") or eq(c.name, "tf_dsv41_topk_b_v1.topk")) {
+             if (args.len < 22) return error.BadCall;
+-            args[17].arg = w.col(.pos);
++            // a row block's selection (block_index.boundBlocks) or the whole program's
++            args[17].arg = w.colOf(.pos, w.blockOf(args[17].arg));
+             return out;
+         }
+         return out;
+diff --git a/zig/src/families/deepseek_v41/rows_test.zig b/zig/src/families/deepseek_v41/rows_test.zig
+index 17a03578..50423059 100644
+--- a/zig/src/families/deepseek_v41/rows_test.zig
++++ b/zig/src/families/deepseek_v41/rows_test.zig
+@@ -638,3 +638,237 @@ test "index top-k MAXEPT=45 keeps 126,977..184,320 keys in CUDA and falls back t
+         }
+     }
+ }
++
++// -- TF_DSV41_INDEX_BOUND: every dense selection by topk_b.cu, whole or in row blocks ----
++
++/// The recipe's TF_DSV41_ROWS_CAP: the rows its table holds.
++const bound_rmax: u32 = 64;
++
++/// Checks a bounded window's selections: `one` as emitted, `run` as launched (`one`, or its row-mode program with a
++/// table of `bound_rmax` rows). Every dense layer's rows are covered once and in order, each launch reads the scores the launch
++/// before it wrote, at its own rows' positions, and nothing runs the sort keys or the Triton selection.
++fn checkBound(cfg: *const Config, one: []const calls.Call, run: []const calls.Call, R: i64, end: i64, row_mode: bool) !usize {
++    var blocks: std.StringHashMapUnmanaged(Rows) = .empty;
++    defer blocks.deinit(testing.allocator);
++    var covered: [40]i64 = @splat(0);
++    var most: usize = 1;
++    var parts: usize = 0;
++    var scores: ?calls.Call = null;
++    for (one, run) |o, c| {
++        for ([_][]const u8{ "_dtopk", "_dtopk_b", "_keys", "_block_keys", "glue.topk", "glue.counts" }) |old|
++            try testing.expect(!std.mem.eql(u8, c.name, old));
++        // a slice off a 16-byte boundary would be a Triton variant no prepared set holds
++        if (c.triton) for (c.args) |x| switch (x.arg) {
++            .t, .opaque_table => |t| try testing.expectEqual(@as(i64, 0), @mod(t.offset, 16)),
++            else => {},
++        };
++        if (std.mem.eql(u8, c.name, "glue.block_pos"))
++            try blocks.put(testing.allocator, roleOf(c.args[0].arg).?, .{ .a = c.args[2].arg.i, .n = c.args[3].arg.i });
++        if (std.mem.eql(u8, c.name, "_scores_b")) scores = c;
++        if (!std.mem.eql(u8, c.name, "tf_dsv41_topk_b_v1.topk")) continue;
++        const a = c.args;
++        const role = roleOf(a[2].arg).?;
++        const L = try std.fmt.parseInt(u32, role["w.sel".len..], 10);
++        try testing.expect(cfg.mode(L) == .full);
++        const nk = @divFloor(end, cfg.compressRatio(L));
++        const pos = roleOf(o.args[17].arg).?;
++        const whole = std.mem.eql(u8, pos, "w.pos");
++        const b: Rows = if (whole) .{ .a = 0, .n = R } else blocks.get(pos).?;
++        if (b.a == 0) parts = 0;
++        parts += 1;
++        most = @max(most, parts);
++        try testing.expectEqual(covered[L], b.a);
++        covered[L] += b.n;
++        // the scores the launch before wrote, and the rows it wrote them for
++        const s = scores.?;
++        scores = null;
++        const sc = a[0].arg.t;
++        try testing.expectEqualDeep(named(s, "OUT").?, a[0].arg);
++        try testing.expectEqualStrings("L.scores", sc.role.buf);
++        try testing.expectEqualSlices(i64, &.{ b.n, a[4].arg.i }, sc.shape);
++        try testing.expectEqualSlices(i64, &.{ a[4].arg.i, 1 }, sc.stride);
++        try testing.expectEqual(a[4].arg.i, named(s, "NK").?.i);
++        try testing.expectEqual(b.n, s.grid[0]);
++        try testing.expectEqual(b.a * cfg.index_heads * cfg.index_dim * 2, named(s, "QI").?.t.offset);
++        try testing.expectEqualDeep(named(s, "POS").?, a[17].arg);
++        if (row_mode) {
++            const t = a[17].arg.t;
++            try testing.expectEqualStrings(rowmode.table_role, t.role.buf);
++            try testing.expect(t.dt == .i64 and t.shape[0] == b.n);
++            try testing.expectEqual(@as(i64, @intCast(rowtab.colOffset(.pos, bound_rmax))) + 8 * b.a, @as(i64, @intCast(t.offset)));
++            try testing.expectEqual(nk, a[4].arg.i);
++        } else {
++            try testing.expect(a[17].arg.t.dt == .i32);
++            if (whole) try testing.expectEqual(nk, a[4].arg.i);
++        }
++        // its rows of the selection and the counts, the plan's CTAs and entries a thread over every key
++        const K: i64 = cfg.index_topk;
++        try testing.expectEqualSlices(i64, &.{ b.n, K }, a[2].arg.t.shape);
++        try testing.expectEqual(b.a * K * 4, a[2].arg.t.offset);
++        try testing.expectEqualSlices(i64, &.{b.n}, a[3].arg.t.shape);
++        try testing.expectEqual(b.a * 4, a[3].arg.t.offset);
++        try testing.expect(a[5].arg.i == K and a[6].arg.i == 0 and a[20].arg.i == b.n);
++        const cl = a[21].arg.i;
++        try testing.expect(cl >= 1 and cl <= 8 and cl * 512 * a[7].arg.i >= a[4].arg.i);
++        try testing.expectEqual(pyEpt(a[4].arg.i), a[7].arg.i);
++        // the candidate source's blocks as the second job, always within topk_b_kernel's 45 entries a thread
++        const cand = cfg.isCandidateSource(L);
++        try testing.expectEqual(@as(i64, if (cand) 2 else 1), a[16].arg.i);
++        if (cand) {
++            const cb: i64 = cfg.candidate_blocks;
++            const nb = std.math.divCeil(i64, a[4].arg.i, cfg.candidate_block_size) catch unreachable;
++            try testing.expectEqualStrings("w.cand", roleOf(a[10].arg).?);
++            try testing.expectEqual(b.a * cb * 4, a[10].arg.t.offset);
++            try testing.expectEqualSlices(i64, &.{ b.n, cb }, a[10].arg.t.shape);
++            try testing.expect(a[12].arg.i == nb and a[13].arg.i == cb and a[14].arg.i == 2);
++            try testing.expect(a[15].arg.i <= 45 and cl * 512 * a[15].arg.i >= nb);
++        }
++    }
++    for (0..cfg.layers) |l| if (cfg.mode(@intCast(l)) == .full) try testing.expectEqual(R, covered[l]);
++    return most;
++}
++
++test "index bound: topk_b.cu selects at every context bucket and row bucket, in the scores planned at the limit" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const cfg: Config = .{};
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    const s: graphs.Settings = .{};
++    var blocked: usize = 0;
++    // a 1M limit, and one whose budget holds a row count that is no multiple of 16 (18 of 299,008 keys)
++    for ([_]i64{ 1 << 20, 299_008 }) |limit| {
++        var o = servedOptions(limit);
++        o.index_bound = true;
++        var old = o;
++        old.index_bound = false;
++        const pts = o.pool.?.pts;
++        for ([_]u32{ 1, 6, 12, 16, 24, 32, 48, 64 }) |R| {
++            var ea = std.heap.ArenaAllocator.init(testing.allocator);
++            defer ea.deinit();
++            var plan: buffers.Plan = .{ .a = ea.allocator() };
++            var before: buffers.Plan = .{ .a = ea.allocator() };
++            try plan.add(try block.emit(ea.allocator(), &cfg, &w, o, &backbone, R, limit - R, true));
++            try before.add(try block.emit(ea.allocator(), &cfg, &w, old, &backbone, R, limit - R, true));
++            // no sort keys, and no more bytes of any role than the selection through `_keys` planned
++            try testing.expect(plan.sizes.get("L.ix.keys") == null and plan.sizes.get("L.ix.bkeys") == null);
++            for (plan.sizes.keys(), plan.sizes.values()) |role, v| if (before.sizes.get(role)) |x| try testing.expect(v <= x);
++            var ctx: u32 = 0;
++            while (true) : (ctx += 1) {
++                const last = graphs.bucketEnd(ctx, s.bucket, @intCast(limit), s.grow);
++                const end: i64 = @intCast(last + 1);
++                if (end >= R and (end > 120_000 or ctx % 8 == 0)) {
++                    var pa = std.heap.ArenaAllocator.init(testing.allocator);
++                    defer pa.deinit();
++                    const one = try block.emit(pa.allocator(), &cfg, &w, o, &backbone, R, end - R, true);
++                    const rows = try rowmode.transform(pa.allocator(), one, R, .{ .slots = S, .rmax = bound_rmax, .pts = pts });
++                    const most = try checkBound(&cfg, one, rows, R, end, true);
++                    if (R <= 16) try testing.expectEqual(@as(usize, 1), most);
++                    blocked += @intFromBool(most > 1);
++                    // a shorter context asks for no role, and no byte, the limit's plan does not hold
++                    var here: buffers.Plan = .{ .a = pa.allocator() };
++                    try here.add(one);
++                    for (here.sizes.keys(), here.sizes.values()) |role, v| if (std.mem.startsWith(u8, role, "L.scores") or std.mem.startsWith(u8, role, "L.ix."))
++                        try testing.expect(v <= (plan.sizes.get(role) orelse return error.UnplannedRole));
++                }
++                if (last + 1 >= limit) break;
++            }
++        }
++    }
++    try testing.expect(blocked > 0);
++}
++
++test "index bound: the longest chat's context bucket decides which selections pass 45 entries a thread" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const w = try widths(arena.allocator());
++    const cfg: Config = .{};
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    const limit: i64 = 1 << 20;
++    const s: graphs.Settings = .{};
++    // the last position of the mix, the row bucket; then per layer of ratio 1 (20) and ratio 2 (2, 8, 14): the keys its
++    // bucket scores, whether topk_wide_kernel selects, the row blocks here; last, `_keys` launches without INDEX_BOUND
++    const Side = struct { nk: i64, wide: bool, parts: usize };
++    const cases = [_]struct { last: u64, R: u32, one: Side, two: Side, keys: usize }{
++        .{ .last = 161_791, .R = 24, .one = .{ .nk = 161_792, .wide = false, .parts = 1 }, .two = .{ .nk = 80_896, .wide = false, .parts = 1 }, .keys = 0 },
++        .{ .last = 161_792, .R = 24, .one = .{ .nk = 202_752, .wide = true, .parts = 1 }, .two = .{ .nk = 101_376, .wide = false, .parts = 1 }, .keys = 0 },
++        .{ .last = 202_751, .R = 24, .one = .{ .nk = 202_752, .wide = true, .parts = 1 }, .two = .{ .nk = 101_376, .wide = false, .parts = 1 }, .keys = 0 },
++        .{ .last = 202_752, .R = 24, .one = .{ .nk = 253_952, .wide = true, .parts = 1 }, .two = .{ .nk = 126_976, .wide = false, .parts = 1 }, .keys = 2 },
++        .{ .last = 317_439, .R = 16, .one = .{ .nk = 317_440, .wide = true, .parts = 1 }, .two = .{ .nk = 158_720, .wide = false, .parts = 1 }, .keys = 0 },
++        .{ .last = 317_440, .R = 16, .one = .{ .nk = 397_312, .wide = true, .parts = 1 }, .two = .{ .nk = 198_656, .wide = true, .parts = 1 }, .keys = 1 },
++        .{ .last = 397_312, .R = 24, .one = .{ .nk = 497_664, .wide = true, .parts = 1 }, .two = .{ .nk = 248_832, .wide = true, .parts = 1 }, .keys = 2 + 3 * 2 },
++        .{ .last = 622_592, .R = 8, .one = .{ .nk = 778_240, .wide = true, .parts = 1 }, .two = .{ .nk = 389_120, .wide = true, .parts = 1 }, .keys = 1 },
++        .{ .last = 622_592, .R = 24, .one = .{ .nk = 778_240, .wide = true, .parts = 2 }, .two = .{ .nk = 389_120, .wide = true, .parts = 1 }, .keys = 2 + 3 * 2 },
++        .{ .last = limit - 1, .R = 16, .one = .{ .nk = 1_048_576, .wide = true, .parts = 1 }, .two = .{ .nk = 524_288, .wide = true, .parts = 1 }, .keys = 1 + 3 },
++        .{ .last = limit - 1, .R = 24, .one = .{ .nk = 1_048_576, .wide = true, .parts = 2 }, .two = .{ .nk = 524_288, .wide = true, .parts = 1 }, .keys = 2 + 3 * 2 },
++        .{ .last = limit - 1, .R = 64, .one = .{ .nk = 1_048_576, .wide = true, .parts = 4 }, .two = .{ .nk = 524_288, .wide = true, .parts = 2 }, .keys = 4 + 3 * 4 },
++    };
++    for (cases) |tc| {
++        var pa = std.heap.ArenaAllocator.init(testing.allocator);
++        defer pa.deinit();
++        const start = graphs.emitStart(tc.R, graphs.bucketOf(tc.last, s.bucket, s.grow), s, @intCast(limit));
++        var o = servedOptions(limit);
++        const before = try block.emit(pa.allocator(), &cfg, &w, o, &backbone, tc.R, start, true);
++        var keys: usize = 0;
++        for (before) |c| keys += @intFromBool(std.mem.eql(u8, c.name, "_keys"));
++        try testing.expectEqual(tc.keys, keys);
++        o.index_bound = true;
++        const one = try block.emit(pa.allocator(), &cfg, &w, o, &backbone, tc.R, start, true);
++        _ = try checkBound(&cfg, one, try rowmode.transform(pa.allocator(), one, tc.R, .{ .slots = S, .rmax = bound_rmax, .pts = o.pool.?.pts }), tc.R, start + tc.R, true);
++        var parts: [40]usize = @splat(0);
++        for (one) |c| if (std.mem.eql(u8, c.name, "tf_dsv41_topk_b_v1.topk")) {
++            const L = try std.fmt.parseInt(u32, roleOf(c.args[2].arg).?["w.sel".len..], 10);
++            const want = if (cfg.compressRatio(L) == 1) tc.one else tc.two;
++            try testing.expectEqual(want.nk, c.args[4].arg.i);
++            try testing.expectEqual(want.wide, c.args[7].arg.i > 45);
++            parts[L] += 1;
++        };
++        for (0..cfg.layers) |l| if (cfg.mode(@intCast(l)) == .full)
++            try testing.expectEqual((if (cfg.compressRatio(@intCast(l)) == 1) tc.one else tc.two).parts, parts[l]);
++    }
++}
++
++test "index bound: one slot's windows select whole, past 184,320 keys and past the sort keys' budget" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const w = try widths(arena.allocator());
++    const cfg: Config = .{};
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    const limit: i64 = 1 << 20;
++    var o = servedOptions(limit);
++    o.rows = false;
++    o.index_bound = true;
++    for (1..17) |r| {
++        const R: i64 = @intCast(r);
++        for ([_]i64{ 184_320, 184_321, 233_017, 349_526, 400_003, limit }) |end| {
++            var pa = std.heap.ArenaAllocator.init(testing.allocator);
++            defer pa.deinit();
++            const one = try block.emit(pa.allocator(), &cfg, &w, o, &backbone, R, end - R, true);
++            try testing.expectEqual(@as(usize, 1), try checkBound(&cfg, one, one, R, end, false));
++        }
++    }
++}
++
++test "index bound: a launch's rows by the keys, never past the planned scores" {
++    const bi = @import("block_index.zig");
++    var o: block.Options = .{ .limit = 1 << 20, .index_budget = 64 << 20 };
++    try testing.expectEqual(@as(i64, 16), bi.boundRows(o, 1 << 20));
++    try testing.expectEqual(@as(i64, 32), bi.boundRows(o, 1 << 19));
++    try testing.expectEqual(@as(i64, 24), bi.boundRows(o, 699_050));
++    try testing.expectEqual(@as(i64, 20), bi.boundRows(o, 699_051));
++    for ([_]i64{ 4096, 131_072, 299_008, 349_696, 1 << 20 }) |limit| for ([_]i64{ 64 << 20, 256 << 20 }) |budget| {
++        o.limit = limit;
++        o.index_budget = budget;
++        const planned = bi.boundRows(o, limit) * limit;
++        try testing.expect(planned <= @max(16 * limit, @divFloor(budget, 12)));
++        var nk: i64 = 1;
++        while (nk <= limit) : (nk += 977) {
++            const n = bi.boundRows(o, nk);
++            try testing.expect(n >= 16 and @mod(n, 4) == 0 and n * nk <= planned);
++        }
++    };
++}
+-- 
+
