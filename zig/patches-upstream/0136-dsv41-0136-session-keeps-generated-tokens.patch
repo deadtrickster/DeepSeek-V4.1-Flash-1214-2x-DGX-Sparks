@@ -1,0 +1,355 @@
+From 7b54cf4c3e381f321a560a52a853113a69bd60c4 Mon Sep 17 00:00:00 2001
+From: Iliia Khaprov <i.khaprov@gmail.com>
+Date: Wed, 23 Dec 2026 16:09:07 +0100
+Subject: [PATCH] dsv41: 0136 a served turn's end is saved, the reply included
+
+The served replay shape (own prefill, verify tail) saved only prompt
+snapshots, so the next turn re-prefilled the previous reply. Release now
+saves the turn's end. The CED stash ends at the prompt, so a resumed
+turn replays its stashed rows only, over decoder rings that already hold
+the reply. TF_DSV41_SESSION_KEEP_REPLY=0 restores the old behaviour.
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ zig/src/families/deepseek_v41/ced.zig         | 50 +++++++++++++++++++
+ zig/src/families/deepseek_v41/cuda_model.zig  |  1 +
+ .../deepseek_v41/env_validate_test.zig        |  2 +-
+ zig/src/families/deepseek_v41/forward.zig     |  4 ++
+ .../families/deepseek_v41/forward_glue.zig    |  5 +-
+ .../deepseek_v41/forward_prefill_finish.zig   | 19 +++++--
+ .../families/deepseek_v41/forward_types.zig   | 24 ++++++++-
+ .../families/deepseek_v41/sessions_gpu.zig    |  6 +++
+ zig/src/families/deepseek_v41/target.zig      | 25 +++++++++-
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 12 files changed, 130 insertions(+), 9 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 97d6966d5..00597861a 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -552,6 +552,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_SESSION_DISK` | tool, test | writes-content |
+ | `TF_DSV41_SESSION_DISK_GIB` | tool, test | other |
+ | `TF_DSV41_SESSION_DISK_MIN` | tool, test | other |
++| `TF_DSV41_SESSION_KEEP_REPLY` | tool, test | other |
+ | `TF_DSV41_SESSION_MARKS` | release, tool, test | other |
+ | `TF_DSV41_SESSION_RAM_MIB` | tool, test | other |
+ | `TF_DSV41_SESSION_RESIDENT` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 1a5e3aa8c..1199fc3e8 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -638,6 +638,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_SESSION_RESIDENT_GIB` | a finite nonnegative idle-resident byte budget in GiB up to 17179869183 (unset: unlimited; 0: none idle; blank refused) |
+ | `TF_SESSIONS_DISK_URING` | 0 or 1 (0 keeps the sequential chunk preads; unset or blank: batched reads on one io_uring) |
+ | `TF_DSV41_ENGRAM_WARM` | 0 or 1 |
++| `TF_DSV41_SESSION_KEEP_REPLY` | 0 or 1 (1, the default: the served replay shape saves a turn's end, the reply included; 0: prompt snapshots only) |
+ | `TF_DSV41_SESSION_MARKS` | 0 or 1 (1 keeps up to two more prompt snapshots: the system block's cuts and a rewind point near the end; unset or blank: 0) |
+ | `TF_DSV41_STALL_EXIT_S` | whole watchdog seconds from 0 to 18446744073 (unset: no stall watchdog; blank refused) |
+ | `TF_DSV41_GM_GU2` | 0 or 1 |
+diff --git a/zig/src/families/deepseek_v41/ced.zig b/zig/src/families/deepseek_v41/ced.zig
+index 2480548cd..96c33a931 100644
+--- a/zig/src/families/deepseek_v41/ced.zig
++++ b/zig/src/families/deepseek_v41/ced.zig
+@@ -252,3 +252,53 @@ test "CED restore or rewind cannot reuse stale rows before the replacement segme
+         try t.expectEqualSlices(u32, &replacement, &got);
+     }
+ }
++
++test "a saved reply: the decoder's rings stand in for the stash rows before the restored turn's end" {
++    const t = std.testing;
++    var ids: [400]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(7 + i);
++    // the prompt prefilled [0, 299), then the verify row and the reply decoded to 340: the stash ends at 299
++    var s: Stash = .{};
++    s.extend(0, ids[0..299]);
++    try t.expectEqual(@as(?u64, null), s.dec);
++    // the next prompt adds 20 rows after the reply: the decoder ran [172, 340), the stash holds [340, 360)
++    s.extend(340, ids[340..360]);
++    try t.expectEqual(@as(?u64, 299 - keep), s.dec);
++    const tl = tailOf(360);
++    try t.expect(!s.covers(tl.r0, 360));
++    try t.expectEqual(@as(?Stash.Replay, null), s.replay(tl.r0, 360, false));
++    try t.expectEqual(Stash.Replay{ .at = 340, .m = 20, .floor = tl.r0 }, s.replay(tl.r0, 360, true).?);
++    // a longer suffix still short of the tail: the stashed rows from the turn's end
++    s.extend(360, ids[360..400]);
++    try t.expectEqual(Stash.Replay{ .at = 340, .m = 60, .floor = tailOf(400).r0 }, s.replay(tailOf(400).r0, 400, true).?);
++    // a whole tail is the plain replay, the knob either way
++    var w: Stash = .{};
++    w.extend(0, ids[0..300]);
++    try t.expectEqual(Stash.Replay{ .at = 173, .m = keep, .floor = 173 }, w.replay(173, 300, false).?);
++}
++
++test "a saved reply resumed with nothing to prefill: the decoder already ran to the end" {
++    const t = std.testing;
++    var ids: [200]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(1 + i);
++    var s: Stash = .{};
++    s.extend(0, ids[0..150]);
++    try t.expectEqual(Stash.Replay{ .at = 180, .m = 0, .floor = 180 }, s.replay(tailOf(180).r0, 180, true).?);
++    try t.expectEqual(@as(?Stash.Replay, null), s.replay(tailOf(180).r0, 180, false));
++}
++
++test "a rewind or a restore elsewhere is no decoder range" {
++    const t = std.testing;
++    var ids: [300]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(1 + i);
++    var s: Stash = .{};
++    s.extend(0, ids[0..300]);
++    s.extend(100, ids[100..110]);
++    try t.expectEqual(@as(?u64, null), s.dec);
++    try t.expectEqual(@as(?Stash.Replay, null), s.replay(tailOf(110).r0, 110, true));
++    // a fresh stash (a full-mode entry's zeros) gains no range from a forward gap
++    var z: Stash = .{};
++    z.extend(50, ids[50..60]);
++    try t.expectEqual(@as(?u64, null), z.dec);
++    try t.expectEqual(@as(?Stash.Replay, null), z.replay(0, 60, true));
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 67c0399d5..75f624e52 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -434,6 +434,7 @@ pub const Model = struct {
+             var dsb: [8]u32 = undefined;
+             const ds_blocks: u32 = if (o.drafts) @intCast(dspark_emit.blocks(&m.cfg, &dsb).len) else 0;
+             m.sessions = try sg.Sessions.init(gpa, io, &m.f, &bp, so, .{ .slots = m.slots, .ds_blocks = ds_blocks, .checkpoint = if (so.disk != null) try prepared.packIdentity(io, &m.pack, if (cache) |*c| c else null) else null });
++            m.f.keep_reply = so.keep_reply;
+         }
+         tr.step("engram host and sessions", cuda.usage(false));
+         m.gt = .{ .f = &m.f, .prefill_rows = o.prefill_rows, .max_rows = nb, .own_prefill = o.own_prefill, .sessions = m.sessions };
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 4182666e8..0e60e03fe 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 132, 75, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 133, 75, 45, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index bfbd0bf88..0d0947fbb 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -43,6 +43,10 @@ pub const Slot = struct {
+ 
+ pub const Forward = struct {
+     logprobs: @import("logprob_gpu.zig").State = .{},
++    /// TF_DSV41_SESSION_KEEP_REPLY: a served turn's end is saved; its decoder rings stand in for the stash
++    keep_reply: bool = false,
++    /// a one-slot decoder replay's window start when it is below the replay's first row (glue `positions`)
++    replay_floor: ?u64 = null,
+     gpa: std.mem.Allocator,
+     cfg: *const Config,
+     widths: *const block.Widths,
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index 7270934a6..668057064 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -104,7 +104,10 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         if (g) |gr| return k.positionsDev(gr.statics.startDev(), p.n, try r.tensorAddr(t[0]), try r.tensorAddr(t[1]), try r.tensorAddr(t[2]));
+         try k.positions(@intCast(p.start), p.n, try r.tensorAddr(t[0]), try r.tensorAddr(t[1]), try r.tensorAddr(t[2]));
+         // CED's decoder replay: every row's window starts at the pass's first row (replay.finish's ctx.lo)
+-        if (c.args.len == 4) try r.d.check(r.d.api.cuMemsetD32Async(try r.tensorAddr(t[2]), @bitCast(@as(i32, @intCast(c.args[3].arg.i))), p.n, s), "cuMemsetD32Async");
++        if (c.args.len == 4) {
++            const lo: i64 = if (f.replay_floor) |x| @intCast(x) else c.args[3].arg.i;
++            try r.d.check(r.d.api.cuMemsetD32Async(try r.tensorAddr(t[2]), @bitCast(@as(i32, @intCast(lo))), p.n, s), "cuMemsetD32Async");
++        }
+         return;
+     }
+     if (g != null and std.mem.eql(u8, step, "embed")) {
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_finish.zig b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+index da7051079..b0e2e2001 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_finish.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+@@ -142,6 +142,7 @@ pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
+         const end = f.slot.pos;
+         const tl = ced.tailOf(end);
+         if (tl.m == 0) return error.BadWindow;
++        // batched runs take whole tails only (target.zig `replays` leaves a saved reply's to `finish`)
+         if (!f.slot.ced.covers(tl.r0, end)) {
+             log.err("CED replay of [{d}, {d}), but the stash holds [{d}, {d})", .{ tl.r0, end, f.slot.ced.lo(), f.slot.ced.hi });
+             return error.StashGap;
+@@ -191,12 +192,20 @@ pub fn finish(f: *Forward) !void {
+     if (st.mode != .replay) return;
+     if (f.slot.pending != null) return error.BadWindow;
+     const end = f.slot.pos;
+-    const t = ced.tailOf(end);
+-    if (t.m == 0) return;
+-    if (!f.slot.ced.covers(t.r0, end)) {
+-        log.err("CED replay of [{d}, {d}), but the stash holds [{d}, {d})", .{ t.r0, end, f.slot.ced.lo(), f.slot.ced.hi });
++    const tail = ced.tailOf(end);
++    if (tail.m == 0) return;
++    // over a saved reply the decoder's rings hold the rows before the stash: only the stashed rows replay
++    const rp = f.slot.ced.replay(tail.r0, end, f.keep_reply) orelse {
++        log.err("CED replay of [{d}, {d}), but the stash holds [{d}, {d})", .{ tail.r0, end, f.slot.ced.lo(), f.slot.ced.hi });
+         return error.StashGap;
++    };
++    if (rp.m == 0) {
++        try k4Release(f);
++        try longpf.release(&st.long, f.runner);
++        st.taps_rows = 0;
++        return;
+     }
++    const t: ced.Tail = .{ .r0 = rp.at, .m = rp.m };
+     try ready(f);
+     var sa = std.heap.ArenaAllocator.init(f.gpa);
+     defer sa.deinit();
+@@ -209,6 +218,8 @@ pub fn finish(f: *Forward) !void {
+     f.ids = ids;
+     f.slot.pending = .{ .start = t.r0, .n = t.m };
+     defer f.slot.pending = null;
++    f.replay_floor = rp.floor;
++    defer f.replay_floor = null;
+     st.layers = layers;
+     st.moe = 0;
+     f.runner.glue = .{ .ctx = f, .run = glueFn };
+diff --git a/zig/src/families/deepseek_v41/forward_types.zig b/zig/src/families/deepseek_v41/forward_types.zig
+index 0f9b3cc86..3efd1034d 100644
+--- a/zig/src/families/deepseek_v41/forward_types.zig
++++ b/zig/src/families/deepseek_v41/forward_types.zig
+@@ -16,10 +16,16 @@ pub fn StashOf(comptime ring_rows: u32) type {
+         from: u64 = 0,
+         hi: u64 = 0,
+         ids: [ring_rows]u32 = @splat(0),
++        /// The decoder's own rings hold [dec, from): set by a gap over decoded rows. Never serialized.
++        dec: ?u64 = null,
+ 
+-        /// A segment at `start`; a gap starts the stash over there.
++        /// A segment at `start`; a gap starts the stash over there. A forward gap is rows the decoder
++        /// ran on (decode), so the decoder rings stay valid from the old stash's first row to `start`.
+         pub fn extend(s: *@This(), start: u64, ids: []const u32) void {
+-            if (s.hi != start) s.from = start;
++            if (s.hi != start) {
++                s.dec = if (s.hi < start and s.hi > 0) s.lo() else null;
++                s.from = start;
++            }
+             for (ids, 0..) |t, i| s.ids[@intCast((start + i) % ring_rows)] = t;
+             s.hi = start + ids.len;
+         }
+@@ -34,6 +40,20 @@ pub fn StashOf(comptime ring_rows: u32) type {
+             return s.hi == end and s.lo() <= r0 and end - r0 <= keep;
+         }
+ 
++        /// The decoder replay of the tail [r0, end): the stashed rows [at, end), each row's window from `floor`.
++        pub const Replay = struct { at: u64, m: u32, floor: u64 };
++
++        /// `covers`, or (`keep_reply`) the stashed part of the tail over decoder rings that hold the rest;
++        /// m = 0: the decoder already ran to `end`. Null: a gap.
++        pub fn replay(s: *const @This(), r0: u64, end: u64, keep_reply: bool) ?Replay {
++            if (s.covers(r0, end)) return .{ .at = r0, .m = @intCast(end - r0), .floor = r0 };
++            if (!keep_reply or end - r0 > keep) return null;
++            if (s.hi < end and s.hi > 0) return .{ .at = end, .m = 0, .floor = end };
++            const d = s.dec orelse return null;
++            if (s.hi != end or s.from <= r0 or d >= s.from) return null;
++            return .{ .at = s.from, .m = @intCast(end - s.from), .floor = @max(d, r0) };
++        }
++
+         /// The ids of positions [r0, end) (`covers` first).
+         pub fn tail(s: *const @This(), r0: u64, end: u64, out: []u32) void {
+             for (out[0..@intCast(end - r0)], 0..) |*o, i| o.* = s.ids[@intCast((r0 + i) % ring_rows)];
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 25d78d2e6..0ce2fff7e 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -40,6 +40,8 @@ pub const Options = struct {
+     delta: bool = false,
+     /// TF_DSV41_SESSION_SLOTS=1: the store with several live slots too (default off)
+     several: bool = false,
++    /// TF_DSV41_SESSION_KEEP_REPLY (default 1): the served shape saves a turn's end, the reply included
++    keep_reply: bool = true,
+ };
+ 
+ fn flag(name: [:0]const u8) !bool {
+@@ -74,6 +76,7 @@ pub fn optionsFromEnv() !Options {
+     o.skip_covered = try flag("TF_DSV41_SESSION_SKIP_COVERED");
+     o.delta = try flag("TF_DSV41_SESSION_DELTA");
+     o.several = try flag("TF_DSV41_SESSION_SLOTS");
++    o.keep_reply = try @import("sys").environment.read(bool, "TF_DSV41_SESSION_KEEP_REPLY", o.keep_reply);
+     return o;
+ }
+ 
+@@ -428,6 +431,9 @@ pub const Sessions = struct {
+         const h = &s.hist[s.cur()];
+         if (h.items.len != s.f.slot.pos or s.f.slot.pending != null) return error.BadWindow;
+         if (pf.state(s.f).mode == .replay and s.f.slot.ced.hi != s.f.slot.pos) return error.BadWindow;
++        // a stash shorter than the tail leans on decoder rings an NVMe entry does not describe: no snapshot
++        const st = &s.f.slot.ced;
++        if (pf.state(s.f).mode == .replay and st.dec != null and st.from > 0 and st.hi - st.from < ced.keep) return null;
+         try s.f.sendSess(.prompt, 0);
+         if (h.items.len == 0) return null;
+         const snap = try s.snapshot();
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index ae4583873..8d667af62 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -168,6 +168,11 @@ pub const GpuTarget = struct {
+     }
+ 
+     /// TF_DSV41_SESSION_MARKS: 0 (default) | 1.
++    /// The served shape in replay mode saves a turn's end (TF_DSV41_SESSION_KEEP_REPLY).
++    fn keepsReply(t: *const GpuTarget) bool {
++        return t.f.keep_reply and pf.state(t.f).mode == .replay;
++    }
++
+     pub fn sessionMarksEnv() !bool {
+         return @import("sys").environment.read(bool, "TF_DSV41_SESSION_MARKS", false);
+     }
+@@ -724,6 +729,8 @@ pub const GpuTarget = struct {
+             const tl = ced.tailOf(end);
+             if (tl.m <= 32) continue;
+             if (q.slot < t.slot_media.len and t.slot_media[q.slot].plan.reads(tl.r0, end)) continue;
++            // a tail over a saved reply replays alone (`finish`: the stashed part only)
++            if (t.rows) |b| if (!b.ss.state(q.slot).ced.covers(tl.r0, end)) continue;
+             segs[n] = .{ .slot = q.slot, .start = tl.r0, .ids = ids[tl.r0..end] };
+             n += 1;
+         }
+@@ -856,13 +863,29 @@ pub const GpuTarget = struct {
+                     try b.release(slot);
+                 };
+                 return;
++            } else if (t.keepsReply()) {
++                // the unverified window goes; the entry ends at the last kept row
++                try b.drop(slot);
++                b.saveTurn(slot, ss) catch |e| {
++                    if (!quiet) std.log.scoped(.dsv41).warn("sessions: slot {d}: the turn's end not saved ({t})", .{ slot, e });
++                    try b.release(slot);
++                };
++                return;
+             };
+             return b.release(slot);
+         }
+         if (slot != 0) return error.Slots;
+         t.tree.clear();
+         if (t.sessions) |ss| {
+-            if (t.own_prefill and t.prompt_tail == .verify) return t.f.release();
++            if (t.own_prefill and t.prompt_tail == .verify) {
++                if (!t.keepsReply()) return t.f.release();
++                if (t.f.slot.pending != null) try t.f.drop();
++                _ = ss.save() catch {
++                    try t.f.release();
++                    return;
++                };
++                return;
++            }
+             if (t.f.slot.pending) |w| try t.f.keep(w.n - 1);
+             _ = ss.save() catch {
+                 try t.f.release();
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index cc6cb6424..969a105ff 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -110,6 +110,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_SESSION_SKIP_COVERED", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_DELTA", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_SLOTS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_SESSION_KEEP_REPLY", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1, the default: the served replay shape saves a turn's end, the reply included; 0: prompt snapshots only)" },
+     .{ .name = "TF_DSV41_ENGRAM_QD", .scope = .dsv41, .kind = .u32, .forms = "a whole reader-thread count from 0 to 4294967295 (0 reads serially)" },
+     .{ .name = "TF_DSV41_ENGRAM_READERS", .scope = .dsv41, .kind = .u32, .max = 32, .forms = "a whole reader-thread count from 0 to 32 (0 reads serially)" },
+     .{ .name = "TF_DSV41_GEN_STREAMS", .scope = .dsv41, .kind = .size, .min = 1, .forms = "a whole request count from 1 to the native size maximum" },
+-- 
+2.53.0
+

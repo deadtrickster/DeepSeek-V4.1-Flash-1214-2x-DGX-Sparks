@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (ik/session-keeps-reply)
+
+- **Patch `0136` (`0136-dsv41-0136-session-keeps-generated-tokens.patch`):** the served replay shape saves a turn's end, reply included. Before, only prompt snapshots were saved and the next turn re-prefilled the previous reply (turn 2 resumed at the last 16-token grid point of turn 1's prompt). A resumed turn replays only its stashed rows, over decoder rings that already hold the reply. `SESSION_KEEP_REPLY=0` (`TF_DSV41_SESSION_KEEP_REPLY=0`) restores the old behaviour. Thinking-mode chats without tools still drop the previous reasoning in the template, so they resume at the prompt snapshot as before.
+
 ## 2026-12-23 (v1.6.1)
 
 - **CUDA graph capture resilience & stream-isolation fix (PR [#314](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/314), `@hackenschere`):**
