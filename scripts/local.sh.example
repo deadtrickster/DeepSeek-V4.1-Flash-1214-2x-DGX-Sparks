@@ -41,6 +41,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # ARENA=pack                     # pack ~3,090 permanent boot GPU buffers into 1 contiguous mapping
 # EX_STACKS=1                    # read routed+shared expert suh/svh stacks in place (~0.55 GiB GPU RAM saved/Spark)
 # STREAM_LAZY=1                  # allocate 256 MiB 1M-ctx stream top-k scratch only during streaming prefills
+# STREAM_SEARCH=1                # faster context search for long prompts (0: the Triton kernel; needs prepare.sh)
 
 # Optional prompt segment size in rows. Leave unset for the engine default.
 # Use multiples of 16 from 32 to 2048 (4096 only with PF_4K=1).

@@ -3,6 +3,7 @@
 #   - engram-token-map.bin (via tf-dsv41-token-map in $IMAGE)
 #   - rope.bin             (via dsv41_rope_tables.py in $IMAGE, CONTEXT + 2048 rows)
 #   - sigs.json & aot/     (Triton AOT cubins for sm_121, enumerated by tf-dsv41-assets aot-needs for both ranks)
+#   - STREAM_SEARCH=1:     the context search kernels in aot/ replaced by tools/stream_search (originals in triton-originals/)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 source ./scripts/config.sh
@@ -106,6 +107,18 @@ for r in 0 1; do
       --have /assets/aot \
       --out /assets/aot
 done
+
+# 6. Context search of long prompts: our CUDA source instead of the Triton kernel, only if both give identical lists on this GPU
+stream_search() {
+  docker run --rm --network none --gpus all --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "$ASSETS_DIR:/assets" -v "$STREAM_SEARCH_DIR:/src:ro" --entrypoint python3 "$IMAGE" /src/swap.py "$1" /assets
+}
+if [[ "$STREAM_SEARCH" == 1 ]]; then
+  log "Comparing the faster context search with the Triton kernel on this GPU (STREAM_SEARCH=1)"
+  stream_search on || warn "the faster context search was not installed; the Triton kernel stays in use"
+elif [[ -e "$ASSETS_DIR/stream-search.json" ]]; then
+  stream_search off || die "could not put the Triton context search back"
+fi
 
 [[ -s "$ASSETS_DIR/engram-token-map.bin" && -s "$ASSETS_DIR/rope.bin" && -s "$ASSETS_DIR/aot/aot.json" ]] || \
   die "Asset generation incomplete in $ASSETS_DIR"

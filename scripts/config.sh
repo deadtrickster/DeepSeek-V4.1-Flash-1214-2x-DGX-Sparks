@@ -267,6 +267,9 @@ ENGINE_NCCL_TRIM="${ENGINE_NCCL_TRIM:-1}"
 ARENA="${ARENA:-${TF_DSV41_ARENA:-pack}}"
 EX_STACKS="${EX_STACKS:-${TF_DSV41_EX_STACKS:-1}}"
 STREAM_LAZY="${STREAM_LAZY:-${TF_DSV41_STREAM_LAZY:-1}}"
+# STREAM_SEARCH=1: long prompts use tools/stream_search/stream_search.cu for the context search instead of the compiled Triton kernel
+# (same keys and scores in every list). prepare.sh compares both on this GPU first; 0 keeps the Triton kernel. Changing it needs prepare.sh.
+STREAM_SEARCH="${STREAM_SEARCH:-1}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
 VISION_ADAPTIVE_TOKENS="${VISION_ADAPTIVE_TOKENS:-0}"
 _VISION_IDLE_UNLOAD_EXPLICIT=0
@@ -698,6 +701,7 @@ model_fingerprint() {
 }
 
 PREPARED_MARKER="$STATE_DIR/prepared"
+STREAM_SEARCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/tools/stream_search"
 prepared_state() {
   # A later substitution in the array would mask a failed checkpoint read.
   local fingerprint
@@ -717,6 +721,8 @@ prepared_state() {
      "parallel=$PARALLEL"
      "drafts=$DRAFTS"
      "w=$(worker_host 1)")
+  # The kernel source is part of the assets: a new version has to be compared and swapped in again.
+  [[ "$STREAM_SEARCH" != 1 ]] || f+=("stream_search=$(sha256sum "$STREAM_SEARCH_DIR/stream_search.cu" 2>/dev/null | cut -c1-12)")
   # Segment size changes AOT ring variants. Keep the stock marker byte-for-byte.
   if [[ "$PF_4K" == 1 ]]; then
     f+=("prefill_rows=4096")
