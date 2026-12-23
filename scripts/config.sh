@@ -665,6 +665,12 @@ dsv41_engine_env() {
   if [[ "$ENGINE_MALLOC_TUNING" == 1 ]]; then
     _out+=("MALLOC_ARENA_MAX=2" "MALLOC_MMAP_THRESHOLD_=131072" "MALLOC_TRIM_THRESHOLD_=131072")
   fi
+  # engine switches without a recipe name of their own, and NCCL's, for both ranks: EXTRA_ENV="TF_NAME=value NCCL_NAME=value". Last, so it wins over the recipe's own value.
+  local _kv
+  for _kv in ${EXTRA_ENV:-}; do
+    [[ "$_kv" =~ ^(TF|NCCL)_[A-Z0-9_]+=.*$ ]] || die "EXTRA_ENV: '$_kv' is not TF_NAME=value or NCCL_NAME=value"
+    _out+=("$_kv")
+  done
 }
 
 # Compatibility stubs for stop.sh (formerly scripts/port.sh)
