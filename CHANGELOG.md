@@ -3,6 +3,7 @@
 ## Unreleased (ik/session-keeps-reply)
 
 - **Patch `0136` (`0136-dsv41-0136-session-keeps-generated-tokens.patch`):** the served replay shape saves a turn's end, reply included. Before, only prompt snapshots were saved and the next turn re-prefilled the previous reply (turn 2 resumed at the last 16-token grid point of turn 1's prompt). A resumed turn replays only its stashed rows, over decoder rings that already hold the reply. `SESSION_KEEP_REPLY=0` (`TF_DSV41_SESSION_KEEP_REPLY=0`) restores the old behaviour. Thinking-mode chats without tools still drop the previous reasoning in the template, so they resume at the prompt snapshot as before.
+- **Patch `0137` (`0137-dsv41-0137-turn-end-saved-before-next-lookup.patch`):** with `PREFILL_PIECES=1` the rounds settled deferred releases after the next pass had looked up the store, so 0136's turn-end entry was saved too late for the next turn of the same chat. Releases now settle at the end of each round when `SESSION_KEEP_REPLY=1`.
 
 ## 2026-12-23 (v1.6.1)
 
