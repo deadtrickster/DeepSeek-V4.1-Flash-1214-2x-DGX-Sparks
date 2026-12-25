@@ -9,6 +9,8 @@
 # With the spill tier on (SPILL_GIB, scripts/port.sh) STOP_TIMEOUT defaults to 90 s (SPILL_FLUSH_MS rounded up to
 # seconds, plus 30), so the ranks can write what still waits; each rank's spill files written as root are then given
 # back to the owner of its spill directory.
+# With SESSION_DISK=1 rank 0 drains (20 s), then parks idle chats to /sessions (SESSION_STOP_S, 0269) and stops the
+# workers itself: it is stopped first, with STOP_TIMEOUT defaulting to 20 + SESSION_STOP_S + 40, and the workers after.
 # Usage: ./stop.sh      Env: CONTAINER_NAME, PORT, WORKER (see scripts/config.sh), STOP_TIMEOUT,
 #                       LOG_DIR, LOG_KEEP
 #   DRY_RUN=1 ./stop.sh   says what it would stop, and on which Spark, and stops nothing
@@ -33,6 +35,10 @@ fi
 if [[ -z "${STOP_TIMEOUT:-}" ]] && (( here )); then
   _spill=$(docker inspect -f '{{index .Config.Labels "tf.recipe.spill"}}' "$CONTAINER_NAME" 2>/dev/null || true)
   [[ -z "$_spill" || "$_spill" == '<no value>' ]] || STOP_TIMEOUT=$(port_stop_timeout)
+fi
+# rank 0 drains, parks idle chats, then stops the workers itself (0269); a SIGKILL inside that loses the chats
+if [[ -z "${STOP_TIMEOUT:-}" && "$SESSION_DISK" == 1 && "$SESSION_STOP_S" != 0 ]]; then
+  STOP_TIMEOUT=$((20 + SESSION_STOP_S + 40))
 fi
 workers=$(configured_workers)
 nw=$(wc -w <<<"$workers")
@@ -108,9 +114,10 @@ stop_worker() {
   worker "$1" "docker rm -f '$CONTAINER_NAME' >/dev/null" || { warn "could not stop rank $1 on $h"; return 1; }
   log "Stopped and removed rank $1 on $h${saved:+; its log there: $saved}"
 }
+# rank 0 first: a worker stopped under it ends the pair at once, its drain and its park cut (0269)
+if (( here )); then stop_here; fi
 wpids=()
 for i in $workers; do if (( there[i] )); then stop_worker "$i" & wpids+=($!); fi; done
-if (( here )); then stop_here; fi
 docker rm -f "${VISION_CONTAINER:-dsv41-vision}" >/dev/null 2>&1 || true
 for i in $workers; do worker "$i" "docker rm -f '${VISION_CONTAINER:-dsv41-vision}' >/dev/null 2>&1; true" 2>/dev/null || true; done
 failed=0

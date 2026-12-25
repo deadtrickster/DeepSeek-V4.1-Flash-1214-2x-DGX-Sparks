@@ -23,6 +23,8 @@ esac
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 [[ "$VISION" =~ ^[01]$ ]] || die "VISION must be 0 or 1"
 [[ "$SESSION_DISK" =~ ^[01]$ ]] || die "SESSION_DISK must be 0 or 1, not $SESSION_DISK"
+[[ "$SESSION_STOP_S" =~ ^[0-9]+$ ]] || die "SESSION_STOP_S is whole seconds (0: off), not $SESSION_STOP_S"
+[[ -z "$SESSION_STOP_GIB" || "$SESSION_STOP_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "SESSION_STOP_GIB is a number of GiB, not $SESSION_STOP_GIB"
 [[ "$ENGINE_MALLOC_TUNING" =~ ^[01]$ ]] || die "ENGINE_MALLOC_TUNING must be 0 or 1"
 [[ "$ENGINE_NCCL_TRIM" =~ ^[01]$ ]] || die "ENGINE_NCCL_TRIM must be 0 or 1"
 [[ "$VISION_CONTAINER" != "$CONTAINER_NAME" ]] || die "VISION_CONTAINER must differ from CONTAINER_NAME"
@@ -796,6 +798,8 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$RUNTIME_CACHE_DIR:/cache"
       -v "$RUNTIME_CACHE_DIR/file-digests:/root/.cache/tensorfold/file-digests")
 [[ "$SESSION_DISK" != 1 ]] || here+=(-v "$SESSIONS_DIR:/sessions")
+# a bare docker stop (a reboot, another tool) still leaves rank 0 its drain and its park of idle chats (0269)
+[[ "$SESSION_DISK" != 1 || "$SESSION_STOP_S" == 0 ]] || here+=(--stop-timeout $((20 + SESSION_STOP_S + 40)))
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
 ATTIC_ENV_R0=()
 if (( ATTIC_ACTIVE[0] == 1 )); then

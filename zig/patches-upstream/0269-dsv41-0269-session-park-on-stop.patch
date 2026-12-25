@@ -1,0 +1,411 @@
+From 0744e7889aff5d3f92dcc6509d183c5fd633b12a Mon Sep 17 00:00:00 2001
+From: Iliia Khaprov <i.khaprov@gmail.com>
+Date: Fri, 25 Dec 2026 16:51:10 +0100
+Subject: [PATCH] dsv41: 0141 a planned stop parks idle conversations to NVMe
+
+A stop drained requests and exited, so every chat still resident in the
+KV pool was lost and the next turn prefilled from 0. Served.close now
+parks idle leaves, most recently used first, before the followers stop:
+rank 0 sends op_sess_park per entry and every rank evicts it through the
+store as an admission's spill does. TF_DSV41_SESSION_STOP_S (60) and
+TF_DSV41_SESSION_STOP_GIB (90% of the tier's budget) bound it. Written
+files are restamped so a restart's scan keeps their recency. Session
+protocol 7.
+---
+ docs/environment-names.md                     |  2 +
+ docs/environment.md                           |  2 +
+ zig/src/families/deepseek_v41/forward.zig     |  3 +
+ .../families/deepseek_v41/forward_follow.zig  | 13 ++++
+ .../families/deepseek_v41/serve_engine.zig    | 16 ++++
+ .../deepseek_v41/session_protocol.zig         |  4 +-
+ .../families/deepseek_v41/sessions_gpu.zig    | 73 ++++++++++++++++++-
+ zig/src/platform/environment_deepseek.zig     |  2 +
+ zig/src/sessions/disk.zig                     | 16 ++++
+ zig/src/sessions/store.zig                    |  7 ++
+ zig/src/sessions/store_test.zig               | 57 +++++++++++++++
+ 11 files changed, 192 insertions(+), 3 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 85e3981888..ee7ffb2ed6 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -613,6 +613,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_SESSION_SLOTS_TIERS` | tool | logs |
+ | `TF_DSV41_SESSION_SLOTS_TURNS` | tool | other |
+ | `TF_DSV41_SESSION_STAGING_MIB` | tool, test | other |
++| `TF_DSV41_SESSION_STOP_GIB` | tool, test | other |
++| `TF_DSV41_SESSION_STOP_S` | tool, test | other |
+ | `TF_DSV41_SHORT_JOIN` | tool, test | other |
+ | `TF_DSV41_SLOTS` | tool, test | other |
+ | `TF_DSV41_SLOT_DRAFTS` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index e298a1a8e3..ec17705575 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -647,6 +647,8 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_SESSION_RAM_MIB` | a whole count 0..18446744073709551615 (default existing budget) |
+ | `TF_DSV41_SESSION_STAGING_MIB` | a whole session staging MiB count from 0 to 4294967295 (unset: 128; blank refused) |
+ | `TF_DSV41_SESSION_DISK_GIB` | a finite number from 0 to 17179869183 (default existing budget) |
++| `TF_DSV41_SESSION_STOP_S` | whole seconds from 0 to 4294967295 a planned stop parks idle chats to the NVMe tier, most recent first (unset: 60; 0: none; blank refused) |
++| `TF_DSV41_SESSION_STOP_GIB` | a finite nonnegative GiB count a planned stop writes at most (unset: 90% of TF_DSV41_SESSION_DISK_GIB; blank refused) |
+ | `TF_DSV41_SESSION_RESIDENT_GIB` | a finite nonnegative idle-resident byte budget in GiB up to 17179869183 (unset: unlimited; 0: none idle; blank refused) |
+ | `TF_SESSIONS_DISK_URING` | 0 or 1 (0 keeps the sequential chunk preads; unset or blank: batched reads on one io_uring) |
+ | `TF_DSV41_ENGRAM_WARM` | 0 or 1 |
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index 45f9a3ff6e..065401ab32 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -511,6 +511,8 @@ pub const Forward = struct {
+         reset: *const fn (ptr: *anyopaque) anyerror!void,
+         /// a request's pool admission (op_sess_admit's message): the leader's spills evicted, its pages reserved
+         admit: ?*const fn (ptr: *anyopaque, msg: []const i64) anyerror!void = null,
++        /// a planned stop's park of an idle entry (op_sess_park); null: the stop's parks are done
++        park: ?*const fn (ptr: *anyopaque, id: ?u32) anyerror!void = null,
+     };
+ 
+     pub const op_calib_mark = fwd_follow.op_calib_mark;
+@@ -524,6 +526,7 @@ pub const Forward = struct {
+     pub const sendRewind = fwd_follow.sendRewind;
+     pub const sendSess = fwd_follow.sendSess;
+     pub const sendSessAdmit = fwd_follow.sendSessAdmit;
++    pub const sendSessPark = fwd_follow.sendSessPark;
+ 
+     /// The drafter's operations a follower runs (dspark_gpu.zig): its collectives pair up with the leader's.
+     pub const Drafter = struct {
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index ef6c1a8a71..7311749eb9 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -40,6 +40,8 @@ pub const op_sess_prompt: i64 = 45;
+ pub const op_sess_admit: i64 = 48;
+ /// 49: [op, id, position, key words, ids...] a resume inside entry `id`, whose position is given, after `ids`
+ pub const op_sess_rewind: i64 = 49;
++/// 50: [op, id] a planned stop parks idle entry `id` to the NVMe tier; [op, -1] the stop's parks are done
++pub const op_sess_park: i64 = 50;
+ 
+ /// 52: [op, segments, (slot, start, rows) a segment, ids...]; 53: [op, n, slots...] (ops 52-55: prefill runs)
+ pub const op_pf_multi: i64 = 52;
+@@ -201,6 +203,11 @@ pub fn sendSessAdmit(f: *Forward, need: u32, spills: []const u32, key: []const u
+     try f.link.?.send(msg.items);
+ }
+ 
++/// Rank 0: a planned stop's park of entry `id` (null: the parks are done) to the followers, before running it.
++pub fn sendSessPark(f: *Forward, id: ?u32) !void {
++    if (f.leads()) try f.link.?.send(&.{ op_sess_park, if (id) |x| x else -1 });
++}
++
+ pub fn dsResetOp() [1]i64 {
+     return .{op_ds_reset};
+ }
+@@ -350,6 +357,12 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+             const run_ = x.admit orelse return error.BadPlan;
+             try run_(x.ptr, msg);
+         },
++        op_sess_park => {
++            const x = f.sess orelse return error.BadPlan;
++            const run_ = x.park orelse return error.BadPlan;
++            if (msg.len != 2 or msg[1] < -1 or msg[1] > std.math.maxInt(u32)) return error.BadPlan;
++            try run_(x.ptr, if (msg[1] < 0) null else @intCast(msg[1]));
++        },
+         op_pf_multi => {
+             const ns: usize = @intCast(msg[1]);
+             if (ns == 0 or ns > 16 or msg.len < 2 + 3 * ns) return error.BadPlan;
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index dd5f101254..45f16b29fe 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -449,6 +449,7 @@ pub const Served = struct {
+             sh.deinit();
+             gpa.destroy(sh);
+         }
++        parkOnStop(s);
+         s.m.f.stop() catch {}; // the followers' loops end
+         if (s.phases) |x| {
+             x.flush(gpa, s.io);
+@@ -467,6 +468,21 @@ pub const Served = struct {
+     }
+ };
+ 
++/// A planned stop: idle chats to NVMe before the followers stop, so the next start resumes them (sessions_gpu.zig).
++fn parkOnStop(s: *Served) void {
++    const x = s.m.sessions orelse return;
++    s.m.ctx.makeCurrent() catch |err| {
++        std.log.scoped(.dsv41).warn("sessions: no park at stop: the context ({t})", .{err});
++        return;
++    };
++    const r = x.parkOnStop() catch |err| {
++        std.log.scoped(.dsv41).warn("sessions: park at stop failed ({t}); chats still in RAM are lost", .{err});
++        return;
++    };
++    if (r.idle == 0) return;
++    std.log.scoped(.dsv41).info("sessions: stop parked {d} of {d} idle conversations to NVMe ({d:.2} GiB written) in {d:.1} s{s}{s}", .{ r.parked, r.idle, @as(f64, @floatFromInt(r.bytes)) / (1 << 30), @as(f64, @floatFromInt(r.ns)) / 1e9, if (r.cut != null) "; cut by " else "", r.cut orelse "" });
++}
++
+ /// The engine as served, with each finished reply's prompt and reply ids appended to TF_DSV41_TRACE_TOKENS (when set).
+ pub const Recorder = struct {
+     gpa: Allocator,
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index 1ac2d33361..a083dff7c4 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -2,8 +2,8 @@
+ const std = @import("std");
+ const tp = @import("tp");
+ 
+-/// Reject older peers before either rank waits for the new image settings frame or v6 op_sess_admit key payload.
+-pub const identity = [2]i64{ 0x4453563431534553, 6 };
++/// Reject older peers before either rank waits for the new image settings frame or v6 op_sess_admit key payload or v7 op_sess_park.
++pub const identity = [2]i64{ 0x4453563431534553, 7 };
+ 
+ /// TF_DSV41_IMAGES / TF_DSV41_BIAS_VL as one boot frame ("DSV41IMG", bit 0 images, bit 1 the image bias): both decide
+ /// the bias tensors a rank loads and the prefill programs both ranks enter, so a rank set otherwise must refuse to boot.
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index d5b8d3f0c5..5f8f515efc 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -46,6 +46,10 @@ pub const Options = struct {
+     disk_thread: bool = false,
+     /// TF_DSV41_SESSION_KEEP_REPLY (default 1): the served shape saves a turn's end, the reply included
+     keep_reply: bool = true,
++    /// TF_DSV41_SESSION_STOP_S (default 60; 0: off): a planned stop parks idle chats to NVMe for up to this long
++    stop_s: u32 = 60,
++    /// TF_DSV41_SESSION_STOP_GIB: bytes the stop writes at most (null: 90% of the NVMe budget, so no trim takes them)
++    stop_bytes: ?u64 = null,
+ };
+ 
+ fn flag(name: [:0]const u8) !bool {
+@@ -88,6 +92,8 @@ pub fn optionsFromEnv() !Options {
+         return error.InvalidEnvironment;
+     }
+     o.keep_reply = try @import("sys").environment.read(bool, "TF_DSV41_SESSION_KEEP_REPLY", o.keep_reply);
++    o.stop_s = try @import("sys").environment.read(u32, "TF_DSV41_SESSION_STOP_S", o.stop_s);
++    if (try @import("sys").environment.read(?f64, "TF_DSV41_SESSION_STOP_GIB", null)) |v| o.stop_bytes = @intFromFloat(v * (1 << 30));
+     return o;
+ }
+ 
+@@ -129,6 +135,10 @@ pub const Sessions = struct {
+     disk_thread: bool = false,
+     /// the restore `startRestore` began for the operation at hand
+     restoring: ?*sessions.jobs.Job = null,
++    /// a planned stop's limits (Options.stop_s, stop_bytes) and the files it parked or found, most recent first
++    stop_s: u32 = 60,
++    stop_bytes: ?u64 = null,
++    stop_keys: std.ArrayList(sessions.prefix.Digest) = .empty,
+ 
+     pub const DsSet = struct { ctx: *anyopaque, set: *const fn (ctx: *anyopaque, slot: u32, valid: u64) void, get: ?*const fn (*anyopaque, u32) u64 = null };
+ 
+@@ -218,12 +228,14 @@ pub const Sessions = struct {
+         s.store = try Store.init(gpa, io, &kx.pool, kx.dev.store(), s.disk, policy(o));
+         errdefer s.store.deinit();
+         s.disk_thread = o.disk_thread and s.disk != null;
++        s.stop_s = o.stop_s;
++        s.stop_bytes = o.stop_bytes;
+         if (f.comm.world() > 1) s.agreement = try graphs.Agreement.init(f.runner.d, f.comm, f.runner.stream);
+         if (s.disk != null) {
+             const kept = if (s.agreement) |*a| try s.store.reconcileSplit(a.peer()) else try s.store.reconcile();
+             if (!quiet and kept > 0 and f.comm.rank() == 0) std.log.scoped(.dsv41).info("sessions: reconciled {d} saved conversations from NVMe", .{kept});
+         }
+-        f.sess = .{ .ptr = s, .reserve = reserveFn, .commit = commitFn, .save = saveFn, .restore = restoreFn, .reset = resetFn, .prompt = promptFn, .admit = admitFn, .rewind = rewindFn };
++        f.sess = .{ .ptr = s, .reserve = reserveFn, .commit = commitFn, .save = saveFn, .restore = restoreFn, .reset = resetFn, .prompt = promptFn, .admit = admitFn, .rewind = rewindFn, .park = parkFn };
+         return s;
+     }
+ 
+@@ -285,6 +297,64 @@ pub const Sessions = struct {
+         try s.applyAdmit(@intCast(msg[1]), ids.items);
+     }
+ 
++    fn parkFn(ptr: *anyopaque, id: ?u32) anyerror!void {
++        const s: *Sessions = @ptrCast(@alignCast(ptr));
++        if (id) |x| try s.parkIdle(x) else s.stampParked();
++    }
++
++    pub const StopPark = struct { idle: u32 = 0, parked: u32 = 0, bytes: u64 = 0, ns: u64 = 0, cut: ?[]const u8 = null };
++
++    /// Rank 0 at a planned stop, after the drain: idle chats parked to NVMe, most recently used first, within the
++    /// time and byte limits, every rank in the leader's order. A chat a file already holds costs nothing.
++    pub fn parkOnStop(s: *Sessions) !StopPark {
++        var r: StopPark = .{};
++        const d = s.disk orelse return r;
++        if (s.stop_s == 0) return r;
++        var leaves: std.ArrayList(u32) = .empty;
++        defer leaves.deinit(s.gpa);
++        try s.store.idleLeavesNewestFirst(&leaves);
++        r.idle = @intCast(leaves.items.len);
++        const cap = s.stop_bytes orelse d.opts.budget / 10 * 9;
++        const t0 = @import("phases.zig").nowNs();
++        const deadline = t0 + @as(u64, s.stop_s) * std.time.ns_per_s;
++        for (leaves.items) |id| {
++            if (@import("phases.zig").nowNs() >= deadline) {
++                r.cut = "TF_DSV41_SESSION_STOP_S";
++                break;
++            }
++            if (r.bytes >= cap) {
++                r.cut = "TF_DSV41_SESSION_STOP_GIB";
++                break;
++            }
++            const before = d.stats.bytes_written;
++            try s.f.sendSessPark(id);
++            try s.parkIdle(id);
++            r.bytes += d.stats.bytes_written - before;
++            r.parked += 1;
++        }
++        try s.f.sendSessPark(null);
++        s.stampParked();
++        r.ns = @import("phases.zig").nowNs() - t0;
++        return r;
++    }
++
++    /// One idle entry to the NVMe tier (every rank): parked, or dropped when the tier refuses it or a rank's write fails.
++    fn parkIdle(s: *Sessions, id: u32) !void {
++        const d = s.disk orelse return error.NoDisk;
++        if (!s.store.index.has(id) or !s.store.entry(id).ram) return error.BadPlan;
++        const key = s.store.entry(id).key;
++        _ = try s.store.evict(id);
++        try s.settleParks();
++        if (d.get(key) != null) try s.stop_keys.append(s.gpa, key);
++    }
++
++    /// The stop's files restamped so a restart's scan orders them as they were used: the most recent newest.
++    fn stampParked(s: *Sessions) void {
++        const d = s.disk orelse return;
++        _ = d.stampNewestFirst(s.stop_keys.items);
++        s.stop_keys.clearRetainingCapacity();
++    }
++
+     pub fn drain(s: *Sessions) !void {
+         try s.f.runner.stream.synchronize();
+         try s.kx.dev.io.synchronize();
+@@ -301,6 +371,7 @@ pub const Sessions = struct {
+         if (s.disk) |d| d.close();
+         for (s.hist) |*h| h.deinit(s.gpa);
+         for (s.keys) |*k| k.deinit(s.gpa);
++        s.stop_keys.deinit(s.gpa);
+         s.names.deinit();
+         s.gpa.destroy(s);
+     }
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index b11ce6b540..ef77284db2 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -75,6 +75,8 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_SESSION_RAM_MIB", .scope = .dsv41, .kind = .u64, .empty_default_only = true, .forms = "a whole count 0..18446744073709551615 (default existing budget)" },
+             .{ .name = "TF_DSV41_SESSION_STAGING_MIB", .scope = .dsv41, .kind = .u32, .blank_default = false, .forms = "a whole session staging MiB count from 0 to 4294967295 (unset: 128)" },
+             .{ .name = "TF_DSV41_SESSION_DISK_GIB", .scope = .dsv41, .kind = .real, .max = 17179869183, .empty_default_only = true, .forms = "a finite number from 0 to 17179869183 (default existing budget)" },
++            .{ .name = "TF_DSV41_SESSION_STOP_S", .scope = .dsv41, .kind = .u32, .blank_default = false, .forms = "whole seconds from 0 to 4294967295 a planned stop parks idle chats to the NVMe tier, most recent first (unset: 60; 0: none)" },
++            .{ .name = "TF_DSV41_SESSION_STOP_GIB", .scope = .dsv41, .kind = .real, .max = 17179869183, .blank_default = false, .forms = "a finite nonnegative GiB count a planned stop writes at most (unset: 90% of TF_DSV41_SESSION_DISK_GIB)" },
+             .{ .name = "TF_DSV41_SESSION_RESIDENT_GIB", .scope = .dsv41, .kind = .real, .max = 17179869183, .blank_default = false, .forms = "a finite nonnegative idle-resident byte budget in GiB (unset: unlimited; 0: none idle)" },
+             .{ .name = "TF_SESSIONS_DISK_URING", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (0 keeps the sequential chunk preads; unset or blank: batched reads on one io_uring)" },
+             .{ .name = "TF_DSV41_ENGRAM_WARM", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+diff --git a/zig/src/sessions/disk.zig b/zig/src/sessions/disk.zig
+index 373fb2f616..a1ecd0d92f 100644
+--- a/zig/src/sessions/disk.zig
++++ b/zig/src/sessions/disk.zig
+@@ -574,6 +574,22 @@ pub const Disk = struct {
+         try d.free_recs.append(d.gpa, id);
+     }
+ 
++    /// Files restamped a microsecond apart, the first newest, so a restart's `scan` orders them as `keys` does.
++    /// Returns how many took the stamp.
++    pub fn stampNewestFirst(d: *Disk, keys: []const Digest) u32 {
++        var ts: linux.timespec = undefined;
++        if (linux.errno(linux.clock_gettime(.REALTIME, &ts)) != .SUCCESS) return 0;
++        const now: i64 = @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
++        var n: u32 = 0;
++        for (keys, 0..) |k, i| {
++            const ns = now - @as(i64, @intCast(i)) * std.time.ns_per_us;
++            var nb: [48]u8 = undefined;
++            const t = [2]linux.timespec{ linux.UTIME.OMIT, .{ .sec = @intCast(@divFloor(ns, std.time.ns_per_s)), .nsec = @intCast(@mod(ns, std.time.ns_per_s)) } };
++            if (linux.errno(linux.utimensat(d.dir.handle, fileName(k, "tfs", &nb), &t, 0)) == .SUCCESS) n += 1;
++        }
++        return n;
++    }
++
+     /// Deletes a written file the index never took (Store: a park another rank could not write).
+     pub fn discard(d: *Disk, key: Digest) void {
+         var nb: [48]u8 = undefined;
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index cf8d90f4f2..b49945f636 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -620,6 +620,13 @@ pub const Store = struct {
+         return @import("reconcile_split.zig").reconcile(s, peer);
+     }
+ 
++    /// Idle RAM leaves, most recently used first: what a planned stop parks before the process exits.
++    pub fn idleLeavesNewestFirst(s: *Store, out: *std.ArrayList(u32)) !void {
++        out.clearRetainingCapacity();
++        var id = s.newest;
++        while (id != none) : (id = s.index.get(id).extra.older) if (s.idleLeaf(id)) try out.append(s.gpa, id);
++    }
++
+     /// Idle resident chats and the pool bytes held by entries alone.
+     pub fn resident(s: *Store) struct { chats: u32, bytes: u64 } {
+         var n: u32 = 0;
+diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
+index 9c6261e613..1cd5c76015 100644
+--- a/zig/src/sessions/store_test.zig
++++ b/zig/src/sessions/store_test.zig
+@@ -648,3 +648,60 @@ test "a changed prompt resumes inside a longer entry, at the page where they par
+     try r.check(s, 1, cold.pos);
+     _ = try s.releaseAll();
+ }
++
++test "a planned stop: idle chats listed newest first, parked, and a restart's scan keeps that order" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmpRoot(gpa, &tmp, "stop");
++    defer gpa.free(root);
++    const a = try chatIds(gpa, 1, 9 * page);
++    defer gpa.free(a);
++    const b = try chatIds(gpa, 2, 6 * page);
++    defer gpa.free(b);
++    const c = try chatIds(gpa, 3, 7 * page);
++    defer gpa.free(c);
++    var keys: std.ArrayList(@import("prefix.zig").Digest) = .empty;
++    defer keys.deinit(gpa);
++    {
++        var r: Rank = undefined;
++        try r.init(gpa, root, 1, 0, .{ .skip_covered = false, .delta = false });
++        defer r.deinit();
++        const s = try r.pool.newSlot(64 * page);
++        _ = try turn(gpa, &r, s, 1, a[0 .. 5 * page + 10]);
++        _ = try turn(gpa, &r, s, 2, b);
++        _ = try turn(gpa, &r, s, 3, c);
++        try testing.expectEqualStrings("ram", try turn(gpa, &r, s, 1, a[0 .. 8 * page + 3]));
++        try testing.expectEqual(@as(u64, 0), r.store.stats.parks);
++        var leaves: std.ArrayList(u32) = .empty;
++        defer leaves.deinit(gpa);
++        try r.store.idleLeavesNewestFirst(&leaves);
++        var pos: [3]u64 = undefined;
++        try testing.expectEqual(@as(usize, 3), leaves.items.len);
++        for (leaves.items, &pos) |id, *p| p.* = r.store.entry(id).pos;
++        try testing.expectEqualSlices(u64, &.{ 8 * page + 3, 7 * page, 6 * page }, &pos);
++        for (leaves.items) |id| {
++            const key = r.store.entry(id).key;
++            _ = try r.store.evict(id);
++            try r.store.settleAll();
++            try testing.expect(r.disk.get(key) != null);
++            try keys.append(gpa, key);
++        }
++        try testing.expectEqual(@as(u64, 3), r.store.stats.parks);
++        try testing.expectEqual(@as(u32, 3), r.disk.stampNewestFirst(keys.items));
++    }
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{});
++    defer r.deinit();
++    try testing.expectEqual(@as(u32, 3), try r.store.reconcile());
++    // the tier's recency, oldest first: the reverse of the stop's order
++    var id = r.disk.oldest;
++    var i: usize = keys.items.len;
++    while (id != disk_mod.none) : (id = r.disk.recs.items[id].newer) {
++        i -= 1;
++        try testing.expectEqualSlices(u8, &keys.items[i], &r.disk.recs.items[id].key);
++    }
++    try testing.expectEqual(@as(usize, 0), i);
++    const s = try r.pool.newSlot(64 * page);
++    try testing.expectEqualStrings("disk", try turn(gpa, &r, s, 1, a));
++}
+-- 
+2.53.0
+

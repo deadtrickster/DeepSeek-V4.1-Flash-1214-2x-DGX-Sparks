@@ -144,6 +144,10 @@ SESSION_REWIND="${SESSION_REWIND:-1}"
 # NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
 SESSION_DISK="${SESSION_DISK:-1}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
+# 0269: a planned stop parks idle chats to /sessions for up to SESSION_STOP_S (0: off) and SESSION_STOP_GIB (unset: 90%
+# of SESSION_DISK_GIB), most recent first, so a restart resumes them
+SESSION_STOP_S="${SESSION_STOP_S:-60}"
+SESSION_STOP_GIB="${SESSION_STOP_GIB:-}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off)
@@ -533,7 +537,9 @@ dsv41_engine_env() {
       "TF_DSV41_SESSION_DISK=/sessions"
       "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
       "TF_DSV41_SESSION_DISK_MIN=1024"
+      "TF_DSV41_SESSION_STOP_S=$SESSION_STOP_S"
     )
+    [[ -z "$SESSION_STOP_GIB" ]] || _out+=("TF_DSV41_SESSION_STOP_GIB=$SESSION_STOP_GIB")
   fi
   [[ -z "$PF_WS_FLOOR_GIB" ]] || _out+=("TF_DSV41_PF_WS_FLOOR_GIB=$PF_WS_FLOOR_GIB")
   [[ -z "$GRAPH_FLOOR_GIB" ]] || _out+=("TF_DSV41_GRAPH_FLOOR_GIB=$GRAPH_FLOOR_GIB")

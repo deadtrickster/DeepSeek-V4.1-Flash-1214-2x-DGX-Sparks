@@ -218,6 +218,22 @@ class StopSh(ScriptTest):
         for h in ["head", "w1"]:
             self.assertEqual(self.left(h), [], h)
 
+    def test_rank0_stops_first_with_time_to_park(self):
+        # 0269: rank 0 drains and parks idle chats, then stops the workers; a worker stopped under it ends the pair
+        self.all_up()
+        code, out = self.run_script(["stop.sh"])
+        self.assertEqual(code, 0, out)
+        stops = [l for l in (self.sim / "docker.log").read_text().splitlines() if " docker stop " in l]
+        self.assertEqual([l.split()[0] for l in stops], ["head", "w1"], stops)
+        self.assertIn("docker stop -t 120 ", stops[0])
+
+    def test_stop_timeout_without_park(self):
+        self.all_up()
+        code, out = self.run_script(["stop.sh"], {"SESSION_STOP_S": "0"})
+        self.assertEqual(code, 0, out)
+        stops = [l for l in (self.sim / "docker.log").read_text().splitlines() if " docker stop " in l]
+        self.assertIn("docker stop -t 30 ", stops[0])
+
     def test_nothing_to_stop_exits_zero(self):
         code, out = self.run_script(["stop.sh"])
         self.assertEqual(code, 0, out)
@@ -1568,7 +1584,20 @@ class SessionDiskToggle(StartRestart):
         self.assertIn("TF_DSV41_SESSION_DISK=/sessions", out)
         self.assertIn("TF_DSV41_SESSION_DISK_GIB=64", out)
         self.assertIn("TF_DSV41_SESSION_DISK_MIN=1024", out)
+        self.assertIn("TF_DSV41_SESSION_STOP_S=60", out)
+        self.assertNotIn("TF_DSV41_SESSION_STOP_GIB", out)
+        self.assertIn("--stop-timeout 120", out)
         self.assertIn(":/sessions", out)
+
+    def test_stop_park_knobs(self):
+        code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "SESSION_STOP_S": "0", "SESSION_STOP_GIB": "8"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TF_DSV41_SESSION_STOP_S=0", out)
+        self.assertIn("TF_DSV41_SESSION_STOP_GIB=8", out)
+        self.assertNotIn("--stop-timeout", out)
+        for bad in ({"SESSION_STOP_S": "1.5"}, {"SESSION_STOP_GIB": "lots"}):
+            code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", **bad})
+            self.assertNotEqual(code, 0, out)
 
     def test_zero_omits_session_disk_env_and_mounts_on_both_ranks(self):
         code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0", "SESSION_DISK": "0"})
