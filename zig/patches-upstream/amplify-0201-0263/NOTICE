@@ -1,0 +1,38 @@
+DGX 2X AmPLIfy: DeepSeek-V4.1-Flash-1214 on two DGX Sparks
+Copyright 2026 PLI Labs
+
+Licensed under the Apache License, Version 2.0 (see LICENSE). If you redistribute this work or a modified version of it, keep this NOTICE file and state
+what you changed (Apache-2.0, section 4).
+
+This repository changes and quotes work of others, which keeps its own copyright and licence:
+
+TensorFold
+  https://github.com/ashhart/TensorFold (commit 83b5b7f186570f74066f31454b43f499d54a8628)
+  TensorFold / Copyright 2026 TensorFold contributors / https://github.com/ashhart/TensorFold
+  Apache License, Version 2.0. patches/engine/0201 to 0263 modify its files; 0225, 0230 and 0232
+  carry over changes of its other branches (fec7a61cd7, bff83f21cb, 79e082b8ae), adapted.
+
+DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks with TensorFold
+  https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (commit 1035d447, v1.6.1)
+  Copyright 2026 MiaAI-Lab. Apache License, Version 2.0. patches/engine/ applies on top of its patch series 0001 to 0135; patches/recipe/ modifies its files.
+  Its own NOTICE and CREDITS name the third-party work it builds on; they apply to a build made with this repository too.
+
+deepseek-v41-tensorfold-spark
+  https://github.com/jayleaton/deepseek-v41-tensorfold-spark
+  Copyright 2026 Jay Leaton (https://x.com/jayleaton). Apache License, Version 2.0.
+  patches/engine/0220 contains its fused mixing kernel and row split (patches 0071, 0072), changed: wired to the recipe's engine, own rows for the Engram layers and
+  attention, both ranks' settings compared. 0221, 0243 and 0252 contain kernels after its patches 0082 and 0131, rewritten to keep the served kernels' order of arithmetic;
+  0256 follows its patch 0130. 0251 contains its prompt kernels (patches 0073, 0074, 0133 and later), there adapted from MiaAI-Lab's patches 0026 and 0032; changed: without the
+  16-bit sums and outputs and the widths this engine does not use. 0257 builds the same kernels for 4-bit weights.
+
+DeepSeek-V4.1-Flash-1214-BeastLlama
+  https://github.com/random-llama/DeepSeek-V4.1-Flash-1214-BeastLlama. Apache License, Version 2.0.
+  patches/engine/0218 and 0219 follow its order of a prompt's pieces in groups; the code is ours.
+
+hackenschere
+  patches/recipe/0001 to 0004 are the author's pull requests #317, #316 and #318 to that recipe, unchanged but for their place in the series.
+
+United States Code, title 28 (2018 edition, supplement V), tools/uscode-2023-title28.txt.gz
+  U.S. Government Publishing Office, https://www.govinfo.gov. A work of the United States Government, not subject to copyright (17 U.S.C. 105).
+
+No model weights, tables or compiled libraries are distributed here.
