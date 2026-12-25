@@ -1,0 +1,958 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:41:42 -0500
+Subject: [PATCH 260/263] dsv41 0260: TF_DSV41_PF_GROUP takes up to eight
+ pieces; a kept workspace has a number of its own for every prompt
+
+**Served at 4, as before:** eight was slower for everybody who waits and no faster to read (MEASURED on two Sparks).
+The second part mends TF_DSV41_PF_WS_KEEP=1, which we do not serve. Also: TF_DSV41_PROFILE shows a prompt's first 32K by 8K.
+---
+ docs/environment.md                           |   4 +-
+ .../deepseek_v41/block_prefill_group.zig      |   2 +-
+ .../deepseek_v41/engram_rows_test.zig         |  14 +-
+ zig/src/families/deepseek_v41/forward.zig     |   2 +-
+ .../deepseek_v41/forward_prefill_k4.zig       |   9 +-
+ .../deepseek_v41/pfgroup_forward_test.zig     |  74 +++++--
+ .../families/deepseek_v41/pfgroup_test.zig    | 207 ++++++++++--------
+ .../families/deepseek_v41/profile_rows.zig    |  43 ++--
+ zig/src/families/deepseek_v41/serve_knobs.zig |   2 +-
+ .../deepseek_v41/serve_knobs_apply.zig        |   2 +-
+ .../deepseek_v41/turns_sched_test.zig         |  21 +-
+ zig/src/platform/environment_deepseek.zig     |   2 +-
+ .../platform/environment_deepseek_test.zig    |   3 +-
+ zig/tests/cuda/deepseek_v41/x3gm_group.zig    |  11 +-
+ 14 files changed, 253 insertions(+), 143 deletions(-)
+
+diff --git a/docs/environment.md b/docs/environment.md
+index 0f64adc549..695eb3ce0e 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -688,9 +688,9 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_DENSE_CFG` | configuration id 0-7, optionally followed by group 1-1024 (default 8) |
+ | `TF_DSV41_PF_OVERLAP` | a whole count 0..8 (default 0) |
+ | `TF_DSV41_MHC_SITE_ROWS` | a whole count 0 or 256..4096, a multiple of 16 (default 0) |
+-| `TF_DSV41_PF_GROUP` | a whole count 0 or 2..4 (default 0): while one prompt is read and nothing else runs, this many pieces of 2,048 rows go through a layer together: attention, KV store, index and mHC a piece at a time as before, the routed experts once for all, so their weights leave memory once. The same bits with the same expert kernels. Takes about 1.3 GiB while such a prompt is read (4 pieces; 1.0 with `TF_DSV41_PF_MOE_FP8=1`); if that would leave less than `TF_DSV41_PF_WS_FLOOR_GIB` on a rank, the pieces run one at a time. Needs `TF_DSV41_PREFILL=replay` and `TF_DSV41_GM_V2=1`; not with `TF_DSV41_PF_4K`, `TF_DSV41_PF_TBO` or `TF_DSV41_PF_OVERLAP` |
++| `TF_DSV41_PF_GROUP` | a whole count 0 or 2..8 (default 0): while one prompt is read and nothing else runs, and beside chats that write with `TF_DSV41_LAYER_TURNS` (which then write between its layers), this many pieces of 2,048 rows go through a layer together: attention, KV store, index and mHC a piece at a time as before, the routed experts once for all, so their weights leave memory once. The same bits with the same expert kernels. Takes about 1.3 GiB while such a prompt is read (4 pieces; 1.0 with `TF_DSV41_PF_MOE_FP8=1`, and then 1.6 with 6 pieces and 2.1 with 8); if that would leave less than `TF_DSV41_PF_WS_FLOOR_GIB` on a rank, the pieces run one at a time. A request that comes meanwhile waits for the group in progress, twice as long with 8 pieces as with 4. Needs `TF_DSV41_PREFILL=replay` and `TF_DSV41_GM_V2=1`; not with `TF_DSV41_PF_4K`, `TF_DSV41_PF_TBO` or `TF_DSV41_PF_OVERLAP` |
+ | `TF_DSV41_PF_GROUP_SIDE` | 0 or 1 (default 0). 1: a group's exchanges travel on the side stream while another piece of the group computes; the same calls on the same bytes in another order, about 20 MiB more while such a prompt is read. Needs `TF_DSV41_PF_GROUP`, `TF_DSV41_BRANCHES=1` and two ranks |
+-| `TF_DSV41_PF_GROUP_SIDE_ENGRAM` | 0 or 1 (default 0). 1: the two exchanges of an Engram layer travel on the side stream too, and each piece of a group has staging of its own for its table rows, so the host reads them ahead; the same calls on the same bytes in another order, about 76 MB more at the start and 130 MB more while such a prompt is read. Needs `TF_DSV41_PF_GROUP_SIDE=1` |
++| `TF_DSV41_PF_GROUP_SIDE_ENGRAM` | 0 or 1 (default 0). 1: the two exchanges of an Engram layer travel on the side stream too, and each piece of a group has staging of its own for its table rows, so the host reads them ahead; the same calls on the same bytes in another order, about 76 MB more at the start and 130 MB more while such a prompt is read (4 pieces; both grow with the pieces). Needs `TF_DSV41_PF_GROUP_SIDE=1` |
+ | `TF_DSV41_ENDING_FIRST` | 0 or 1 (default 0). 1: while a waiting prompt can end its reading within a round, no longer one gets rows beside it, so a short request's first word does not wait for up to two pieces of a long prompt. The same rows are read, in another order. The oldest waiting prompt goes at most 4 reading turns in a row without a row, whatever comes beside it: the next one gives it half. Refused with TF_DSV41_PREFILL_OLDEST_PCT |
+ | `TF_DSV41_PF_GROUP_COMPANY` | a whole count of rows (default 0: off), with TF_DSV41_PF_GROUP: after another request was in beside a prompt that is read, the prompt goes on in groups of half the size for so many rows, and the queue is looked at when the card is through with each. A request that comes then waits for half a group. A prompt that never had company is read as without it |
+ | `TF_DSV41_PF_TBO_GM_SMS` | a whole count 0 or 8..48 (default 0) |
+diff --git a/zig/src/families/deepseek_v41/block_prefill_group.zig b/zig/src/families/deepseek_v41/block_prefill_group.zig
+index 5bf015237d..03ba451dc5 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_group.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_group.zig
+@@ -24,7 +24,7 @@ const Config = config.Config;
+ const E = block.Emitter;
+ const Arg = calls.Arg;
+ 
+-pub const max_members = 4;
++pub const max_members = 8;
+ /// The rows a group's last member has at least; a shorter rest of a prompt runs alone.
+ pub const min_rows: i64 = 256;
+ 
+diff --git a/zig/src/families/deepseek_v41/engram_rows_test.zig b/zig/src/families/deepseek_v41/engram_rows_test.zig
+index 7fa41a83dd..fdd0a42633 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_test.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_test.zig
+@@ -275,21 +275,23 @@ test "engram rows: a group's batches, one a member and table, are all served in
+     var lut_sha: [32]u8 = undefined;
+     var fx = try parseFx(arena.allocator(), &lut_sha);
+     const cap: u32 = 4096;
++    const most = 8; // block_prefill_group.max_members
+     const n: usize = cap / 4 + 50; // more than the row cache keeps of a batch
+-    fx.rows = 4 * n;
+-    try testing.expect(fx.lo + fx.rows <= fx.total);
++    fx.rows = most * n;
++    fx.total = @max(fx.total, fx.lo + fx.rows); // the shard is written here, by this header
+     var tmp = testing.tmpDir(.{});
+     defer tmp.cleanup();
+     try writeShardAs(a, io, tmp.dir, fx, 1);
+     try writeShardAs(a, io, tmp.dir, fx, 14);
+     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+     defer a.free(root);
+-    const ids = try a.alloc(i64, 4 * n);
++    const ids = try a.alloc(i64, most * n);
+     defer a.free(ids);
+     for (ids, 0..) |*x, i| x.* = @intCast(fx.lo + i);
+     const out = try a.alloc(u16, n * 256);
+     defer a.free(out);
+-    for (modes) |mode| for ([_]u8{ 1, 4 }) |patience| {
++    for (modes) |mode| for ([_][2]u8{ .{ 4, 1 }, .{ 4, 4 }, .{ 8, 1 }, .{ 8, 8 } }) |setting| {
++        const members, const patience = setting;
+         const r = try er.Rows.open(a, root, 0, 2, &.{ 1, 14 }, cap);
+         defer r.close();
+         if (mode != .uring) if (r.ring) |*g| {
+@@ -299,9 +301,9 @@ test "engram rows: a group's batches, one a member and table, are all served in
+         if (mode == .pool and r.pool == null) try r.startPool(8);
+         if (mode == .sync) r.stopPool();
+         r.patience = patience;
+-        for (0..4) |m| for (0..2) |li| try r.issue(li, ids[m * n ..][0..n]);
++        for (0..members) |m| for (0..2) |li| try r.issue(li, ids[m * n ..][0..n]);
+         const reads = r.stats.reads;
+-        for (0..2) |li| for (0..4) |m| {
++        for (0..2) |li| for (0..members) |m| {
+             const mine = ids[m * n ..][0..n];
+             try r.rows(li, mine, 256, out);
+             for (mine, 0..) |x, i| for (0..256) |j| {
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index eeaa878d95..908aee3b06 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -39,7 +39,7 @@ pub const Slot = struct {
+     pending: ?struct { start: u64, n: u32 } = null,
+     /// CED replay (TF_DSV41_PREFILL=replay): the positions and ids of the stash ring "s.ced.*" (ced.zig)
+     ced: ft.Stash = .{},
+-    /// the prefill workspace this slot's prompt last ran in, by its allocation's number (forward_prefill_k4.K4.allocs); 0: none
++    /// the prefill workspace this slot's prompt last ran in, by the number of its taking (forward_prefill_k4.K4.taken); 0: none
+     workspace: u64 = 0,
+ };
+ 
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+index db0ed5cb6f..2da157b6ce 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -129,6 +129,11 @@ pub const K4 = struct {
+     /// the exchange send buffer and Engram rows while a 4K segment runs; the forward's own are never regrown
+     send: ?cuda.DeviceBuffer = null,
+     gathered: ?cuda.DeviceBuffer = null,
++
++    /// The number of the prompt that has it: a kept buffer (TF_DSV41_PF_WS_KEEP) goes to the next prompt without a new allocation.
++    pub fn taken(ws: *const K4) u64 {
++        return ws.allocs + ws.reuses;
++    }
+ };
+ 
+ /// The rows a prompt segment holds: 4,096 under TF_DSV41_PF_4K, else the forward's (the round planner's rows too).
+@@ -199,7 +204,7 @@ pub fn wsArg(a: std.mem.Allocator, x: calls.Arg) !calls.Arg {
+ pub fn k4Acquire(f: *Forward) !void {
+     const ws = &pf.state(f).k4ws;
+     // whose it is, also when what follows fails with the buffer taken: that slot's release gives it back (k4Leave)
+-    defer f.slot.workspace = ws.allocs;
++    defer f.slot.workspace = ws.taken();
+     if (ws.ready) return;
+     const pl = ws.plan orelse return error.Unbound;
+     const total = planBytes(&pl);
+@@ -260,7 +265,7 @@ fn wsKeepEnabled() !bool {
+ /// slot at the same place of the leader's order (Forward.release), so the ranks go on holding the same.
+ pub fn k4Leave(f: *Forward) !void {
+     const ws = &pf.state(f).k4ws;
+-    if (ws.buf == null or ws.kept or f.slot.workspace != ws.allocs) return;
++    if (ws.buf == null or ws.kept or f.slot.workspace != ws.taken()) return;
+     // the releases wait for the piece's end: in a cut of this prompt the rest of its layers still reads the workspace
+     if (pf.state(f).turns.in_turn) return error.PromptInsideTurn;
+     try k4Release(f);
+diff --git a/zig/src/families/deepseek_v41/pfgroup_forward_test.zig b/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
+index ca5c689c5e..4d061f9605 100644
+--- a/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
++++ b/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
+@@ -21,8 +21,7 @@ const emitter = @import("pfgroup_test.zig");
+ 
+ const keep = 3; // Engram's look-back: max_ngram - 1
+ const begins = 40960; // where the prompt's part in these tests starts
+-const rows = [_]i64{ 2048, 2048, 2048, 300 };
+-const total = 3 * 2048 + 300;
++const short = 300; // the last member's rows
+ 
+ const Copy = struct { dst: u64, src: u64, n: usize };
+ var copies: [64]Copy = undefined;
+@@ -51,15 +50,28 @@ const Bench = struct {
+     /// the forward's own plan
+     planned: buffers.Plan = undefined,
+     /// the whole prompt: every token once, so a wrong place shows
+-    prompt: [begins + 2 * total]u32 = undefined,
++    prompt: [begins + 2 * group.max_members * 2048]u32 = undefined,
++    /// the members' rows and their sum
++    rows: []const i64 = undefined,
++    total: usize = 0,
+     seen: usize = 0,
+     /// fail at this call
+     fail_at: usize = std.math.maxInt(usize),
+ 
+     fn init(b: *Bench, fp8: bool) !void {
++        return b.initWith(fp8, 4, false);
++    }
++
++    /// `pictures`: the forward's plan is made for picture prompts, as on the Sparks.
++    fn initWith(b: *Bench, fp8: bool, members: u32, pictures: bool) !void {
+         b.* = .{ .arena = .init(testing.allocator), .d = mock.init() };
+         errdefer b.arena.deinit();
+         const a = b.arena.allocator();
++        const own_rows = try a.alloc(i64, members);
++        @memset(own_rows, 2048);
++        own_rows[members - 1] = short;
++        b.rows = own_rows;
++        b.total = (members - 1) * 2048 + short;
+         b.d.api.cuMemcpyDtoDAsync_v2 = copyRecorded;
+         copied = 0;
+         b.set.variants = &.{};
+@@ -75,7 +87,9 @@ const Bench = struct {
+         o.pf_moe_bf16_y = fp8;
+         b.f = .init(a, &b.cfg, &b.widths, o, &b.runner, .{ .ptr = b, .vtable = &b.comm });
+         b.f.engram = &b.host;
+-        b.st = .{ .mode = .replay, .group = 4, .group_fp8 = fp8, .ready = true };
++        b.f.images = pictures;
++        b.f.image_bias = pictures;
++        b.st = .{ .mode = .replay, .group = members, .group_fp8 = fp8, .ready = true };
+         b.f.prefill_state = &b.st;
+         b.before_hooks = hooks.set;
+         hooks.install(.{ .prefill = &pf.hooks_table });
+@@ -104,9 +118,9 @@ const Bench = struct {
+     /// The next group of the prompt, through the forward's own segments().
+     fn read(b: *Bench) !void {
+         const start = b.f.slot.pos;
+-        const ids = b.prompt[start..][0..total];
+-        const g = fg.next(&b.f, total) orelse return error.NoGroup;
+-        try testing.expectEqualSlices(i64, &rows, g.of());
++        const ids = b.prompt[start..][0..b.total];
++        const g = fg.next(&b.f, b.total) orelse return error.NoGroup;
++        try testing.expectEqualSlices(i64, b.rows, g.of());
+         // the AOT guard's list of programs whose kernels are there: this one (no Triton kernel exists here)
+         var ea = std.heap.ArenaAllocator.init(testing.allocator);
+         defer ea.deinit();
+@@ -137,10 +151,10 @@ const Bench = struct {
+         const m = &(b.st.flight orelse return error.NoGroupInFlight).members[c.member];
+         const from: usize = @intCast(m.pending.?.start);
+         var first: usize = @intCast(b.f.slot.pos);
+-        for (rows[0..c.member]) |n| first += @intCast(n);
++        for (b.rows[0..c.member]) |n| first += @intCast(n);
+         try testing.expectEqual(first, from);
+-        try testing.expectEqual(@as(u32, @intCast(rows[c.member])), m.pending.?.n);
+-        try testing.expectEqualSlices(u32, b.prompt[from..][0..@intCast(rows[c.member])], m.ids);
++        try testing.expectEqual(@as(u32, @intCast(b.rows[c.member])), m.pending.?.n);
++        try testing.expectEqualSlices(u32, b.prompt[from..][0..@intCast(b.rows[c.member])], m.ids);
+         try testing.expectEqualSlices(u32, b.prompt[from - keep .. from], m.tail.items());
+         // every buffer it names is as large as it was planned, the group's own ones in the workspace that was taken
+         for (c.args) |x| try b.room(c, x.arg);
+@@ -166,15 +180,16 @@ const Bench = struct {
+ };
+ 
+ test "TF_DSV41_PF_GROUP in the forward: each member's rows, place and Engram tail, the planned sizes, the commit's carries" {
+-    for ([_]bool{ false, true }) |fp8| {
++    for ([_]bool{ false, true }) |fp8| for ([_]u32{ 4, 6, group.max_members }) |members| for ([_]bool{ false, true }) |pictures| {
++        errdefer std.debug.print("8-bit {}, {d} members, pictures {}\n", .{ fp8, members, pictures });
+         const b = try testing.allocator.create(Bench);
+         defer testing.allocator.destroy(b);
+-        try b.init(fp8);
++        try b.initWith(fp8, members, pictures);
+         defer b.deinit();
+         for (1..3) |k| { // the second group goes on from what the first one's commit left
+             copied = 0;
+             try b.read();
+-            const end = begins + k * total;
++            const end = begins + k * b.total;
+             try testing.expectEqual(@as(u64, end), b.f.slot.pos);
+             try testing.expect(b.f.slot.pending == null and b.st.flight == null);
+             try testing.expectEqualSlices(u32, b.prompt[end - keep .. end], b.f.slot.tail[0..b.f.slot.tail_len]);
+@@ -185,14 +200,14 @@ test "TF_DSV41_PF_GROUP in the forward: each member's rows, place and Engram tai
+                 var nb: [64]u8 = undefined;
+                 const proj = b.runner.addressOf(try std.fmt.bufPrint(&nb, "w.k4~gp~L{d}.proj", .{L})) orelse return error.Unbound;
+                 try testing.expect(sources < copied);
+-                try testing.expectEqual(Copy{ .dst = Bench.carryAt(L), .src = proj + (300 - 1) * row, .n = row }, copies[sources]);
++                try testing.expectEqual(Copy{ .dst = Bench.carryAt(L), .src = proj + (short - 1) * row, .n = row }, copies[sources]);
+                 sources += 1;
+             };
+             try testing.expect(sources > 0);
+             try testing.expectEqual(sources, copied);
+         }
+         try testing.expectEqual(@as(u64, 1), b.st.k4ws.allocs);
+-    }
++    };
+ }
+ 
+ test "TF_DSV41_PF_GROUP: a prompt that leaves before its end gives the workspace back; another slot's leaving does not" {
+@@ -228,6 +243,35 @@ test "TF_DSV41_PF_GROUP: a prompt that leaves before its end gives the workspace
+     try testing.expectEqual(@as(usize, 0), mock.double_free + mock.early_free);
+ }
+ 
++test "TF_DSV41_PF_GROUP with TF_DSV41_PF_WS_KEEP: a chat whose prompt had the kept workspace before does not take it from the prompt that reads in it now" {
++    const b = try testing.allocator.create(Bench);
++    defer testing.allocator.destroy(b);
++    try b.init(true);
++    defer b.deinit();
++    try b.read();
++    const held = b.st.k4ws.buf orelse return error.NoWorkspace;
++    // the first prompt's end, as k4Release leaves it when every rank has the room to keep it
++    b.st.k4ws.ready = false;
++    b.st.k4ws.kept = true;
++    const first = b.f.slot;
++    // a second prompt reads in the same buffer; between two of its pieces the first chat is emptied
++    b.f.slot = .{};
++    b.at(begins);
++    try b.read();
++    try testing.expectEqual(@as(u64, 1), b.st.k4ws.allocs);
++    try testing.expectEqual(@as(u64, 1), b.st.k4ws.reuses);
++    const second = b.f.slot;
++    b.f.slot = first;
++    try b.f.release();
++    try testing.expect(b.st.k4ws.ready and !b.st.k4ws.kept);
++    try testing.expect(mock.live[held.ptr / 256]);
++    // the second one's own leaving gives it back
++    b.f.slot = second;
++    try b.f.release();
++    try testing.expect(b.st.k4ws.buf == null);
++    try testing.expectEqual(mock.allocated, mock.freed);
++}
++
+ test "TF_DSV41_PF_GROUP: a group that fails half-way leaves the slot where it stood, and its release frees the workspace" {
+     const b = try testing.allocator.create(Bench);
+     defer testing.allocator.destroy(b);
+diff --git a/zig/src/families/deepseek_v41/pfgroup_test.zig b/zig/src/families/deepseek_v41/pfgroup_test.zig
+index 15480725d4..5de578dcc5 100644
+--- a/zig/src/families/deepseek_v41/pfgroup_test.zig
++++ b/zig/src/families/deepseek_v41/pfgroup_test.zig
+@@ -440,7 +440,16 @@ const cases = [_]Case{
+     .{ .rows = &.{ 2048, 2048, 1337 }, .start = 6144 },
+     // a chat that starts to write while the group runs: the rest of the prompt comes in 1,024-row pieces between its rounds
+     .{ .rows = &.{ 2048, 2048, 2048, 2048 }, .start = 8192, .then = &.{ 1024, 1024, 1024, 777 } },
++    // more than four members
++    .{ .rows = &whole8, .start = 0 },
++    .{ .rows = &whole8, .start = 900000 },
++    .{ .rows = &.{ 2048, 2048, 2048, 2048, 2048, 2048, 2048, 300 }, .start = 40960 },
++    .{ .rows = &.{ 2048, 2048, 2048, 2048, 1337 }, .start = 6144 },
++    .{ .rows = whole8[0..6], .start = 8192, .then = &.{ 1024, 1024, 777 } },
+ };
++/// As many members as a group can have; the plans and the wait checks are made for four, six and eight of them.
++const whole8: [group.max_members]i64 = @splat(2048);
++const sizes = [_]usize{ 4, 6, group.max_members };
+ 
+ /// Programs with one thing wrong: each must be told from the segments.
+ const Spoil = enum {
+@@ -595,7 +604,7 @@ test "TF_DSV41_PF_GROUP: a traced group reads out every layer of every member, t
+     const w = try widths(a);
+     var o = served;
+     o.trace = true;
+-    const cse: Case = .{ .rows = &.{ 2048, 2048, 2048, 300 }, .start = 40960 };
++    const cse: Case = .{ .rows = &.{ 2048, 2048, 2048, 2048, 2048, 2048, 2048, 300 }, .start = 40960 };
+     try testing.expect(try sameAsSingly(o, cse, true, false, null));
+     var seen: [group.max_members][enc.len - 1]usize = @splat(@splat(0));
+     for (try group.emitGroup(a, &cfg, &w, o, false, &enc, cse.rows, cse.start)) |c| if (std.mem.eql(u8, c.name, "glue.trace")) {
+@@ -804,6 +813,12 @@ test "TF_DSV41_PF_GROUP: how a prompt's rows are cut into members" {
+         .{ .left = 2048 + 255, .most = 4, .rows = &.{} },
+         .{ .left = 2048, .most = 4, .rows = &.{} },
+         .{ .left = 300, .most = 4, .rows = &.{} },
++        .{ .left = 97000, .most = 8, .rows = &whole8 },
++        .{ .left = 97000, .most = 6, .rows = whole8[0..6] },
++        .{ .left = 97000, .most = 9, .rows = &whole8 },
++        .{ .left = 16383, .most = 8, .rows = &.{ 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2047 } },
++        .{ .left = 14336 + 255, .most = 8, .rows = whole8[0..7] },
++        .{ .left = 8192 + 256, .most = 8, .rows = &.{ 2048, 2048, 2048, 2048, 256 } },
+     }) |c| {
+         const g = fg.split(2048, c.most, c.left);
+         try testing.expectEqualSlices(i64, c.rows, if (g) |*x| x.of() else &.{});
+@@ -818,8 +833,8 @@ test "TF_DSV41_PF_GROUP: every group stays in the workspace planned for the full
+     var wa = std.heap.ArenaAllocator.init(testing.allocator);
+     defer wa.deinit();
+     const w = try widths(wa.allocator());
+-    const last = (1 << 20) - 4 * 2048 - 2; // the last even start a full group fits at
+-    for ([_]bool{ false, true }) |fp8| {
++    for (sizes) |most| for ([_]bool{ false, true }) |fp8| {
++        const last = (1 << 20) - @as(i64, @intCast(most)) * 2048 - 2; // the last even start a full group fits at
+         _ = arena.reset(.retain_capacity);
+         const a = arena.allocator();
+         var o = served;
+@@ -827,7 +842,7 @@ test "TF_DSV41_PF_GROUP: every group stays in the workspace planned for the full
+         var own: buffers.Plan = .{ .a = a };
+         var forward: buffers.Plan = .{ .a = a };
+         for ([_]i64{ 0, last }) |start| {
+-            try own.add(try group.emitGroup(a, &cfg, &w, o, fp8, &enc, &.{ 2048, 2048, 2048, 2048 }, start));
++            try own.add(try group.emitGroup(a, &cfg, &w, o, fp8, &enc, whole8[0..most], start));
+         }
+         // the forward's own plan for its segments (forward_prefill.planPrograms, planReplay)
+         for ([_]i64{ 0, (1 << 20) - 2048 }) |start| try forward.add(try bp.emitReplay(a, &cfg, &w, o, &enc, 2048, start, .encoder));
+@@ -839,13 +854,13 @@ test "TF_DSV41_PF_GROUP: every group stays in the workspace planned for the full
+                 return error.TestUnexpectedResult;
+             }
+         }
+-        // what the card gives while a long prompt is read: 1.5 GiB for 16-bit inputs, 1.0 for 8-bit ones
+-        try testing.expect(bytes >> 20 < @as(u64, if (fp8) 1100 else 1600));
++        // what the card gives while a long prompt is read: for four members 1.5 GiB for 16-bit inputs, 1.0 for 8-bit ones, and by the member
++        try testing.expect(bytes >> 20 < @as(u64, if (fp8) 1100 else 1600) * most / 4);
+         var tail: i64 = group.min_rows;
+-        while (tail <= 2048) : (tail += 73) for (1..4) |whole| for ([_]i64{ 0, 65536, last }) |start| {
++        while (tail <= 2048) : (tail += if (most == 4) 73 else 292) for (1..most) |whole| for ([_]i64{ 0, 65536, last }) |start| {
+             var ta = std.heap.ArenaAllocator.init(testing.allocator);
+             defer ta.deinit();
+-            var rows: [4]i64 = @splat(2048);
++            var rows = whole8;
+             rows[whole] = tail;
+             var p: buffers.Plan = .{ .a = ta.allocator() };
+             try p.add(try group.emitGroup(ta.allocator(), &cfg, &w, o, fp8, &enc, rows[0 .. whole + 1], start));
+@@ -855,7 +870,7 @@ test "TF_DSV41_PF_GROUP: every group stays in the workspace planned for the full
+                 try testing.expect(v <= room);
+             }
+         };
+-    }
++    };
+ }
+ 
+ test "TF_DSV41_PF_GROUP: the read-ahead's batches are the members' own rows, each with the tokens before it" {
+@@ -1010,25 +1025,25 @@ test "TF_DSV41_PF_GROUP split and hidden: a group with a short last member write
+     defer wa.deinit();
+     const cfg: Config = .{};
+     const w = try widths(wa.allocator());
+-    const last = (1 << 20) - 4 * 2048 - 2;
+     var seen: usize = 0;
+-    for ([_]block.Options{ beside, halves(served, 0, true, true), halves(served, 1, true, true), halves(beside, 0, true, false), halves(beside, 0, true, true), halves(beside, 1, true, true), halves(beside, 1, false, true), routed(halves(served, 1, true, true)), routed(halves(beside, 0, true, true)), routed(halves(beside, 1, true, false)), engramHalves(0, true, true), engramHalves(1, true, true), engramHalves(0, false, true), routed(engramHalves(0, true, true)), routed(engramHalves(1, true, true)) }) |o| {
++    for (sizes) |most| for ([_]block.Options{ beside, halves(served, 0, true, true), halves(served, 1, true, true), halves(beside, 0, true, false), halves(beside, 0, true, true), halves(beside, 1, true, true), halves(beside, 1, false, true), routed(halves(served, 1, true, true)), routed(halves(beside, 0, true, true)), routed(halves(beside, 1, true, false)), engramHalves(0, true, true), engramHalves(1, true, true), engramHalves(0, false, true), routed(engramHalves(0, true, true)), routed(engramHalves(1, true, true)) }) |o| {
+         var arena = std.heap.ArenaAllocator.init(testing.allocator);
+         defer arena.deinit();
+         const a = arena.allocator();
++        const last = (1 << 20) - @as(i64, @intCast(most)) * 2048 - 2;
+         // forward_prefill_group.plan, then forward_prefill.planPrograms and planReplay
+         var own: buffers.Plan = .{ .a = a };
+-        for ([_]i64{ 0, last }) |start| try own.add(try group.emitGroup(a, &cfg, &w, o, false, &enc, &.{ 2048, 2048, 2048, 2048 }, start));
++        for ([_]i64{ 0, last }) |start| try own.add(try group.emitGroup(a, &cfg, &w, o, false, &enc, whole8[0..most], start));
+         // the forward's plan as the live server makes it, for pictures; the group's own as text (arm RH, 2026-12-24)
+         const po = @import("image_opts.zig").planWith(o, true, true);
+         var forward: buffers.Plan = .{ .a = a };
+         for ([_]i64{ 0, (1 << 20) - 2048 }) |start| try forward.add(try bp.emitReplay(a, &cfg, &w, po, &enc, 2048, start, .encoder));
+         for ((try bp.planUnsplit(a, &cfg, &w, po, &enc, 2048)).items) |cs| try forward.add(cs);
+         try @import("index_scratch.zig").plan(&forward, 2048, po, &cfg, "");
+-        for ([_]i64{ 256, 257, 272, 511, 512, 513, 592, 800, 1088, 1248, 1504, 2047, 2048 }) |tail| for (1..4) |whole| for ([_]i64{ 0, 16384, last }) |start| {
++        for ([_]i64{ 256, 257, 272, 511, 512, 513, 592, 800, 1088, 1248, 1504, 2047, 2048 }) |tail| for (1..most) |whole| for ([_]i64{ 0, 16384, last }) |start| {
+             var ta = std.heap.ArenaAllocator.init(testing.allocator);
+             defer ta.deinit();
+-            var rows: [4]i64 = @splat(2048);
++            var rows = whole8;
+             rows[whole] = tail;
+             var p: buffers.Plan = .{ .a = ta.allocator() };
+             try p.add(try group.emitGroup(ta.allocator(), &cfg, &w, o, false, &enc, rows[0 .. whole + 1], start));
+@@ -1039,7 +1054,7 @@ test "TF_DSV41_PF_GROUP split and hidden: a group with a short last member write
+                 seen += 1;
+             }
+         };
+-    }
++    };
+     try testing.expect(seen > 10000);
+ }
+ 
+@@ -1156,10 +1171,12 @@ test "TF_DSV41_PF_GROUP_SIDE_ENGRAM: the host reads the members' tables in their
+         const before = try hidden(a, off);
+         const now = try hidden(a, cs);
+         try testing.expectEqual(before[0] + 4 * cse.rows.len, now[0]);
+-        // each Engram layer's first table is bare, as every layer's first exchange; four equal members hide all their others
+-        const full = cse.rows.len == 4 and cse.rows[3] == cse.rows[0];
++        // each Engram layer's first table is bare, as every layer's first exchange; four equal members hide all their others, and
++        // more of them do in the split form, the served one. Unsplit, up to one more a member (time, not bytes)
++        const full = cse.rows.len >= 4 and cse.rows[cse.rows.len - 1] == cse.rows[0];
+         errdefer std.debug.print("{d} members, split {}: {d} of {d} bare, {d} before\n", .{ cse.rows.len, split, now[1], now[0], before[1] });
+-        if (full) try testing.expect(now[1] <= before[1] + 2);
++        std.debug.print("Engram hidden: {d} members, split {}: {d} of {d} bare, {d} before\n", .{ cse.rows.len, split, now[1], now[0], before[1] });
++        if (full) try testing.expect(now[1] <= before[1] + if (split or cse.rows.len <= 4) 2 else cse.rows.len);
+         // both ranks in the same order
+         const other = try group.emitGroup(a, &cfg, &w, engramHalves(1, split, true), false, &enc, cse.rows, cse.start);
+         try testing.expectEqual(cs.len, other.len);
+@@ -1224,9 +1241,9 @@ test "TF_DSV41_PF_GROUP_SIDE: no call touches what is on its way; both ranks sen
+         if (o.pf_attn_own) want += 16 * split;
+         try testing.expectEqual(want, h[0]);
+         // bare: each of 20 layers' first; in layer 0 the tokens' embeddings, which send on the main stream, cut in. That is all
+-        // for four equal members, the group a long prompt is read in. A smaller group, or one with a short last member, has
++        // for four equal members and more, the group a long prompt is read in. A smaller group, or one with a short last member, has
+         // less work left when its last member sends: up to three a layer
+-        const full = cse.rows.len == 4 and cse.rows[3] == cse.rows[0];
++        const full = cse.rows.len >= 4 and cse.rows[cse.rows.len - 1] == cse.rows[0];
+         errdefer std.debug.print("{d} members: {d} exchanges, {d} bare\n", .{ cse.rows.len, h[0], h[1] });
+         try testing.expect(h[1] >= 20 and h[1] <= @as(usize, if (full) 28 else 60));
+         if (o.mhc_pf_split) {
+@@ -1249,16 +1266,20 @@ test "TF_DSV41_PF_GROUP_SIDE: a wait left out and a buffer without its second co
+     const a = arena.allocator();
+     const cfg: Config = .{};
+     const w = try widths(a);
+-    for ([_]block.Options{ beside, halves(beside, 0, true, false) }) |o| {
+-        const good = try group.emitGroup(a, &cfg, &w, o, false, &enc, &.{ 2048, 2048, 2048, 2048 }, 8192);
++    for (sizes) |most| for ([_]block.Options{ beside, halves(beside, 0, true, false) }) |o| {
++        const good = try group.emitGroup(a, &cfg, &w, o, false, &enc, whole8[0..most], 8192);
+         var waits: usize = 0;
+         for (good, 0..) |c, i| if (c.wait > 0) {
+             const cs = try a.dupe(calls.Call, good);
+             cs[i].wait = 0;
+             waits += 1;
+             const found = branches.shared(a, cs) catch continue; // the program's marks no longer fit together
+-            errdefer std.debug.print("call {d} {s} without its wait\n", .{ i, c.name });
+-            try testing.expect(found.len > 0);
++            if (found.len > 0) continue;
++            // needless, and only there: a fifth member's part of layer 0 opens with its positions, and its embedding, the next
++            // call, sends on the main stream and so waits for everything
++            errdefer std.debug.print("{d} members, call {d} {s} without its wait, then {s}\n", .{ most, i, c.name, good[i + 1].name });
++            try testing.expect(most > 4 and std.mem.eql(u8, c.name, "glue.positions"));
++            try testing.expect(good[i + 1].join and std.mem.eql(u8, good[i + 1].name, "glue.embed") and good[i + 1].member == c.member);
+         };
+         // four members: both first sums, member 0's attention, the sums of members 2 and 3 at the least
+         try testing.expect(waits >= 19 * 5);
+@@ -1266,7 +1287,7 @@ test "TF_DSV41_PF_GROUP_SIDE: a wait left out and a buffer without its second co
+         var n: usize = 0;
+         for (cs) |*c| n += try rename(a, c, if (o.mhc_pf_split) "L.k4~x1~mhc.swap" else "L.k4~x1~part", if (o.mhc_pf_split) "L.mhc.swap" else "L.part");
+         try testing.expect(n > 0 and (try branches.shared(a, cs)).len > 0);
+-    }
++    };
+ }
+ 
+ test "TF_DSV41_PF_GROUP_SIDE beside TF_DSV41_INDEX_TP_SHARD: a step that sends on the main stream finds no exchange on its way (0202 inside 0409's groups)" {
+@@ -1279,33 +1300,35 @@ test "TF_DSV41_PF_GROUP_SIDE beside TF_DSV41_INDEX_TP_SHARD: a step that sends o
+         var o = base_o;
+         o.index_tp_shard = shard;
+         o.stream_rb = 2;
+-        const cs = try group.emitGroup(a, &cfg, &w, o, false, &enc, &.{ 2048, 2048, 2048, 2048 }, 98304);
+-        // as `hidden` counts: a wait is for everything up to its mark, a join for everything
+-        var marks: [8]usize = @splat(0);
+-        var sent: usize = 0;
+-        var waited: usize = 0;
+-        var gathers: usize = 0;
+-        var beside_side: usize = 0;
+-        for (cs) |c| {
+-            waited = @max(waited, if (c.join) sent else if (c.wait > 0) marks[c.wait - 1] else waited);
+-            if (std.mem.eql(u8, c.name, "glue.select_gather")) {
+-                gathers += 1;
+-                if (sent > waited) beside_side += 1;
+-            }
+-            if (c.side) {
+-                sent += 1;
+-                marks[c.mark - 1] = sent;
++        for (sizes) |most| {
++            const cs = try group.emitGroup(a, &cfg, &w, o, false, &enc, whole8[0..most], 98304);
++            // as `hidden` counts: a wait is for everything up to its mark, a join for everything
++            var marks: [8]usize = @splat(0);
++            var sent: usize = 0;
++            var waited: usize = 0;
++            var gathers: usize = 0;
++            var beside_side: usize = 0;
++            for (cs) |c| {
++                waited = @max(waited, if (c.join) sent else if (c.wait > 0) marks[c.wait - 1] else waited);
++                if (std.mem.eql(u8, c.name, "glue.select_gather")) {
++                    gathers += 1;
++                    if (sent > waited) beside_side += 1;
++                }
++                if (c.side) {
++                    sent += 1;
++                    marks[c.mark - 1] = sent;
++                }
+             }
++            std.debug.print("0202 in 0409: {d} members, split {}, shard {}: {d} gathers, {d} while a side exchange may be on its way\n", .{ most, o.mhc_pf_split, shard, gathers, beside_side });
++            try testing.expectEqual(shard, gathers > 0);
++            try testing.expectEqual(@as(usize, 0), beside_side);
+         }
+-        std.debug.print("0202 in 0409: split {}, shard {}: {d} gathers, {d} while a side exchange may be on its way\n", .{ o.mhc_pf_split, shard, gathers, beside_side });
+-        try testing.expectEqual(shard, gathers > 0);
+-        try testing.expectEqual(@as(usize, 0), beside_side);
+     };
+ }
+ 
+ test "TF_DSV41_PF_GROUP: under the live server's settings no group is refused, at any start and last member" {
+     const cfg: Config = .{};
+-    for ([_]bool{ false, true }) |fp8| for ([_]bool{ false, true }) |trace| for ([_]i64{ 0, 16, 2048, 8192, 40960, 131072, 500000, limit - 8192 }) |start| for ([_]i64{ 256, 257, 300, 511, 512, 513, 777, 1024, 1337, 2047, 2048 }) |tail| for (1..4) |whole| {
++    for ([_]bool{ false, true }) |fp8| for ([_]bool{ false, true }) |trace| for ([_]i64{ 0, 16, 2048, 8192, 40960, 131072, 500000, limit - group.max_members * 2048 }) |start| for ([_]i64{ 256, 257, 300, 511, 512, 513, 777, 1024, 1337, 2047, 2048 }) |tail| for (1..group.max_members) |whole| {
+         errdefer std.debug.print("refused: start {d}, last member {d}, {d} members, 8-bit {}, traced {}\n", .{ start, tail, whole + 1, fp8, trace });
+         var arena = std.heap.ArenaAllocator.init(testing.allocator);
+         defer arena.deinit();
+@@ -1322,11 +1345,11 @@ test "TF_DSV41_PF_GROUP: under the live server's settings no group is refused, a
+ /// Rows of a short last member at which the split, the few-row paths and the segments' own buckets change.
+ const short_tails = [_]i64{ 256, 511, 512, 513, 1024, 1025, 1800, 2047, 2048 };
+ 
+-/// What a full group and the forward's own programs have room for under `o`.
+-fn roomOf(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options) ![2]buffers.Plan {
+-    const last = (1 << 20) - 4 * 2048 - 2;
++/// What a full group of `most` members and the forward's own programs have room for under `o`.
++fn roomOf(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, most: usize) ![2]buffers.Plan {
++    const last = (1 << 20) - @as(i64, @intCast(most)) * 2048 - 2;
+     var own: buffers.Plan = .{ .a = a };
+-    for ([_]i64{ 0, last }) |start| try own.add(try group.emitGroup(a, cfg, w, o, true, &enc, &.{ 2048, 2048, 2048, 2048 }, start));
++    for ([_]i64{ 0, last }) |start| try own.add(try group.emitGroup(a, cfg, w, o, true, &enc, whole8[0..most], start));
+     var forward: buffers.Plan = .{ .a = a };
+     for ([_]i64{ 0, (1 << 20) - 2048 }) |start| try forward.add(try bp.emitReplay(a, cfg, w, o, &enc, 2048, start, .encoder));
+     for ((try bp.planUnsplit(a, cfg, w, o, &enc, 2048)).items) |cs| try forward.add(cs);
+@@ -1385,14 +1408,16 @@ test "TF_DSV41_PF_GROUP with ROUTER_OWN and DENSE_JOIN, and Engram's exchanges h
+             try testing.expectEqual(apart[0], (try hidden(a, cs))[0]);
+             try ranksAlike(a, &cfg, &w, o, cs, cse);
+         }
+-        const room = try roomOf(a, &cfg, &w, o);
+-        for (short_tails) |tail| for (1..4) |whole| for ([_]i64{ 0, 16384, (1 << 20) - 4 * 2048 - 2 }) |start| {
+-            var ta = std.heap.ArenaAllocator.init(testing.allocator);
+-            defer ta.deinit();
+-            var rows: [4]i64 = @splat(2048);
+-            rows[whole] = tail;
+-            try fits(ta.allocator(), &room, try group.emitGroup(ta.allocator(), &cfg, &w, o, true, &enc, rows[0 .. whole + 1], start));
+-        };
++        for (sizes) |most| {
++            const room = try roomOf(a, &cfg, &w, o, most);
++            for (short_tails) |tail| for (1..most) |whole| for ([_]i64{ 0, 16384, (1 << 20) - @as(i64, @intCast(most)) * 2048 - 2 }) |start| {
++                var ta = std.heap.ArenaAllocator.init(testing.allocator);
++                defer ta.deinit();
++                var rows = whole8;
++                rows[whole] = tail;
++                try fits(ta.allocator(), &room, try group.emitGroup(ta.allocator(), &cfg, &w, o, true, &enc, rows[0 .. whole + 1], start));
++            };
++        }
+     }
+     try testing.expect(pairs > 0 and own_routes > 0);
+ }
+@@ -1431,16 +1456,18 @@ test "TF_DSV41_PF_GROUP with every reading switch of round three together, on 4-
+         o.attn_rms2_cuda = true;
+         o.attn_pf_x8 = true;
+         const po = @import("image_opts.zig").planWith(o, true, true);
+-        var room = [2]buffers.Plan{ .{ .a = a }, .{ .a = a } }; // the group's own, planned as text; the forward's, for pictures
+-        for ([_]i64{ 0, (1 << 20) - 4 * 2048 - 2 }) |start| try room[0].add(try group.emitGroup(a, &cfg, &w, o, true, &enc, &.{ 2048, 2048, 2048, 2048 }, start));
+-        for ([_]i64{ 0, (1 << 20) - 2048 }) |start| try room[1].add(try bp.emitReplay(a, &cfg, &w, po, &enc, 2048, start, .encoder));
+-        for ((try bp.planUnsplit(a, &cfg, &w, po, &enc, 2048)).items) |cs| try room[1].add(cs);
+-        try @import("index_scratch.zig").plan(&room[1], 2048, po, &cfg, "");
++        // the group's own, planned as text, for four members and for the most; the forward's, for pictures
++        var own: [2]buffers.Plan = .{ .{ .a = a }, .{ .a = a } };
++        for (&own, [_]usize{ 4, group.max_members }) |*p, most| for ([_]i64{ 0, (1 << 20) - @as(i64, @intCast(most)) * 2048 - 2 }) |start| try p.add(try group.emitGroup(a, &cfg, &w, o, true, &enc, whole8[0..most], start));
++        var forward: buffers.Plan = .{ .a = a };
++        for ([_]i64{ 0, (1 << 20) - 2048 }) |start| try forward.add(try bp.emitReplay(a, &cfg, &w, po, &enc, 2048, start, .encoder));
++        for ((try bp.planUnsplit(a, &cfg, &w, po, &enc, 2048)).items) |cs| try forward.add(cs);
++        try @import("index_scratch.zig").plan(&forward, 2048, po, &cfg, "");
+         for (cases) |cse| {
+             for ([_]bool{ false, true }) |writers| try testing.expect(try sameAt(&w, o, cse, writers, true, null));
+             const cs = try group.emitGroup(a, &cfg, &w, o, true, &enc, cse.rows, cse.start);
+             try ranksAlike(a, &cfg, &w, o, cs, cse);
+-            try fits(a, &room, cs);
++            try fits(a, &.{ own[if (cse.rows.len <= 4) 0 else 1], forward }, cs);
+             // attention's four products of every encoder layer take its 8-bit output, at the width the layer has
+             var at: [2]usize = @splat(0);
+             for (cs) |c| if (std.mem.eql(u8, c.name, "tf_dsv41_pfdense_v1.gemm_x8")) switch (c.args[7].arg.i) {
+@@ -1475,33 +1502,35 @@ test "TF_DSV41_PF_GROUP with GM_FP8_WIDE and GM_GU2, alone and with every readin
+             _ = try hidden(a, cs);
+             try ranksAlike(a, &cfg, &w, o, cs, cse);
+         }
+-        const room = try roomOf(a, &cfg, &w, o);
+-        for (short_tails) |tail| for (1..4) |whole| {
+-            var rows: [4]i64 = @splat(2048);
+-            rows[whole] = tail;
+-            const cs = try group.emitGroup(a, &cfg, &w, o, true, &enc, rows[0 .. whole + 1], 16384);
+-            const on = @as(i64, @intCast(whole)) * 2048 + tail >= 4096;
+-            var seen: [3]usize = @splat(0);
+-            var order: ?calls.Tensor = null;
+-            for (cs) |c| {
+-                if (c.glue and std.mem.eql(u8, c.name, "glue.gm_plan")) {
+-                    seen[0] += 1;
+-                    try testing.expectEqual(@as(i64, if (on) 128 else 64), c.args[8].arg.i);
+-                    order = c.args[1].arg.t;
+-                } else if (std.mem.eql(u8, c.name, "tf_dsv41_x3gm_v1.gateup2")) {
+-                    seen[1] += 1;
+-                    try testing.expectEqual(@as(i64, if (on) 2 else 1), c.args[18].arg.i);
+-                    try testing.expectEqualDeep(order.?, c.args[5].arg.t);
+-                } else if (std.mem.eql(u8, c.name, "tf_dsv41_x3gm_v1.down2")) {
+-                    seen[2] += 1;
+-                    try testing.expectEqual(@as(i64, if (on) 1 else 0), c.args[13].arg.i);
+-                    try testing.expectEqualDeep(order.?, c.args[3].arg.t);
++        for (sizes) |most| {
++            const room = try roomOf(a, &cfg, &w, o, most);
++            for (short_tails) |tail| for (1..most) |whole| {
++                var rows = whole8;
++                rows[whole] = tail;
++                const cs = try group.emitGroup(a, &cfg, &w, o, true, &enc, rows[0 .. whole + 1], 16384);
++                const on = @as(i64, @intCast(whole)) * 2048 + tail >= 4096;
++                var seen: [3]usize = @splat(0);
++                var order: ?calls.Tensor = null;
++                for (cs) |c| {
++                    if (c.glue and std.mem.eql(u8, c.name, "glue.gm_plan")) {
++                        seen[0] += 1;
++                        try testing.expectEqual(@as(i64, if (on) 128 else 64), c.args[8].arg.i);
++                        order = c.args[1].arg.t;
++                    } else if (std.mem.eql(u8, c.name, "tf_dsv41_x3gm_v1.gateup2")) {
++                        seen[1] += 1;
++                        try testing.expectEqual(@as(i64, if (on) 2 else 1), c.args[18].arg.i);
++                        try testing.expectEqualDeep(order.?, c.args[5].arg.t);
++                    } else if (std.mem.eql(u8, c.name, "tf_dsv41_x3gm_v1.down2")) {
++                        seen[2] += 1;
++                        try testing.expectEqual(@as(i64, if (on) 1 else 0), c.args[13].arg.i);
++                        try testing.expectEqualDeep(order.?, c.args[3].arg.t);
++                    }
+                 }
+-            }
+-            try testing.expectEqual([3]usize{ 20, 20, 20 }, seen);
+-            if (on) wides += 1 else shorts += 1;
+-            try fits(a, &room, cs);
+-        };
++                try testing.expectEqual([3]usize{ 20, 20, 20 }, seen);
++                if (on) wides += 1 else shorts += 1;
++                try fits(a, &room, cs);
++            };
++        }
+     }
+     try testing.expect(wides > 0 and shorts > 0);
+ }
+diff --git a/zig/src/families/deepseek_v41/profile_rows.zig b/zig/src/families/deepseek_v41/profile_rows.zig
+index 316112b851..8886340c09 100644
+--- a/zig/src/families/deepseek_v41/profile_rows.zig
++++ b/zig/src/families/deepseek_v41/profile_rows.zig
+@@ -1,8 +1,10 @@
+-//! TF_DSV41_PROFILE's prefill segments apart by size and position: one bucket a (rows, 32K of context, pass), as JSON.
++//! TF_DSV41_PROFILE's prefill segments apart by size and position: one bucket a (rows, 32K of context, pass), as JSON; the first
++//! 32K by 8K, a group of four pieces each, because a cold prompt starts slower than it goes on.
+ 
+ const std = @import("std");
+ 
+-pub const Total = struct { calls: u64 = 0, ns: u64 = 0 };
++/// `most`: the longest single call, which tells one stall from calls that are all slower.
++pub const Total = struct { calls: u64 = 0, ns: u64 = 0, most: u64 = 0 };
+ pub const Calls = std.StringArrayHashMapUnmanaged(Total);
+ 
+ /// One segment's calls summed by name (`names`: borrowed, they outlive the splits), its wall and GPU time.
+@@ -22,6 +24,7 @@ pub const Segment = struct {
+         if (!g.found_existing) g.value_ptr.* = .{};
+         g.value_ptr.calls += 1;
+         g.value_ptr.ns += ns;
++        g.value_ptr.most = @max(g.value_ptr.most, ns);
+         s.gpu_ns += ns;
+     }
+ };
+@@ -29,20 +32,26 @@ pub const Segment = struct {
+ /// The sizes a planned piece has; another count is filed under the next one up, marked as partial.
+ pub const sizes = [_]u64{ 128, 256, 512, 1024, 2048, 4096 };
+ pub const span: u64 = 32768;
++pub const first_span: u64 = 8192;
+ 
+ pub const Key = struct {
+     /// index into `sizes`; sizes.len: more rows than the largest
+     size: u8,
+     /// the count is the size itself, not a shorter piece
+     full: bool,
+-    /// the 32K of context the segment starts in
+-    at: u32,
++    /// where the stretch of context begins that the segment starts in (`stretch`)
++    at: u64,
+     /// CED's decoder replay, not the encoder's pass
+     tail: bool,
+ 
++    fn stretch(start: u64) u64 {
++        const by = if (start < span) first_span else span;
++        return start / by * by;
++    }
++
+     pub fn of(rows: u64, start: u64, tail: bool) Key {
+-        for (sizes, 0..) |s, i| if (rows <= s) return .{ .size = @intCast(i), .full = rows == s, .at = @intCast(start / span), .tail = tail };
+-        return .{ .size = sizes.len, .full = false, .at = @intCast(start / span), .tail = tail };
++        for (sizes, 0..) |s, i| if (rows <= s) return .{ .size = @intCast(i), .full = rows == s, .at = stretch(start), .tail = tail };
++        return .{ .size = sizes.len, .full = false, .at = stretch(start), .tail = tail };
+     }
+ };
+ 
+@@ -65,6 +74,7 @@ pub const Splits = struct {
+             if (!c.found_existing) c.value_ptr.* = .{};
+             c.value_ptr.calls += v.calls;
+             c.value_ptr.ns += v.ns;
++            c.value_ptr.most = @max(c.value_ptr.most, v.most);
+         }
+         b.segments += 1;
+         b.rows += rows;
+@@ -78,10 +88,10 @@ pub const Splits = struct {
+         for (s.by.keys(), s.by.values(), 0..) |k, *b, i| {
+             try w.print("{s}{{\"size\": {d}, \"full\": {}, \"at\": {d}, \"pass\": \"{s}\", \"segments\": {d}, \"rows\": {d}, \"wall_ms\": {d:.3}, \"gpu_ms\": {d:.3}, \"calls\": {{", .{
+                 if (i == 0) "" else ", ",             if (k.size < sizes.len) sizes[k.size] else 0, k.full,
+-                @as(u64, k.at) * span,                if (k.tail) "replay" else "encoder",          b.segments,
++                k.at,                if (k.tail) "replay" else "encoder",          b.segments,
+                 b.rows,                               ms(b.wall_ns),                                ms(b.gpu_ns),
+             });
+-            for (b.calls.keys(), b.calls.values(), 0..) |n, v, j| try w.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (j == 0) "" else ", ", n, v.calls, ms(v.ns) });
++            for (b.calls.keys(), b.calls.values(), 0..) |n, v, j| try w.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}, \"most_ms\": {d:.4}}}", .{ if (j == 0) "" else ", ", n, v.calls, ms(v.ns), ms(v.most) });
+             try w.writeAll("}}");
+         }
+         try w.writeAll("]");
+@@ -100,8 +110,8 @@ test "segments of two sizes, two positions and the replay are kept apart, and th
+     defer s.deinit(gpa);
+     var seg: Segment = .{};
+     defer seg.calls.deinit(gpa);
+-    // (rows, start, replay, gateup ns, down ns): 2,048 twice in the first 32K, once past it, 512 beside a writer, a last piece
+-    const xs = [_][5]u64{ .{ 2048, 0, 0, 500, 300 }, .{ 2048, 30720, 0, 700, 100 }, .{ 2048, 32768, 0, 900, 50 }, .{ 512, 0, 0, 200, 150 }, .{ 1337, 34816, 0, 400, 80 }, .{ 127, 36000, 1, 30, 20 } };
++    // (rows, start, replay, gateup ns, down ns): 2,048 twice in the first 8K, once at its end, once past 32K, 512 beside a writer, a last piece
++    const xs = [_][5]u64{ .{ 2048, 0, 0, 500, 300 }, .{ 2048, 6144, 0, 700, 100 }, .{ 2048, 8192, 0, 650, 90 }, .{ 2048, 32768, 0, 900, 50 }, .{ 512, 0, 0, 200, 150 }, .{ 1337, 34816, 0, 400, 80 }, .{ 127, 36000, 1, 30, 20 } };
+     var rows: u64 = 0;
+     var ns: u64 = 0;
+     for (xs) |x| {
+@@ -114,15 +124,15 @@ test "segments of two sizes, two positions and the replay are kept apart, and th
+         rows += x[0];
+         ns += x[3] + 2 * x[4];
+     }
+-    try t.expectEqual(@as(usize, 5), s.by.count());
++    try t.expectEqual(@as(usize, 6), s.by.count());
+     const first = s.by.get(.of(2048, 0, false)).?;
+     try t.expectEqual(@as(u64, 2), first.segments);
+     try t.expectEqual(@as(u64, 4096), first.rows);
+     try t.expectEqual(@as(u64, 1200), first.calls.get("gateup2").?.ns);
+-    try t.expectEqual(Total{ .calls = 4, .ns = 800 }, first.calls.get("down2").?);
++    try t.expectEqual(Total{ .calls = 4, .ns = 800, .most = 300 }, first.calls.get("down2").?);
+     try t.expectEqual(@as(u64, 2020), first.wall_ns);
+     // a 1,337-row last piece is not counted with the full 2,048-row ones of the same stretch
+-    const part = s.by.get(.{ .size = 4, .full = false, .at = 1, .tail = false }).?;
++    const part = s.by.get(.{ .size = 4, .full = false, .at = 32768, .tail = false }).?;
+     try t.expectEqual(@as(u64, 1337), part.rows);
+     try t.expectEqual(@as(u64, 127), s.by.get(.of(100, 40000, true)).?.rows);
+     var r2: u64 = 0;
+@@ -138,9 +148,10 @@ test "segments of two sizes, two positions and the replay are kept apart, and th
+     try s.write(&w.writer);
+     const j = try std.json.parseFromSlice(std.json.Value, gpa, w.written(), .{});
+     defer j.deinit();
+-    try t.expectEqual(@as(usize, 5), j.value.array.items.len);
+-    try t.expectEqual(@as(i64, 32768), j.value.array.items[1].object.get("at").?.integer);
+-    try t.expectEqualStrings("replay", j.value.array.items[4].object.get("pass").?.string);
++    try t.expectEqual(@as(usize, 6), j.value.array.items.len);
++    for ([_]i64{ 0, 8192, 32768, 0, 32768, 32768 }, j.value.array.items) |at, x| try t.expectEqual(at, x.object.get("at").?.integer);
++    try t.expectEqual(@as(f64, 0.0003), j.value.array.items[0].object.get("calls").?.object.get("down2").?.object.get("most_ms").?.float);
++    try t.expectEqualStrings("replay", j.value.array.items[5].object.get("pass").?.string);
+ }
+ 
+ test "no segment: an empty list" {
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 4fbd128785..5968c98843 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -145,7 +145,7 @@ pub fn pfTboGmSms(get: Get) !u32 {
+     return @import("sys").environment.value(u32, "TF_DSV41_PF_TBO_GM_SMS", get("TF_DSV41_PF_TBO_GM_SMS"), tbo_gm_sms);
+ }
+ 
+-/// TF_DSV41_PF_GROUP (unset / 0 off, 2 to 4): prefill segments whose routed experts run once a layer for all of them.
++/// TF_DSV41_PF_GROUP (unset / 0 off, 2 to 8): prefill segments whose routed experts run once a layer for all of them.
+ pub fn pfGroup(get: Get) !u32 {
+     return @import("sys").environment.value(u32, "TF_DSV41_PF_GROUP", get("TF_DSV41_PF_GROUP"), 0);
+ }
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index cdd2099569..73601a7d0c 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -189,7 +189,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.pf_overlap_site = try pfOverlapSite(&env);
+     f.opts.pf_group_side = try pk.pfGroupSide(&env);
+     if (f.opts.pf_group_side and (st.group == 0 or !f.opts.branches or f.opts.world != 2)) {
+-        std.log.scoped(.dsv41).err("TF_DSV41_PF_GROUP_SIDE=1 needs TF_DSV41_PF_GROUP=2..4, TF_DSV41_BRANCHES=1 (its side stream) and two ranks", .{});
++        std.log.scoped(.dsv41).err("TF_DSV41_PF_GROUP_SIDE=1 needs TF_DSV41_PF_GROUP=2..8, TF_DSV41_BRANCHES=1 (its side stream) and two ranks", .{});
+         return error.BadKnob;
+     }
+     f.opts.pf_group_side_engram = try pk.pfGroupSideEngram(&env);
+diff --git a/zig/src/families/deepseek_v41/turns_sched_test.zig b/zig/src/families/deepseek_v41/turns_sched_test.zig
+index 6afe09ccfe..94f9bde7f4 100644
+--- a/zig/src/families/deepseek_v41/turns_sched_test.zig
++++ b/zig/src/families/deepseek_v41/turns_sched_test.zig
+@@ -168,7 +168,7 @@ const Device = struct {
+         var at = start;
+         while (at < start + rows) {
+             const left: usize = @intCast(start + rows - at);
+-            const g = fg.split(2048, 4, left);
++            const g = fg.split(2048, @intCast(scene.group / 2048), left);
+             const n: i64 = if (g) |x| @intCast(x.total()) else @intCast(@min(left, 2048));
+             d.layer_s = pieceS(@floatFromInt(n)) / layers;
+             if (d.m) |m| {
+@@ -197,6 +197,8 @@ const Device = struct {
+ const scene = struct {
+     /// the slot whose rows the machines run
+     var slot: i64 = 1;
++    /// the rows of a whole group
++    var group: u64 = 8192;
+     var cfg: Config = .{};
+     var w: block.Widths = undefined;
+     /// the programs' options on each rank
+@@ -401,7 +403,7 @@ const Rig = struct {
+         r.state = .{};
+         r.words = try gpa.alloc(u32, 200_001);
+         for (r.words, 0..) |*x, i| x.* = @intCast(i % 90);
+-// a guess costs next to nothing, so every round of every reply holds one (the rounds' seconds are the clock's, roundS)
++        // a guess costs next to nothing, so every round of every reply holds one (the rounds' seconds are the clock's, roundS)
+         var costs: [16]lanes.config.Cost = undefined;
+         for (&costs, 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 32 + 0.01 * @as(f64, @floatFromInt(w)) };
+         r.cfg = try lanes.Config.init(gpa, .{ .exact_width = 16, .copy_drafts = false, .gpu_tokens = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 1, .window_costs = &costs, .shared_costs = &costs, .mtp_step_ms = 0.01, .hidden_rows = true, .batch_rows = 32, .max_streams = 4, .draft_streams = true, .join_tail = false }, 16, 15);
+@@ -541,7 +543,7 @@ fn play(a: std.mem.Allocator, what: What, out: u32, slots: u32, rows: i64) !Play
+     var m = [_]vals.Machine{ .{ .a = a }, .{ .a = other.allocator(), .rank = 1 } };
+     var chats = [_]Chat{ .{ .prompt = 17, .out = out }, .{ .prompt = 16385, .out = 4 }, .{ .prompt = 40, .out = 4 } };
+     var r: Rig = undefined;
+-    try r.init(.{ .machines = &m, .lanes = slots });
++    try r.init(.{ .machines = &m, .lanes = slots, .group = scene.group });
+     var s: Scene = .{ .r = &r, .what = what, .chat = &chats[2] };
+     r.card.hook = .{ .at = 3, .ctx = &s, .run = sceneHook };
+     playOut(&r, &chats, what) catch |e| {
+@@ -634,6 +636,19 @@ test "layer turns with TF_DSV41_PF_GROUP_SIDE, MHC_PF_SPLIT, _FUSED, PF_ATTN_OWN
+     }
+ }
+ 
++test "layer turns: a prompt read in groups of eight leaves on both ranks the state it leaves alone, a chat writing or a short prompt coming" {
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    scene.group = 16384;
++    defer scene.group = 8192;
++    for ([_]What{ .nothing, .arrive }) |what| {
++        const p = try play(arena.allocator(), what, 4000, 4, 16384);
++        try t.expectEqual(p.alone, p.state);
++        try t.expectEqual(@as(usize, 8), p.segments);
++        try t.expect(p.cuts > 0 and p.inside >= p.cuts); // the writer has its rounds between the layers of eight
++    }
++}
++
+ test "layer turns: a prompt whose client leaves in a turn is read to the piece's end, then dropped; the writer goes on" {
+     var arena = std.heap.ArenaAllocator.init(gpa);
+     defer arena.deinit();
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 797024bb45..b11ce6b540 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -96,7 +96,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_PF_DENSE_CFG", .scope = .dsv41, .kind = .pair, .max = 7, .trim = " ", .pair_default = 8, .forms = "configuration id 0-7, optionally followed by group 1-1024 (default 8)" },
+             .{ .name = "TF_DSV41_PF_OVERLAP", .scope = .dsv41, .kind = .u64, .max = 8, .trim = " ", .forms = "a whole count 0..8 (default 0)" },
+             .{ .name = "TF_DSV41_MHC_SITE_ROWS", .scope = .dsv41, .kind = .u64, .min = 256, .max = 4096, .step = 16, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 256..4096, a multiple of 16 (default 0)" },
+-            .{ .name = "TF_DSV41_PF_GROUP", .scope = .dsv41, .kind = .u32, .min = 2, .max = 4, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 2..4 (default 0)" },
++            .{ .name = "TF_DSV41_PF_GROUP", .scope = .dsv41, .kind = .u32, .min = 2, .max = 8, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 2..8 (default 0)" },
+             .{ .name = "TF_DSV41_PF_GROUP_SIDE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_PF_GROUP_SIDE_ENGRAM", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_PF_TBO_GM_SMS", .scope = .dsv41, .kind = .u32, .min = 8, .max = 48, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 8..48 (default 0)" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index 69488bec04..aaf8ed6d39 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -216,7 +216,7 @@ test "DeepSeek runtime: bounds and tool controls never leak into common startup"
+         .{ "TF_DSV41_GRAPH_BUCKET_GROW", "0.5" }, .{ "TF_DSV41_GRAPH_BUCKET_GROW", "17" },
+         .{ "TF_DSV41_MAX_ROWS", "17" },           .{ "TF_DSV41_TREE", "1" },
+         .{ "TF_DSV41_DRAFT_DEPTH", "16" },        .{ "TF_DSV41_STALL_EXIT_S", "18446744074" },
+-        .{ "TF_DSV41_PF_GROUP", "1" },            .{ "TF_DSV41_PF_GROUP", "5" },
++        .{ "TF_DSV41_PF_GROUP", "1" },            .{ "TF_DSV41_PF_GROUP", "9" },
+         .{ "TF_DSV41_DRAFT_TEMP_SCALE", "-0.1" }, .{ "TF_DSV41_DRAFT_TEMP_SCALE", "nan" },
+     }) |c| try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
+     for ([_][]const u8{ "COUNT", "FN_LAYERS", "TF_TP_WORLD", "TF_TP_RANK", "HOME", "TF_DSV41_SESSION_SLOTS_TURNS" }) |name|
+@@ -224,6 +224,7 @@ test "DeepSeek runtime: bounds and tool controls never leak into common startup"
+     try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_MHC_SITE_ROWS", "0"));
+     try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_PF_TBO_GM_SMS", "0"));
+     try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_PF_GROUP", "0"));
++    try t.expectEqual(@as(?u64, 8), try e.parse("TF_DSV41_PF_GROUP", "8"));
+     try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_L2PF_ROWS", "0"));
+     try t.expectEqual(@as(?u64, 18446744073709551615), try e.parse("TF_DSV41_GRAPH_ROWS_MAX", "18446744073709551615"));
+ }
+diff --git a/zig/tests/cuda/deepseek_v41/x3gm_group.zig b/zig/tests/cuda/deepseek_v41/x3gm_group.zig
+index 8a40b1071a..e48e8dbc17 100644
+--- a/zig/tests/cuda/deepseek_v41/x3gm_group.zig
++++ b/zig/tests/cuda/deepseek_v41/x3gm_group.zig
+@@ -18,6 +18,7 @@ const slots = 6;
+ const D = 5120;
+ const I = 1152;
+ const down_ticket = 7; // gm2pf.max_widths
++const max_members = 8; // block_prefill_group.max_members
+ 
+ /// A tensor whose pointer and type are all the replay reads.
+ fn t1(p: u64, dt: DType) Arg {
+@@ -248,7 +249,7 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, reps_arg: ?[]const u8, k2_arg: ?[]
+     var ticket = try Buf.alloc(d, 4 * 2 * down_ticket);
+     defer ticket.free();
+     const b: Block = .{ .k = k, .stream = stream, .fp8 = fp8, .gate = &gate, .up = &up, .down = &down, .k2g = kg_d.ptr, .k2d = kd_d.ptr, .suh = .{ h[0].ptr, h[1].ptr }, .svh_g = h[2].ptr, .svh_u = h[3].ptr, .suh_d = h[4].ptr, .svh_d = h[5].ptr, .ticket = ticket, .pass = pass };
+-    const total_max = 8192;
++    const total_max = max_members * 2048;
+     // rows in BF16, the upper half of an FP32 in (-1, 1)
+     const xh = try gpa.alloc(u16, total_max * D);
+     defer gpa.free(xh);
+@@ -274,8 +275,10 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, reps_arg: ?[]const u8, k2_arg: ?[]
+         .wide => ", the group at 128 members a pass",
+         .gu2 => ", the group at 128 members a pass in gate/up",
+     }, k2_arg orelse "2 to 5 bits mixed", reps });
+-    for ([_][]const usize{ &.{ 2048, 2048 }, &.{ 2048, 2048, 2048, 2048 }, &.{ 2048, 2048, 2048, 300 }, &.{ 2048, 256 } }) |rows| {
+-        var rooms: [5]Block.Room = undefined;
++    const full: [max_members]usize = @splat(2048);
++    const groups = [_][]const usize{ &.{ 2048, 2048 }, full[0..4], &.{ 2048, 2048, 2048, 300 }, &.{ 2048, 256 }, full[0..6], &full, &.{ 2048, 2048, 2048, 2048, 2048, 2048, 2048, 300 } };
++    for (groups) |rows| {
++        var rooms: [max_members + 1]Block.Room = undefined;
+         var made: usize = 0;
+         defer for (rooms[0..made]) |*r| r.free();
+         var total: usize = 0;
+@@ -299,5 +302,5 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, reps_arg: ?[]const u8, k2_arg: ?[]
+         std.debug.print("RESULT {d} members, {d} rows: alone {d:.3} ms, together {d:.3} ms ({d:.1} %), {s}; a wrong member is {s}\n", .{ rows.len, total, alone, together, 100.0 * (together - alone) / alone, if (ok) "BITEXACT" else "DIFFERENT", if (told) "told" else "NOT TOLD" });
+         try check.expect(ok and told, "x3gm-group: {d} members, {d} rows", .{ rows.len, total });
+     }
+-    check.pass("BITEXACT x3gm-group: four groups give every member's bytes alone, {s} inputs", .{if (fp8) "8-bit" else "16-bit"});
++    check.pass("BITEXACT x3gm-group: {d} groups give every member's bytes alone, {s} inputs", .{ groups.len, if (fp8) "8-bit" else "16-bit" });
+ }

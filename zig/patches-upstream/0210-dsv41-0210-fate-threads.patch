@@ -1,0 +1,286 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:07:44 +0000
+Subject: [PATCH] dsv41 0210: TF_TP_FATE_THREADS=1, what every thread was
+ waiting for when a rank fails
+
+A link that stops leaves rank 0 waiting for an exchange that rank 1 never starts (recipe issue #295: "gathered 1/2 after
+120000 ms"). Only rank 1's own threads can say why: a drive, a lock, the plan's socket, the GPU. With the setting, a rank
+that fails, or whose peer does, logs one line a thread from /proc: name, state, last core, the kernel's wait point, the
+system call and what its file is. It runs on the thread that aborts, before the first abort, so neither the exit nor the
+word to the peer waits for it. Nothing is read or written while no rank fails; without the setting nothing at all.
+
+Tests: a line laid out as proc(5) says; a thread stuck in a read of a pipe is named with that pipe; a failure lists the
+threads once, before the first abort hook, and not without the setting.
+---
+ docs/environment-names.md     |   1 +
+ zig/src/fabric/tp/config.zig  |   3 +
+ zig/src/fabric/tp/fate.zig    |  37 ++++++++-
+ zig/src/fabric/tp/threads.zig | 145 ++++++++++++++++++++++++++++++++++
+ zig/src/fabric/tp/tp.zig      |   1 +
+ 5 files changed, 186 insertions(+), 1 deletion(-)
+ create mode 100644 zig/src/fabric/tp/threads.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 5cb5933d4b..f253190f2a 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -1019,6 +1019,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_TP_DEVICE` | release, tool, test | other |
+ | `TF_TP_FAILFAST` | release, tool, test | other |
+ | `TF_TP_FAILFAST_GRACE_S` | release, tool, test | other |
++| `TF_TP_FATE_THREADS` | release, tool, test | other |
+ | `TF_TP_HOST_SYNC` | release, tool, test | other |
+ | `TF_TP_INBOX` | release, tool, test | other |
+ | `TF_TP_KERNEL_IMAGE` | release, tool, test | loads |
+diff --git a/zig/src/fabric/tp/config.zig b/zig/src/fabric/tp/config.zig
+index a630a0ffbb..a114eac7d8 100644
+--- a/zig/src/fabric/tp/config.zig
++++ b/zig/src/fabric/tp/config.zig
+@@ -58,6 +58,8 @@ pub const Config = struct {
+     /// TF_TP_MAILBOX_CE_KB: two-rank calls >= this size/rank use copy-engine (0 or > slot disables CE).
+     mailbox_ce_bytes: usize = 1024 * 1024,
+     failfast: bool = true,
++    /// TF_TP_FATE_THREADS=1: a failing rank logs what each of its threads waits for (threads.zig).
++    fate_threads: bool = false,
+     /// After a failure: time for the HTTP threads to answer before exit 70.
+     grace_ns: u64 = std.time.ns_per_s,
+     /// Rank 1's memory report period on the fate channel (also how fast it notices rank 0 hanging up).
+@@ -140,6 +142,7 @@ pub const Config = struct {
+         c.mailbox_ll_bytes = 1024 * try int(usize, get, "TF_TP_MAILBOX_LL_KB", 0, 0, 1024);
+         c.mailbox_ce_bytes = 1024 * try int(usize, get, "TF_TP_MAILBOX_CE_KB", 1024, 0, 1 << 20);
+         if (get("TF_TP_FAILFAST")) |v| c.failfast = !(std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off"));
++        c.fate_threads = try int(u8, get, "TF_TP_FATE_THREADS", 0, 0, 1) == 1;
+         c.grace_ns = try seconds(get, "TF_TP_FAILFAST_GRACE_S", 1.0, 0, 60);
+         c.report_ns = try seconds(get, "TF_TP_PEER_MEM_S", 0.5, 0.01, 60);
+         c.nccl_lib = nccl.Library.pathFrom(get("TF_NCCL_LIB")) catch return error.BadSetting;
+diff --git a/zig/src/fabric/tp/fate.zig b/zig/src/fabric/tp/fate.zig
+index ecbc670223..269ef272d5 100644
+--- a/zig/src/fabric/tp/fate.zig
++++ b/zig/src/fabric/tp/fate.zig
+@@ -33,6 +33,8 @@ pub const Fate = struct {
+     usable: *const fn () u64 = memAvailable,
+     /// The process exit; tests replace it (it may return there).
+     exit_fn: *const fn (u8) void = exitNow,
++    /// TF_TP_FATE_THREADS: a failure lists what every thread of this process waits for, before anything is aborted.
++    threads: ?*const fn (rank: u32) void = null,
+     hooks: [max_hooks]Hook = undefined,
+     n_hooks: std.atomic.Value(u32) = .init(0),
+     dead: std.atomic.Value(bool) = .init(false),
+@@ -51,7 +53,7 @@ pub const Fate = struct {
+ 
+     /// The channel over the bootstrap's sockets (`Bootstrap.release`); `start` runs its thread.
+     pub fn init(cfg: Config, fds: [max_ranks]sock.Fd) Fate {
+-        return .{ .rank = cfg.rank, .world = cfg.world, .fds = fds, .grace_ns = cfg.grace_ns, .report_ns = cfg.report_ns };
++        return .{ .rank = cfg.rank, .world = cfg.world, .fds = fds, .grace_ns = cfg.grace_ns, .report_ns = cfg.report_ns, .threads = if (cfg.fate_threads) @import("threads.zig").report else null };
+     }
+ 
+     pub fn start(f: *Fate) !void {
+@@ -190,6 +192,7 @@ pub const Fate = struct {
+     }
+ 
+     fn runHooks(f: *Fate, r: []const u8) void {
++        if (f.threads) |list| list(f.rank); // here, not on the exiting thread: neither the exit nor the peer waits for it
+         const n = f.n_hooks.load(.acquire);
+         for (f.hooks[0..n]) |h| h.call(h.ctx, r);
+     }
+@@ -334,6 +337,38 @@ test "Failure boundaries: an abort worker that cannot start never runs a blockin
+     try std.testing.expect(f.hook_thread == null);
+ }
+ 
++test "Failure boundaries: a failure lists the threads once, before the first abort hook; without the setting nothing does" {
++    const Order = struct {
++        var seen: [8]u8 = undefined;
++        var n: usize = 0;
++        fn add(c: u8) void {
++            seen[n] = c;
++            n += 1;
++        }
++        fn list(rank: u32) void {
++            add('0' + @as(u8, @intCast(rank)));
++        }
++        fn hook(_: *anyopaque, _: []const u8) void {
++            add('h');
++        }
++        fn exit(_: u8) void {}
++    };
++    try std.testing.expect(Fate.init(.{ .world = 1 }, @splat(-1)).threads == null);
++    try std.testing.expect(Fate.init(.{ .world = 1, .fate_threads = true }, @splat(-1)).threads.? == @import("threads.zig").report);
++    for ([_]bool{ true, false }) |on| {
++        Order.n = 0;
++        var f = Fate.init(.{ .rank = 1, .world = 2, .grace_ns = 0 }, @splat(-1));
++        defer f.close();
++        f.exit_fn = Order.exit;
++        if (on) f.threads = Order.list;
++        f.onFail(.{ .ctx = &f, .call = Order.hook });
++        f.die("a test", true);
++        f.hook_thread.?.join();
++        f.hook_thread = null;
++        try std.testing.expectEqualStrings(if (on) "1h" else "h", Order.seen[0..Order.n]);
++    }
++}
++
+ /// Rank 0's watcher after rank 1's FAIL header declares `peer_text`: what it keeps, gives its hooks and sends rank 2.
+ const Cut = struct {
+     const peer_text = "PEER REASON 5e1f: never stored, logged or relayed whole or in part";
+diff --git a/zig/src/fabric/tp/threads.zig b/zig/src/fabric/tp/threads.zig
+new file mode 100644
+index 0000000000..572c9051d3
+--- /dev/null
++++ b/zig/src/fabric/tp/threads.zig
+@@ -0,0 +1,145 @@
++//! TF_TP_FATE_THREADS=1: when a rank fails or its peer does, one line a thread of this process: what it is waiting for.
++//! A link that stops leaves rank 0 waiting for an exchange rank 1 never starts; only rank 1's own threads can say why
++//! (a wait for the drive, a lock, the plan's socket, the GPU). Read from /proc before anything is aborted.
++const std = @import("std");
++const linux = std.os.linux;
++const is_linux = @import("builtin").os.tag == .linux;
++const log = @import("log.zig");
++
++/// One thread's /proc files, as the kernel wrote them.
++pub const Raw = struct { comm: []const u8, stat: []const u8, wchan: []const u8, syscall: []const u8 };
++
++/// `comm`, the state letter, the CPU it last ran on, the kernel's wait point and the system call by name with its first
++/// two arguments ("in user code": the thread runs or spins).
++pub fn describe(buf: []u8, tid: u32, raw: Raw, target: []const u8) []const u8 {
++    const comm = std.mem.trim(u8, raw.comm, "\n");
++    // the command may hold spaces and brackets: the fields start after the last ") "
++    const tail = if (std.mem.lastIndexOf(u8, raw.stat, ") ")) |i| raw.stat[i + 2 ..] else "";
++    var f = std.mem.tokenizeScalar(u8, tail, ' ');
++    const state = f.next() orelse "?";
++    var cpu: []const u8 = "?";
++    var i: usize = 4; // the token after `state` is field 4; the last CPU is field 39
++    while (f.next()) |v| : (i += 1) if (i == 39) {
++        cpu = v;
++        break;
++    };
++    const wchan = std.mem.trim(u8, raw.wchan, "\n");
++    var s = std.mem.tokenizeAny(u8, raw.syscall, " \n");
++    const nr = s.next() orelse "unreadable";
++    const call: []const u8 = blk: {
++        const n = std.fmt.parseInt(usize, nr, 10) catch break :blk if (std.mem.eql(u8, nr, "running")) "in user code" else nr;
++        break :blk if (std.enums.fromInt(linux.SYS, n)) |x| @tagName(x) else nr;
++    };
++    return std.fmt.bufPrint(buf, "{d} {s} {s} cpu {s} at {s} in {s} {s} {s}{s}{s}", .{ tid, comm, state, cpu, if (wchan.len == 0 or std.mem.eql(u8, wchan, "0")) "-" else wchan, call, s.next() orelse "", s.next() orelse "", if (target.len > 0) " -> " else "", target }) catch buf[0..0];
++}
++
++/// Every thread of this process, each line given to `line`; how many. Never fails: a thread that ends meanwhile is left out.
++pub fn each(ctx: anytype, comptime line: fn (@TypeOf(ctx), []const u8) void) u32 {
++    if (comptime !is_linux) return 0;
++    const rc = linux.open("/proc/self/task", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
++    if (linux.errno(rc) != .SUCCESS) return 0;
++    const dir: i32 = @intCast(rc);
++    defer _ = linux.close(dir);
++    var n: u32 = 0;
++    var ents: [4096]u8 align(8) = undefined;
++    while (true) {
++        const got = linux.getdents64(dir, &ents, ents.len);
++        if (linux.errno(got) != .SUCCESS or got == 0) return n;
++        var at: usize = 0;
++        while (at < got) {
++            // linux_dirent64: ino u64, off i64, reclen u16, type u8, the name
++            const len = std.mem.readInt(u16, ents[at + 16 ..][0..2], .native);
++            const name = std.mem.sliceTo(ents[at + 19 .. at + len], 0);
++            at += len;
++            const tid = std.fmt.parseInt(u32, name, 10) catch continue;
++            var b: [4][512]u8 = undefined;
++            const raw: Raw = .{ .comm = file(&b[0], tid, "comm") orelse continue, .stat = file(&b[1], tid, "stat") orelse continue, .wchan = file(&b[2], tid, "wchan") orelse "", .syscall = file(&b[3], tid, "syscall") orelse "" };
++            var link: [128]u8 = undefined;
++            var out: [512]u8 = undefined;
++            line(ctx, describe(&out, tid, raw, descriptor(&link, raw.syscall)));
++            n += 1;
++        }
++    }
++}
++
++/// What a waiting call's file descriptor is, for the calls whose first argument is one.
++fn descriptor(buf: []u8, syscall: []const u8) []const u8 {
++    var s = std.mem.tokenizeAny(u8, syscall, " \n");
++    const n = std.fmt.parseInt(usize, s.next() orelse return "", 10) catch return "";
++    const call = std.enums.fromInt(linux.SYS, n) orelse return "";
++    switch (call) {
++        .read, .write, .readv, .pread64, .pwrite64, .recvfrom, .recvmsg, .sendto, .sendmsg, .accept4, .ioctl, .io_uring_enter, .fsync, .fdatasync => {},
++        else => return "",
++    }
++    const fd = std.fmt.parseInt(u64, s.next() orelse return "", 0) catch return "";
++    var pb: [48]u8 = undefined;
++    const path = std.fmt.bufPrintSentinel(&pb, "/proc/self/fd/{d}", .{fd}, 0) catch return "";
++    const rc = linux.readlink(path, buf.ptr, buf.len);
++    return if (linux.errno(rc) == .SUCCESS) buf[0..rc] else "";
++}
++
++fn file(buf: []u8, tid: u32, comptime what: []const u8) ?[]const u8 {
++    var pb: [64]u8 = undefined;
++    const path = std.fmt.bufPrintSentinel(&pb, "/proc/self/task/{d}/" ++ what, .{tid}, 0) catch return null;
++    const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
++    if (linux.errno(rc) != .SUCCESS) return null;
++    const fd: i32 = @intCast(rc);
++    defer _ = linux.close(fd);
++    const n = linux.read(fd, buf.ptr, buf.len);
++    return if (linux.errno(n) == .SUCCESS) buf[0..n] else null;
++}
++
++pub fn report(rank: u32) void {
++    const n = each(rank, struct {
++        fn line(r: u32, text: []const u8) void {
++            log.warn("[tensorfold] tp threads: rank {d}: {s}", .{ r, text });
++        }
++    }.line);
++    if (n == 0) log.warn("[tensorfold] tp threads: rank {d}: this process' threads could not be read", .{rank});
++}
++
++test "threads: a line as proc(5) lays the fields out" {
++    if (comptime !is_linux) return error.SkipZigTest;
++    var buf: [512]u8 = undefined;
++    // proc(5): the state is field 3 and the processor field 39; every other field here is 100 and its own number
++    const stat = "7 (dsv41 (serve) x) S 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 19 140 141 142 143 144 145 146 147 148 149 150 151 152";
++    var call: [64]u8 = undefined;
++    const sys = try std.fmt.bufPrint(&call, "{d} 0x5 0xffff 0x1 0x0 0x0 0x0 0xffff 0xffff\n", .{@backingInt(linux.SYS.recvfrom)});
++    try std.testing.expectEqualStrings("7 dsv41 (serve) x S cpu 19 at wait_woken in recvfrom 0x5 0xffff -> socket:[9]", describe(&buf, 7, .{ .comm = "dsv41 (serve) x\n", .stat = stat, .wchan = "wait_woken", .syscall = sys }, "socket:[9]"));
++    try std.testing.expectEqualStrings("7 a R cpu ? at - in in user code  ", describe(&buf, 7, .{ .comm = "a\n", .stat = "7 (a) R 1", .wchan = "0", .syscall = "running\n" }, ""));
++}
++
++test "threads: a thread stuck in a read is named, with what it reads" {
++    if (comptime !is_linux) return error.SkipZigTest;
++    var fds: [2]i32 = undefined;
++    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
++    const Stuck = struct {
++        tid: std.atomic.Value(u32) = .init(0),
++        fd: i32,
++        fn run(s: *@This()) void {
++            s.tid.store(@intCast(linux.gettid()), .release);
++            var b: [1]u8 = undefined;
++            _ = linux.read(s.fd, &b, 1);
++        }
++    };
++    var s: Stuck = .{ .fd = fds[0] };
++    const t = try std.Thread.spawn(.{}, Stuck.run, .{&s});
++    defer {
++        _ = linux.close(fds[1]); // the end of the pipe wakes it
++        t.join();
++        _ = linux.close(fds[0]);
++    }
++    while (s.tid.load(.acquire) == 0) std.atomic.spinLoopHint();
++    const Seen = struct {
++        want: u32,
++        found: bool = false,
++        fn line(x: *@This(), text: []const u8) void {
++            var b: [16]u8 = undefined;
++            const head = std.fmt.bufPrint(&b, "{d} ", .{x.want}) catch unreachable;
++            if (std.mem.startsWith(u8, text, head) and std.mem.indexOf(u8, text, " in read 0x") != null and std.mem.indexOf(u8, text, "-> pipe:[") != null) x.found = true;
++        }
++    };
++    var seen: Seen = .{ .want = s.tid.load(.acquire) };
++    // it reaches the read a moment after it gave its number
++    while (!seen.found) try std.testing.expect(each(&seen, Seen.line) >= 2);
++}
+diff --git a/zig/src/fabric/tp/tp.zig b/zig/src/fabric/tp/tp.zig
+index 29b8b0142e..a92e6a0fc0 100644
+--- a/zig/src/fabric/tp/tp.zig
++++ b/zig/src/fabric/tp/tp.zig
+@@ -247,4 +247,5 @@ test {
+     _ = @import("fate_test.zig");
+     _ = @import("sealed_test.zig");
+     _ = @import("fate_lifetime_test.zig");
++    _ = @import("threads.zig");
+ }

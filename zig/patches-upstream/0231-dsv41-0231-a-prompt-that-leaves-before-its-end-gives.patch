@@ -1,0 +1,549 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:41:54 -0500
+Subject: [PATCH 231/247] dsv41 0231: a prompt that leaves before its end gives
+ the reading workspace back at once
+
+It was held until some later prompt finished: 1.5 GiB with groups. Also: more switches in the list both ranks compare, and tests.
+---
+ zig/src/families/deepseek_v41/forward.zig     |   2 +
+ .../families/deepseek_v41/forward_follow.zig  |   1 +
+ .../families/deepseek_v41/forward_hooks.zig   |   1 +
+ .../families/deepseek_v41/forward_prefill.zig |   2 +-
+ .../deepseek_v41/forward_prefill_k4.zig       |  10 +
+ .../deepseek_v41/pfgroup_forward_test.zig     | 239 ++++++++++++++++++
+ .../families/deepseek_v41/pfgroup_test.zig    |  74 +++++-
+ zig/src/families/deepseek_v41/rank_shared.zig |  15 +-
+ zig/src/families/deepseek_v41/state_test.zig  |   1 +
+ zig/tests/cuda/dsv41_main.zig                 |   4 +-
+ 10 files changed, 340 insertions(+), 9 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/pfgroup_forward_test.zig
+
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index 16c0000ebb..be4d73e585 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -39,6 +39,8 @@ pub const Slot = struct {
+     pending: ?struct { start: u64, n: u32 } = null,
+     /// CED replay (TF_DSV41_PREFILL=replay): the positions and ids of the stash ring "s.ced.*" (ced.zig)
+     ced: ft.Stash = .{},
++    /// the prefill workspace this slot's prompt last ran in, by its allocation's number (forward_prefill_k4.K4.allocs); 0: none
++    workspace: u64 = 0,
+ };
+ 
+ pub const Forward = struct {
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 02d99713c3..6725afee0b 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -150,6 +150,7 @@ pub fn drop(f: *Forward) !void {
+ pub fn release(f: *Forward) !void {
+     if (f.leads()) try f.link.?.send(&.{op_release});
+     if (f.transaction.state.pending != null) try f.transaction.rollback();
++    if (f.prefill_state != null) try (try hooks.prefill()).leave(f);
+     if (f.sess) |x| return x.reset(x.ptr);
+     if (f.kv) |k| try k.release();
+     f.slot = .{};
+diff --git a/zig/src/families/deepseek_v41/forward_hooks.zig b/zig/src/families/deepseek_v41/forward_hooks.zig
+index 7742013989..011762ca9b 100644
+--- a/zig/src/families/deepseek_v41/forward_hooks.zig
++++ b/zig/src/families/deepseek_v41/forward_hooks.zig
+@@ -15,6 +15,7 @@ pub const Prefill = struct {
+     promptMulti: *const fn (f: *Forward, segs: []const ft.MultiSeg) anyerror!void,
+     finish: *const fn (f: *Forward) anyerror!void,
+     finishMulti: *const fn (f: *Forward, slots: []const u32, out: []ft.Replayed) anyerror!void,
++    leave: *const fn (f: *Forward) anyerror!void, // the slot is being emptied: what its unfinished prompt holds goes back
+     ahead: *const fn (f: *Forward) ?*std.ArrayList(u32), // the read-ahead ids' list; null: TF_DSV41_PREFETCH_AHEAD off
+     replaying: *const fn (f: *const Forward) bool, // TF_DSV41_PREFILL=replay
+     deinit: *const fn (f: *Forward) void,
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 1d1bf2e155..5e888dce8a 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -135,7 +135,7 @@ fn finishMultiFn(f: *Forward, slots: []const u32, out: []Replayed) anyerror!void
+     return finishMulti(f, slots, out);
+ }
+ 
+-pub const hooks_table: @import("forward_hooks.zig").Prefill = .{ .plan = planFn, .prompt = promptFn, .promptMulti = promptMultiFn, .finish = finishFn, .finishMulti = finishMultiFn, .ahead = aheadFn, .replaying = replayingFn, .deinit = deinitFn };
++pub const hooks_table: @import("forward_hooks.zig").Prefill = .{ .plan = planFn, .prompt = promptFn, .promptMulti = promptMultiFn, .finish = finishFn, .finishMulti = finishMultiFn, .leave = pf_k4.k4Leave, .ahead = aheadFn, .replaying = replayingFn, .deinit = deinitFn };
+ 
+ /// Adds the prefill program's roles at `rows` (the largest segment) to `p`, at every start and segment size it uses.
+ pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+index 8d16a96246..78458a5e3d 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -198,6 +198,8 @@ pub fn wsArg(a: std.mem.Allocator, x: calls.Arg) !calls.Arg {
+ /// The workspace's roles bound to one fresh zeroed allocation (the first 4K segment of a prompt).
+ pub fn k4Acquire(f: *Forward) !void {
+     const ws = &pf.state(f).k4ws;
++    // whose it is, also when what follows fails with the buffer taken: that slot's release gives it back (k4Leave)
++    defer f.slot.workspace = ws.allocs;
+     if (ws.ready) return;
+     const pl = ws.plan orelse return error.Unbound;
+     const total = planBytes(&pl);
+@@ -254,6 +256,14 @@ fn wsKeepEnabled() !bool {
+     return @import("sys").environment.read(bool, "TF_DSV41_PF_WS_KEEP", false);
+ }
+ 
++/// The slot is being emptied: the workspace its prompt took and never finished with goes back. Every rank empties the
++/// slot at the same place of the leader's order (Forward.release), so the ranks go on holding the same.
++pub fn k4Leave(f: *Forward) !void {
++    const ws = &pf.state(f).k4ws;
++    if (ws.buf == null or ws.kept or f.slot.workspace != ws.allocs) return;
++    try k4Release(f);
++}
++
+ /// The workspace back (a prompt's CED finish: no 4K segment runs until the next prompt's first).
+ pub fn k4Release(f: *Forward) !void {
+     const st = pf.state(f);
+diff --git a/zig/src/families/deepseek_v41/pfgroup_forward_test.zig b/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
+new file mode 100644
+index 0000000000..df909c9fcf
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
+@@ -0,0 +1,239 @@
++//! Host tests of TF_DSV41_PF_GROUP's half in the forward: `plan`, `segments` and the workspace's way back, run as they are.
++//! The driver holds no device memory (load_mock.zig) and no kernel runs: a Timer sees each call as the forward issues it,
++//! with the host state its glue would read, and then turns it into a step that does nothing.
++const std = @import("std");
++const testing = std.testing;
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const tp = @import("tp");
++const mock = @import("load_mock.zig");
++const block = @import("block.zig");
++const buffers = @import("buffers.zig");
++const calls = @import("block_calls.zig");
++const run = @import("run.zig");
++const fwd = @import("forward.zig");
++const hooks = @import("forward_hooks.zig");
++const pf = @import("forward_prefill.zig");
++const fg = @import("forward_prefill_group.zig");
++const group = @import("block_prefill_group.zig");
++const Config = @import("config.zig").Config;
++const emitter = @import("pfgroup_test.zig");
++
++const keep = 3; // Engram's look-back: max_ngram - 1
++const begins = 40960; // where the prompt's part in these tests starts
++const rows = [_]i64{ 2048, 2048, 2048, 300 };
++const total = 3 * 2048 + 300;
++
++const Copy = struct { dst: u64, src: u64, n: usize };
++var copies: [64]Copy = undefined;
++var copied: usize = 0;
++fn copyRecorded(dst: cuda.abi.DevicePtr, src: cuda.abi.DevicePtr, n: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++    if (copied < copies.len) copies[copied] = .{ .dst = dst, .src = src, .n = n };
++    copied += 1;
++    return 0;
++}
++
++/// A forward on the stand-in driver, and what it was seen to do.
++const Bench = struct {
++    arena: std.heap.ArenaAllocator,
++    d: cuda.Driver,
++    set: cuda.aot.Set = undefined,
++    kernels: dk.Kernels = undefined,
++    /// rank 0 of two; no exchange runs here, so only its place is ever asked for
++    comm: tp.collective.Collective.VTable = undefined,
++    cfg: Config = .{},
++    widths: block.Widths = .{},
++    host: @import("engram_host.zig").Host = undefined,
++    runner: run.Runner = undefined,
++    st: pf.State = .{},
++    f: fwd.Forward = undefined,
++    before_hooks: hooks.Hooks = undefined,
++    /// the forward's own plan
++    planned: buffers.Plan = undefined,
++    /// the whole prompt: every token once, so a wrong place shows
++    prompt: [begins + 2 * total]u32 = undefined,
++    seen: usize = 0,
++    /// fail at this call
++    fail_at: usize = std.math.maxInt(usize),
++
++    fn init(b: *Bench, fp8: bool) !void {
++        b.* = .{ .arena = .init(testing.allocator), .d = mock.init() };
++        errdefer b.arena.deinit();
++        const a = b.arena.allocator();
++        b.d.api.cuMemcpyDtoDAsync_v2 = copyRecorded;
++        copied = 0;
++        b.set.variants = &.{};
++        b.comm.rank = rankOf;
++        b.comm.world = worldOf;
++        b.widths = try emitter.widths(a);
++        b.host.max_ngram = keep + 1;
++        for (&b.prompt, 0..) |*x, i| x.* = @intCast(i);
++        b.runner = .{ .gpa = a, .d = &b.d, .stream = .{ .d = &b.d, .handle = null }, .kernels = &b.kernels, .triton = &b.set, .weights = undefined };
++        b.runner.params = .empty;
++        b.runner.prof = .{ .ptr = b, .vtable = &watch };
++        var o = emitter.served;
++        o.pf_moe_bf16_y = fp8;
++        b.f = .init(a, &b.cfg, &b.widths, o, &b.runner, .{ .ptr = b, .vtable = &b.comm });
++        b.f.engram = &b.host;
++        b.st = .{ .mode = .replay, .group = 4, .group_fp8 = fp8, .ready = true };
++        b.f.prefill_state = &b.st;
++        b.before_hooks = hooks.set;
++        hooks.install(.{ .prefill = &pf.hooks_table });
++        b.planned = .{ .a = a };
++        try pf.plan(&b.f, &b.planned, 2048);
++        for (0..b.cfg.layers) |L| if (b.cfg.isKvSource(@intCast(L)) and b.cfg.compressRatio(@intCast(L)) == 2) try b.runner.external(try std.fmt.allocPrint(a, "s.L{d}.carry", .{L}), carryAt(L));
++        b.at(begins);
++    }
++
++    fn deinit(b: *Bench) void {
++        hooks.install(b.before_hooks);
++        if (b.st.k4ws.buf) |*x| x.free();
++        b.arena.deinit();
++    }
++
++    fn carryAt(L: usize) u64 {
++        return (1 << 40) + 4096 * L;
++    }
++
++    /// The slot as a prompt read up to `n` leaves it.
++    fn at(b: *Bench, n: u64) void {
++        b.f.slot = .{ .pos = n, .tail_len = keep };
++        @memcpy(b.f.slot.tail[0..keep], b.prompt[n - keep .. n]);
++    }
++
++    /// The next group of the prompt, through the forward's own segments().
++    fn read(b: *Bench) !void {
++        const start = b.f.slot.pos;
++        const ids = b.prompt[start..][0..total];
++        const g = fg.next(&b.f, total) orelse return error.NoGroup;
++        try testing.expectEqualSlices(i64, &rows, g.of());
++        // the AOT guard's list of programs whose kernels are there: this one (no Triton kernel exists here)
++        var ea = std.heap.ArenaAllocator.init(testing.allocator);
++        defer ea.deinit();
++        const cs = try group.emitGroup(ea.allocator(), &b.cfg, &b.widths, b.f.opts, b.st.group_fp8, try pf.encoderLayers(&b.f, try b.f.backbone(ea.allocator())), g.of(), @intCast(start));
++        try b.runner.verified.put(b.runner.gpa, run.programKey(cs, &b.runner.params.?), {});
++        b.seen = 0;
++        try testing.expect(try fg.segments(&b.f, ids, g));
++        try testing.expectEqual(cs.len, b.seen);
++    }
++
++    const watch: run.Timer.VTable = .{ .begin = nothing, .beginPrefill = nothing, .prefillRows = rowsDone, .before = before, .after = streamed, .end = streamed, .close = closed };
++    fn rankOf(_: *anyopaque) u32 {
++        return 0;
++    }
++    fn worldOf(_: *anyopaque) u32 {
++        return 2;
++    }
++    fn nothing(_: *anyopaque) void {}
++    fn rowsDone(_: *anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
++    fn streamed(_: *anyopaque, _: cuda.Stream) anyerror!void {}
++    fn closed(_: *anyopaque, _: std.Io) void {}
++
++    fn before(ptr: *anyopaque, _: cuda.Stream, c: *const calls.Call) anyerror!void {
++        const b: *Bench = @ptrCast(@alignCast(ptr));
++        if (b.seen == b.fail_at) return error.StepFailed;
++        b.seen += 1;
++        // what the member's glue reads of the host: its rows, its place, the tokens before them
++        const m = &(b.st.flight orelse return error.NoGroupInFlight).members[c.member];
++        const from: usize = @intCast(m.pending.?.start);
++        var first: usize = @intCast(b.f.slot.pos);
++        for (rows[0..c.member]) |n| first += @intCast(n);
++        try testing.expectEqual(first, from);
++        try testing.expectEqual(@as(u32, @intCast(rows[c.member])), m.pending.?.n);
++        try testing.expectEqualSlices(u32, b.prompt[from..][0..@intCast(rows[c.member])], m.ids);
++        try testing.expectEqualSlices(u32, b.prompt[from - keep .. from], m.tail.items());
++        // every buffer it names is as large as it was planned, the group's own ones in the workspace that was taken
++        for (c.args) |x| try b.room(c, x.arg);
++        // nothing of it runs: kernels, exchanges and rows from the drive are not here
++        @constCast(c).* = .{ .triton = false, .glue = true, .name = "glue.tbo_join", .args = &.{}, .member = c.member };
++    }
++
++    fn room(b: *Bench, c: *const calls.Call, x: calls.Arg) !void {
++        switch (x) {
++            .t, .opaque_table => |t| {
++                if (t.role != .buf or buffers.extent(t) == 0) return;
++                const r = t.role.buf;
++                const own = std.mem.indexOf(u8, r, pf.K4.tag) != null;
++                const size = (if (own) b.st.k4ws.plan.? else b.planned).sizes.get(r) orelse 0;
++                errdefer std.debug.print("{s} reads or writes {s} up to byte {d}, planned {d}\n", .{ c.name, r, buffers.extent(t), size });
++                try testing.expect(buffers.extent(t) <= size);
++                if (own) try testing.expect(b.runner.addressOf(r) != null);
++            },
++            .list => |l| for (l) |y| try b.room(c, y),
++            else => {},
++        }
++    }
++};
++
++test "TF_DSV41_PF_GROUP in the forward: each member's rows, place and Engram tail, the planned sizes, the commit's carries" {
++    for ([_]bool{ false, true }) |fp8| {
++        const b = try testing.allocator.create(Bench);
++        defer testing.allocator.destroy(b);
++        try b.init(fp8);
++        defer b.deinit();
++        for (1..3) |k| { // the second group goes on from what the first one's commit left
++            copied = 0;
++            try b.read();
++            const end = begins + k * total;
++            try testing.expectEqual(@as(u64, end), b.f.slot.pos);
++            try testing.expect(b.f.slot.pending == null and b.st.flight == null);
++            try testing.expectEqualSlices(u32, b.prompt[end - keep .. end], b.f.slot.tail[0..b.f.slot.tail_len]);
++            // the last member's last projected row, into the slot: once for every ratio-2 source
++            var sources: usize = 0;
++            const row: usize = 4 * 2 * @as(usize, b.cfg.head_dim);
++            for (0..b.cfg.layers) |L| if (b.cfg.isKvSource(@intCast(L)) and b.cfg.compressRatio(@intCast(L)) == 2) {
++                var nb: [64]u8 = undefined;
++                const proj = b.runner.addressOf(try std.fmt.bufPrint(&nb, "w.k4~gp~L{d}.proj", .{L})) orelse return error.Unbound;
++                try testing.expect(sources < copied);
++                try testing.expectEqual(Copy{ .dst = Bench.carryAt(L), .src = proj + (300 - 1) * row, .n = row }, copies[sources]);
++                sources += 1;
++            };
++            try testing.expect(sources > 0);
++            try testing.expectEqual(sources, copied);
++        }
++        try testing.expectEqual(@as(u64, 1), b.st.k4ws.allocs);
++    }
++}
++
++test "TF_DSV41_PF_GROUP: a prompt that leaves before its end gives the workspace back; another slot's leaving does not" {
++    const b = try testing.allocator.create(Bench);
++    defer testing.allocator.destroy(b);
++    try b.init(false);
++    defer b.deinit();
++    try b.read();
++    const held = b.st.k4ws.buf orelse return error.NoWorkspace;
++    // another slot is emptied while this prompt waits for its next piece (slots.zig keeps the active one in f.slot)
++    const mine = b.f.slot;
++    b.f.slot = .{ .pos = 700 };
++    try b.f.release();
++    try testing.expect(mock.live[held.ptr / 256]);
++    b.f.slot = mine;
++    // the client left: its slot is emptied, on both ranks through this same call
++    try b.f.release();
++    try testing.expect(b.st.k4ws.buf == null);
++    try testing.expect(!mock.live[held.ptr / 256]);
++    try testing.expect(b.runner.addressOf("s.k4~gp~ex.z") == null);
++    try testing.expectEqual(@as(u64, 0), b.f.slot.pos);
++    // the next prompt takes it anew
++    b.at(begins);
++    try b.read();
++    try testing.expectEqual(@as(u64, 2), b.st.k4ws.allocs);
++    try b.f.release();
++    try testing.expectEqual(mock.allocated, mock.freed);
++    try testing.expectEqual(@as(usize, 0), mock.double_free + mock.early_free);
++}
++
++test "TF_DSV41_PF_GROUP: a group that fails half-way leaves the slot where it stood, and its release frees the workspace" {
++    const b = try testing.allocator.create(Bench);
++    defer testing.allocator.destroy(b);
++    try b.init(true);
++    defer b.deinit();
++    b.fail_at = 1000;
++    try testing.expectError(error.StepFailed, b.read());
++    try testing.expectEqual(@as(u64, begins), b.f.slot.pos);
++    try testing.expect(b.f.slot.pending == null and b.st.flight == null);
++    try testing.expect(b.st.k4ws.buf != null);
++    try b.f.release();
++    try testing.expect(b.st.k4ws.buf == null);
++    try testing.expectEqual(mock.allocated, mock.freed);
++}
+diff --git a/zig/src/families/deepseek_v41/pfgroup_test.zig b/zig/src/families/deepseek_v41/pfgroup_test.zig
+index ff46294389..8295aab502 100644
+--- a/zig/src/families/deepseek_v41/pfgroup_test.zig
++++ b/zig/src/families/deepseek_v41/pfgroup_test.zig
+@@ -13,10 +13,12 @@ const fg = @import("forward_prefill_group.zig");
+ const pk = @import("serve_knobs.zig");
+ const Config = @import("config.zig").Config;
+ 
+-fn widths(a: std.mem.Allocator) !block.Widths {
++pub fn widths(a: std.mem.Allocator) !block.Widths {
+     var w: block.Widths = .{};
+     try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
+     try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    // the routed experts' widths, as the loaded weights give them: 3 and 4 bits present
++    for (0..40) |L| try w.gm.put(a, @intCast(L), .{ (1 << 6) | (1 << 8), (1 << 6) | (1 << 8) });
+     return w;
+ }
+ 
+@@ -27,8 +29,12 @@ const enc = blk: {
+     break :blk x;
+ };
+ 
+-/// The served prompt settings, at a context where the index selection streams.
+-const served: block.Options = .{ .gm_v2 = .one, .branches = true, .limit = 1 << 20, .rope_rows = (1 << 20) + 2048, .index_budget = 64 << 20, .taps = true, .mhc_site_rows = 512, .stream_rb = 2, .cuda_fuse_dec = true };
++/// The live server's settings of 2026-12-24 as far as the emitter reads them: fused dense
++/// projections, the paged KV pool, deferred coefficients, at a context where the index selection streams.
++pub const served: block.Options = .{ .limit = limit, .rope_rows = limit + 2048, .gm_v2 = .one, .branches = true, .r1 = true, .mhc_defer = true, .coef_late = true, .mhc_proj_defer = 14, .mhc_proj_min_rows = 2, .router_group_rot = true, .x3ld_epi = true, .kv_norm_store = true, .index_bound = true, .engram_wkv_shard = true, .expert_topp = 0.85, .index_budget = 64 << 20, .taps = true, .mhc_site_rows = 512, .stream_rb = 2, .cuda_fuse_dec = true, .pfd = &pfd, .pool = .{ .comp_pages = pages + 1, .ik_pages = pages + 1, .pts = pages } };
++const limit: i64 = 1 << 20;
++const pages = @divExact(limit, block.Pool.page);
++const pfd: @import("knob_types.zig").PfDense = .{};
+ 
+ // -- a machine that runs a program on values, not numbers -----------------------------------------------------------
+ 
+@@ -47,6 +53,7 @@ const effects = [_]Effect{
+     .{ .name = "tensorfold_exl3_linear_v4.unpack", .w = &.{1} },
+     .{ .name = "tf_dsv41_dense3_v1.unpack", .w = &.{1} },
+     .{ .name = "_gemm", .w = &.{5} },
++    .{ .name = "tf_dsv41_pfdense_v1.gemm", .w = &.{6} },
+     .{ .name = "_rms2", .w = &.{ 3, 10 } },
+     .{ .name = "_rope", .w = &.{3} },
+     // the ring's rows outside [start - W + 1, end) are read by nobody: the window before the rows comes in here, the rows by _kv_store
+@@ -112,6 +119,7 @@ const Machine = struct {
+     log: std.ArrayList(Seen) = .empty,
+ 
+     fn source(r: []const u8) bool {
++        for ([_][]const u8{ "s.kv.comp.L", "s.kv.ik.L" }) |p| if (std.mem.startsWith(u8, r, p)) return true;
+         if (!std.mem.startsWith(u8, r, "s.L")) return false;
+         for ([_][]const u8{ ".comp.v", ".comp.s", ".ik" }) |s| if (std.mem.endsWith(u8, r, s)) return true;
+         return false;
+@@ -171,6 +179,14 @@ const Machine = struct {
+         g.value_ptr.* = out;
+     }
+ 
++    /// The fused projection that rotates its own input (arguments 11 and 12): the rotated copy, argument 0, is not read.
++    const rotates: Effect = .{ .name = "tf_dsv41_pfdense_v1.gemm", .w = &.{ 0, 6 } };
++
++    fn effectOf(c: *const calls.Call) !Effect {
++        if (c.args.len > 11 and std.mem.eql(u8, c.name, rotates.name)) return rotates;
++        return effect(c.name);
++    }
++
+     fn effect(name: []const u8) !Effect {
+         for (effects) |e| if (std.mem.eql(u8, e.name, name)) return e;
+         std.debug.print("no effect written down for {s}\n", .{name});
+@@ -199,7 +215,7 @@ const Machine = struct {
+         }
+         if (std.mem.eql(u8, c.name, "tf_dsv41_x3gm_v1.gateup2")) return m.experts(c, &.{ 0, 1 }, &.{ 22, 23 }, 14, parts);
+         if (std.mem.eql(u8, c.name, "tf_dsv41_x3gm_v1.down2")) return m.experts(c, &.{0}, &.{}, 10, parts);
+-        const e = try effect(c.name);
++        const e = try effectOf(c);
+         var h = std.hash.Wyhash.init(0);
+         h.update(c.name);
+         // what the host gives a step beside its arguments: the segment's ids and place
+@@ -865,3 +881,53 @@ test "TF_DSV41_PF_GROUP_SIDE: a wait left out and a buffer without its second co
+         try testing.expect(n > 0 and (try branches.shared(a, cs)).len > 0);
+     }
+ }
++
++test "TF_DSV41_PF_GROUP_SIDE beside TF_DSV41_INDEX_TP_SHARD: a step that sends on the main stream finds no exchange on its way (0202 inside 0409's groups)" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    for ([_]block.Options{ beside, halves(beside, 0, true, true) }) |base_o| for ([_]bool{ false, true }) |shard| {
++        var o = base_o;
++        o.index_tp_shard = shard;
++        o.stream_rb = 2;
++        const cs = try group.emitGroup(a, &cfg, &w, o, false, &enc, &.{ 2048, 2048, 2048, 2048 }, 98304);
++        // as `hidden` counts: a wait is for everything up to its mark, a join for everything
++        var marks: [8]usize = @splat(0);
++        var sent: usize = 0;
++        var waited: usize = 0;
++        var gathers: usize = 0;
++        var beside_side: usize = 0;
++        for (cs) |c| {
++            waited = @max(waited, if (c.join) sent else if (c.wait > 0) marks[c.wait - 1] else waited);
++            if (std.mem.eql(u8, c.name, "glue.select_gather")) {
++                gathers += 1;
++                if (sent > waited) beside_side += 1;
++            }
++            if (c.side) {
++                sent += 1;
++                marks[c.mark - 1] = sent;
++            }
++        }
++        std.debug.print("0202 in 0409: split {}, shard {}: {d} gathers, {d} while a side exchange may be on its way\n", .{ o.mhc_pf_split, shard, gathers, beside_side });
++        try testing.expectEqual(shard, gathers > 0);
++        try testing.expectEqual(@as(usize, 0), beside_side);
++    };
++}
++
++test "TF_DSV41_PF_GROUP: under the live server's settings no group is refused, at any start and last member" {
++    const cfg: Config = .{};
++    for ([_]bool{ false, true }) |fp8| for ([_]bool{ false, true }) |trace| for ([_]i64{ 0, 16, 2048, 8192, 40960, 131072, 500000, limit - 8192 }) |start| for ([_]i64{ 256, 257, 300, 511, 512, 513, 777, 1024, 1337, 2047, 2048 }) |tail| for (1..4) |whole| {
++        errdefer std.debug.print("refused: start {d}, last member {d}, {d} members, 8-bit {}, traced {}\n", .{ start, tail, whole + 1, fp8, trace });
++        var arena = std.heap.ArenaAllocator.init(testing.allocator);
++        defer arena.deinit();
++        const w = try widths(arena.allocator());
++        var o = served;
++        o.trace = trace;
++        o.pf_moe_bf16_y = fp8;
++        var rows: [group.max_members]i64 = @splat(2048);
++        rows[whole] = tail;
++        _ = try group.emitGroup(arena.allocator(), &cfg, &w, o, fp8, &enc, rows[0 .. whole + 1], start);
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/rank_shared.zig b/zig/src/families/deepseek_v41/rank_shared.zig
+index e334c64cfa..92679ec351 100644
+--- a/zig/src/families/deepseek_v41/rank_shared.zig
++++ b/zig/src/families/deepseek_v41/rank_shared.zig
+@@ -11,7 +11,6 @@ const Name = struct { name: [:0]const u8, compare: enum { value, on } = .value }
+ pub const names = [_]Name{
+     .{ .name = "TF_DSV41_INDEX_TP_SHARD" },
+     .{ .name = "TF_DSV41_SESSION_DISK_THREAD" },
+-    .{ .name = "TF_DSV41_SESSION_KEEP_REPLY" },
+     .{ .name = "TF_DSV41_PF_GROUP" },
+     .{ .name = "TF_DSV41_PF_GROUP_SIDE" },
+     .{ .name = "TF_DSV41_MHC_PF_SPLIT" },
+@@ -22,8 +21,15 @@ pub const names = [_]Name{
+     .{ .name = "TF_DSV41_ROUTER_WIDE" },
+     // the ranks pick the experts each by itself: one guarded alone would send its halves of other experts
+     .{ .name = "TF_DSV41_NON_BOS_GUARD" },
++    .{ .name = "TF_DSV41_ATTN_PF_CUDA" },
++    .{ .name = "TF_DSV41_ATTN_RMS2_CUDA" },
+     .{ .name = "TF_DSV41_GM_FP8_AHEAD" },
+     .{ .name = "TF_DSV41_GM_FP8_WIDE" },
++    // the recipe's 8-bit reading: one rank with it would hand the other sums of another rounding
++    .{ .name = "TF_DSV41_PF_MOE_FP8" },
++    .{ .name = "TF_DSV41_PF_MOE_BF16_Y" },
++    .{ .name = "TF_DSV41_PF_ROUTER_TC" },
++    .{ .name = "TF_DSV41_PF_DENSE_FP8" },
+ };
+ 
+ /// The set ones as "NAME=value ", in this file's order; empty when all are unset or 0 (the digest as without them).
+@@ -57,9 +63,14 @@ const wanted = [_]struct { [:0]const u8, []const u8 }{
+     .{ "TF_DSV41_LAYER_TURNS", "250" },
+     .{ "TF_DSV41_ROUTER_WIDE", "1" },
+     .{ "TF_DSV41_NON_BOS_GUARD", "1" },
++    .{ "TF_DSV41_ATTN_PF_CUDA", "1" },
++    .{ "TF_DSV41_ATTN_RMS2_CUDA", "1" },
++    .{ "TF_DSV41_PF_MOE_FP8", "1" },
++    .{ "TF_DSV41_PF_MOE_BF16_Y", "1" },
++    .{ "TF_DSV41_PF_ROUTER_TC", "1" },
++    .{ "TF_DSV41_PF_DENSE_FP8", "1" },
+     .{ "TF_DSV41_GM_FP8_AHEAD", "1" },
+     .{ "TF_DSV41_GM_FP8_WIDE", "4096" },
+-    .{ "TF_DSV41_SESSION_KEEP_REPLY", "1" },
+ };
+ 
+ fn started(a: std.mem.Allocator, ours: []const [2][]const u8, theirs: []const [2][]const u8) !bool {
+diff --git a/zig/src/families/deepseek_v41/state_test.zig b/zig/src/families/deepseek_v41/state_test.zig
+index c21f50ec21..52acf1b394 100644
+--- a/zig/src/families/deepseek_v41/state_test.zig
++++ b/zig/src/families/deepseek_v41/state_test.zig
+@@ -26,6 +26,7 @@ test {
+     _ = @import("profile.zig");
+     _ = @import("pftbo_test.zig");
+     _ = @import("pfgroup_test.zig");
++    _ = @import("pfgroup_forward_test.zig");
+     _ = @import("pfovl_test.zig");
+     _ = @import("streamrb_test.zig");
+ }
+diff --git a/zig/tests/cuda/dsv41_main.zig b/zig/tests/cuda/dsv41_main.zig
+index 2a89906eee..61abefe239 100644
+--- a/zig/tests/cuda/dsv41_main.zig
++++ b/zig/tests/cuda/dsv41_main.zig
+@@ -42,7 +42,7 @@ const usage =
+     \\  attn-heads         decode attention at 24 heads (a partial head tile) against a 32-head launch (no fixture)
+     \\  mhc-probe [windows]  the 16-row mHC boundary under cache states, buffer layouts and a cross-stream dependency
+     \\  x3gm3-bench [rows,..] [reps] [half bits]  x3gm v3 against v2 at the served prefill shapes: bits and time (synthetic data)
+-    \\  x3gm-group [reps] [k2]  TF_DSV41_PF_GROUP's experts: members in one pass against each alone, bits and time
++    \\  x3gm-group [reps] [k2|mixed] [wide]  TF_DSV41_PF_GROUP's experts: members in one pass against each alone, bits and time
+     \\  x3gm-fp8-bench [rows,..] [reps] [half bits|mixed] [uniform|zipf]  a read piece's experts in 16 bits, in 8 as served, asking ahead, at 128 members
+     \\  combine-add        routed combine plus shared add: eager/graph bytes, rounding, bounds and time
+     \\  x3ld-epi [rows,..] [reps]  TF_DSV41_X3LD_EPI: fused x3ld + epilogues, all forms, against the four launches (bits, time)
+@@ -122,7 +122,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
+     if (std.mem.eql(u8, cmd, "switch-bits")) return switch_bits.run(gpu, &k, try arg(rest, 0), rest[1..]);
+     if (std.mem.eql(u8, cmd, "lin2")) return lin2_bench.run(gpu, &k, if (rest.len > 0) rest[0] else null);
+     if (std.mem.eql(u8, cmd, "x3gm3-bench")) return x3gm3_bench.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null, if (rest.len > 2) rest[2] else null);
+-    if (std.mem.eql(u8, cmd, "x3gm-group")) return x3gm_group.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null);
++    if (std.mem.eql(u8, cmd, "x3gm-group")) return x3gm_group.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null, if (rest.len > 2) rest[2] else null);
+     if (std.mem.eql(u8, cmd, "x3gm-fp8-bench")) return x3gm_fp8_bench.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null, if (rest.len > 2) rest[2] else null, if (rest.len > 3) rest[3] else null);
+     if (std.mem.eql(u8, cmd, "combine-add")) return combine_add.run(gpu, &k);
+     if (std.mem.eql(u8, cmd, "index-shard")) return index_shard_bench.run(gpu, &k, rest);

@@ -1,0 +1,517 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:48:16 +0000
+Subject: [PATCH] dsv41 0212: TF_DSV41_PREPARED_READERS, the prepared weights
+ read past the page cache by several threads
+
+A start reads 100 GiB of prepared weights at 1.1 to 1.3 GiB/s (88 s and 76 s on two Sparks). One thread reads through the
+page cache, 128 KiB at a time, and the request to read the next file ahead does nothing: WILLNEED on a whole file is cut to
+the drive's read-ahead setting (256 KiB of 2.3 GiB arrived, MEASURED on an x86 host, Linux 6.17). There one thread read a
+real weight file at 0.8 GiB/s, four threads through the page cache at 1.6, four or more past it at 2.5, all that drive has.
+
+With TF_DSV41_PREPARED_READERS=2, 4, 8 or 16 a file's entries are checked first, then all its tensors are read by that many
+threads in pieces of 8 MiB with core's direct_io, each piece to where it belongs. The layer's buffers come from whole
+pages, large ones where the kernel has them. Nothing enters the page cache, where a two-rank load otherwise keeps every
+file it has read until both ranks are up (checkpoint_drop.zig). Every check on a file stays; TF_DSV41_PREPARED_VERIFY compares the stored digests as before. Default 1: one thread, as before.
+
+More than one reader for these files is TensorFold 0ec2bbedf3's idea (micachi), there through the page cache and with the
+setting in named.zig, whose text is part of the prepared folder's name. No file that names the folder is touched here, so
+no rank writes its 101 GiB anew.
+
+Tests: tensors of 1 byte to 17 MiB in aligned and unaligned buffers, 2 to 16 readers, no byte outside them; a cache that
+stays empty; a cut or missing file; the prepared cache itself from 1 to 16 readers with a changed byte and a cut file.
+Three wrong versions of the reader were each refused by them.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/src/families/deepseek_v41/cuda_model.zig  |   7 +-
+ .../deepseek_v41/env_validate_test.zig        |   5 +-
+ zig/src/families/deepseek_v41/prepared.zig    |  39 ++-
+ .../families/deepseek_v41/prepared_read.zig   | 274 ++++++++++++++++++
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 7 files changed, 316 insertions(+), 12 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/prepared_read.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 8ccf4d5b7b..e26514249b 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -529,6 +529,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_PREFILL_ROWS` | tool, test | other |
+ | `TF_DSV41_PREFILL_SHARE` | tool, test | other |
+ | `TF_DSV41_PREPARED` | tool, test | loads |
++| `TF_DSV41_PREPARED_READERS` | tool, test | other |
+ | `TF_DSV41_PREPARED_VERIFY` | tool, test | other |
+ | `TF_DSV41_PREPARED_WRITE` | tool, test | writes |
+ | `TF_DSV41_PROFILE` | tool, test | writes |
+diff --git a/docs/environment.md b/docs/environment.md
+index 0842d12979..4fea6cb7c4 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -628,6 +628,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PROMPT_PROF` | 0 or 1 |
+ | `TF_DSV41_PHASES` | 0 (off), 1 (wall phases), or sync (synchronized phases); unset or blank: off |
+ | `TF_DSV41_PREPARED_WRITE` | 0 or 1 |
++| `TF_DSV41_PREPARED_READERS` | 1, 2, 4, 8 or 16 (default 1): threads that read one prepared file; above 1 straight from the drive, past the page cache |
+ | `TF_DSV41_PREPARED_VERIFY` | 0 or 1 |
+ | `TF_DSV41_ROUND_GRAPH` | 0, 1 or split and gate separated by comma or space |
+ | `TF_DSV41_ROUND_GRAPH_HEAD` | a whole count 1..4294967295 (default existing head) |
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index e1f04b69e2..da52cddc0e 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -272,10 +272,13 @@ pub const Model = struct {
+         var t_upload: i96 = 0;
+         const t_load = std.Io.Clock.awake.now(io).toNanoseconds();
+         const readers = try @import("core").checkpoint_read_ahead.optInReaders();
++        // TF_DSV41_PREPARED_READERS above 1: as many threads read each prepared file straight from the drive
++        if (cache) |*c| c.readers = try @import("sys").environment.read(u32, "TF_DSV41_PREPARED_READERS", 1);
++        const host_gpa = @import("prepared_read.zig").layerAllocator(if (cache) |c| c.readers else 1, gpa);
+         for (m.pl.layers, 0..) |*l, i| {
+             var reading: @import("core").checkpoint_read_ahead.Scope = .{};
+             defer reading.deinit();
+-            var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
++            var b: named.Builder = .{ .gpa = host_gpa, .io = io, .pack = &m.pack };
+             defer b.deinit();
+             var tag_buf: [16]u8 = undefined;
+             const tag = try std.fmt.bufPrint(&tag_buf, "L{d}", .{i});
+@@ -300,7 +303,7 @@ pub const Model = struct {
+             t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
+         }
+         {
+-            var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
++            var b: named.Builder = .{ .gpa = host_gpa, .io = io, .pack = &m.pack };
+             defer b.deinit();
+             const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+             var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 41eebd0f7a..56095432bb 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 135, 79, 45, 57 }, counts);
++    try t.expectEqual([4]usize{ 135, 79, 45, 58 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -228,6 +228,9 @@ test "DeepSeek strict env: prepared-only is opt-in and its selector accepts a co
+     try t.expect(!try e.value(bool, "TF_DSV41_PREPARED_ONLY", "0", false));
+     try check("TF_DSV41_PREPARED_ONLY", "1", true);
+     try check("TF_DSV41_PREPARED_ONLY", "2", false);
++    try check("TF_DSV41_PREPARED_READERS", "8", true);
++    try check("TF_DSV41_PREPARED_READERS", "0", false);
++    try check("TF_DSV41_PREPARED_READERS", "5", false);
+     try check("TF_DSV41_PREPARED_KEY", "00000000000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/prepared.zig b/zig/src/families/deepseek_v41/prepared.zig
+index 5c8bea3521..57ae6d82fb 100644
+--- a/zig/src/families/deepseek_v41/prepared.zig
++++ b/zig/src/families/deepseek_v41/prepared.zig
+@@ -4,6 +4,7 @@ const quiet = @import("builtin").is_test; // a test's stderr is the build runner
+ const named = @import("named.zig");
+ const pack_mod = @import("pack.zig");
+ const digests = @import("core").digest_cache;
++const direct = @import("prepared_read.zig");
+ const Io = std.Io;
+ const Allocator = std.mem.Allocator;
+ 
+@@ -64,6 +65,9 @@ pub const Cache = struct {
+     write: bool,
+     verify: bool,
+     only: bool = false,
++    /// TF_DSV41_PREPARED_READERS: threads that read a file straight from the drive (prepared_read.zig); 1: this thread
++    /// alone, through the page cache
++    readers: u32 = 1,
+     /// The pack's content identity the key holds for other owners (``packDigest`` reuses verified digests)
+     pack_digest: [32]u8,
+     stats: Stats = .{},
+@@ -129,14 +133,17 @@ pub const Cache = struct {
+     pub fn get(c: *Cache, b: *named.Builder, tag: []const u8, expected: []const named.Named) !bool {
+         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+         const t0 = Io.Clock.awake.now(c.io).toNanoseconds();
+-        const file = Io.Dir.cwd().openFile(c.io, try c.path(&pbuf, tag, ""), .{}) catch {
++        const name = try c.path(pbuf[0 .. pbuf.len - 1], tag, "");
++        pbuf[name.len] = 0;
++        const file = Io.Dir.cwd().openFile(c.io, name, .{}) catch {
+             if (c.only) return @import("prepared_only.zig").entryFailure(tag);
+             c.stats.misses += 1;
+             return false;
+         };
+         defer file.close(c.io);
+         defer @import("core").checkpoint.cache.drop(file);
+-        const got = readInto(b.gpa, c.io, file, b, c.verify or c.only, expected) catch |e| {
++        const straight: ?direct.Straight = if (c.readers > 1) .{ .path = pbuf[0..name.len :0], .readers = c.readers } else null;
++        const got = readInto(b.gpa, c.io, file, b, c.verify or c.only, straight, expected) catch |e| {
+             if (c.only) return @import("prepared_only.zig").entryFailure(tag);
+             if (!quiet) std.log.warn("dsv41 prepared: {s} unusable ({t}); building it from the pack", .{ pbuf[0 .. c.root.len + tag.len + 5], e });
+             c.stats.misses += 1;
+@@ -268,7 +275,7 @@ fn writeOut(gpa: Allocator, io: Io, file: Io.File, b: *const named.Builder) !voi
+ }
+ 
+ /// Reads every tensor of a file into `b` (each into its own buffer); returns payload bytes. On error `b` gets nothing.
+-fn readInto(gpa: Allocator, io: Io, file: Io.File, b: *named.Builder, verify: bool, expected: []const named.Named) !u64 {
++fn readInto(gpa: Allocator, io: Io, file: Io.File, b: *named.Builder, verify: bool, straight: ?direct.Straight, expected: []const named.Named) !u64 {
+     var fixed: [16]u8 = undefined;
+     if (try file.readPositionalAll(io, &fixed, 0) != 16) return error.Truncated;
+     if (!std.mem.eql(u8, fixed[0..8], magic)) return error.BadMagic;
+@@ -288,6 +295,9 @@ fn readInto(gpa: Allocator, io: Io, file: Io.File, b: *named.Builder, verify: bo
+     var first_payload: u64 = total;
+     var payload_end: u64 = 0;
+     var bytes: u64 = 0;
++    // read together once every entry is known good, then checked
++    var later: std.MultiArrayList(struct { payload: direct.Payload, sha256: [32]u8 }) = .empty;
++    defer later.deinit(gpa);
+     for (0..count) |_| {
+         var e: Entry = undefined;
+         if (try file.readPositionalAll(io, std.mem.asBytes(&e), off) != @sizeOf(Entry)) return error.Truncated;
+@@ -320,22 +330,32 @@ fn readInto(gpa: Allocator, io: Io, file: Io.File, b: *named.Builder, verify: bo
+         }
+         const data = try gpa.alignedAlloc(u8, .@"16", e.len);
+         errdefer gpa.free(data);
+-        if (try file.readPositionalAll(io, data, e.offset) != data.len) return error.Truncated;
+-        if (verify) {
+-            var sha: [32]u8 = undefined;
+-            std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
+-            if (!std.mem.eql(u8, &sha, &e.sha256)) return error.DigestMismatch;
++        if (straight != null) {
++            try later.append(gpa, .{ .payload = .{ .into = data, .offset = e.offset }, .sha256 = e.sha256 });
++        } else {
++            if (try file.readPositionalAll(io, data, e.offset) != data.len) return error.Truncated;
++            if (verify) try matches(data, &e.sha256);
+         }
+         var n: named.Named = .{ .name = name, .kind = @fromBackingInt(@intCast(e.kind)), .shape = undefined, .rank = e.rank, .bytes = data };
+         for (&n.shape, e.shape) |*d, s| d.* = @intCast(s);
+         bytes = std.math.add(u64, bytes, e.len) catch return error.BadEntry;
+         try got.append(gpa, n);
+     }
++    if (straight) |s| {
++        try direct.readAll(gpa, s, later.items(.payload));
++        if (verify) for (later.items(.payload), later.items(.sha256)) |p, *sha| try matches(p.into, sha);
++    }
+     try b.out.appendSlice(b.gpa, got.items);
+     got.deinit(gpa);
+     return bytes;
+ }
+ 
++fn matches(data: []const u8, stored: *const [32]u8) !void {
++    var sha: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
++    if (!std.mem.eql(u8, &sha, stored)) return error.DigestMismatch;
++}
++
+ test "a layer's images round-trip through its prepared file, and another key misses" {
+     const gpa = std.testing.allocator;
+     const io = std.testing.io;
+@@ -555,7 +575,7 @@ test "prepared digest: v3 identity moves the folder and images keep their versio
+     {
+         const f = try Io.Dir.cwd().openFile(io, path, .{});
+         defer f.close(io);
+-        try std.testing.expectError(error.BadVersion, readInto(a, io, f, &back, false, b.out.items));
++        try std.testing.expectError(error.BadVersion, readInto(a, io, f, &back, false, null, b.out.items));
+     }
+     try std.testing.expectEqual(@as(usize, 0), back.out.items.len);
+     c.verify = false;
+@@ -567,6 +587,7 @@ test "prepared digest: v3 identity moves the folder and images keep their versio
+ 
+ test {
+     _ = @import("prepared_only_test.zig");
++    _ = direct;
+ }
+ 
+ test "prepared key: the image bias gets its own folder; a text-only key keeps its name" {
+diff --git a/zig/src/families/deepseek_v41/prepared_read.zig b/zig/src/families/deepseek_v41/prepared_read.zig
+new file mode 100644
+index 0000000000..84d6adf789
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/prepared_read.zig
+@@ -0,0 +1,274 @@
++//! TF_DSV41_PREPARED_READERS above 1: a prepared file's tensors read by that many threads, straight from the drive into
++//! the layer's own buffers. Nothing enters the page cache, where a load of several ranks otherwise keeps every file it has
++//! read until all ranks are up (checkpoint_drop.zig puts the dropping off).
++//!
++//! One thread through the page cache fetches at most the drive's read-ahead setting at a time (128 KiB by default), and
++//! WILLNEED on a whole file is cut to the same size: 1.1 GiB/s from drives that do several times that. More than one
++//! reader for these files is TensorFold 0ec2bbedf3's (micachi), there through the page cache.
++
++const std = @import("std");
++const builtin = @import("builtin");
++const direct_io = @import("core").direct_io;
++const Allocator = std.mem.Allocator;
++
++/// Every reader takes the next piece of the file; 8 MiB a piece.
++const piece_bytes = direct_io.chunk;
++/// A tensor's last bytes, and buffers the drive cannot write into, go through a reader's own memory in pieces of this.
++const staged_bytes = 64 << 10;
++const readers_max = 16;
++/// Buffers from this size on ask for 2 MiB pages: first use of 4 KiB pages costs more than the copy they save.
++const large_bytes = 4 << 20;
++
++/// How a file is read past the page cache: its path, opened again for that, and the count of readers.
++pub const Straight = struct { path: [:0]const u8, readers: u32 };
++
++/// `into.len` bytes at `offset`, a multiple of 4096.
++pub const Payload = struct { into: []u8, offset: u64 };
++
++/// What a layer's buffers are allocated from: whole pages when the drive writes into them.
++pub fn layerAllocator(readers: u32, gpa: Allocator) Allocator {
++    return if (readers > 1) std.heap.page_allocator else gpa;
++}
++
++const Piece = struct {
++    into: []u8,
++    offset: u64,
++
++    /// The drive writes it where it belongs; any other piece fits `staged_bytes`.
++    fn straight(p: Piece) bool {
++        return std.mem.isAligned(@intFromPtr(p.into.ptr), direct_io.alignment) and p.into.len % direct_io.alignment == 0;
++    }
++};
++
++fn cut(gpa: Allocator, payloads: []const Payload) !std.ArrayList(Piece) {
++    var pieces: std.ArrayList(Piece) = .empty;
++    errdefer pieces.deinit(gpa);
++    for (payloads) |p| {
++        if (p.offset % direct_io.alignment != 0) return error.BadEntry;
++        const whole = std.mem.isAligned(@intFromPtr(p.into.ptr), direct_io.alignment);
++        var at: usize = 0;
++        while (at < p.into.len) {
++            const left = p.into.len - at;
++            const n = if (whole and left >= direct_io.alignment)
++                @min(piece_bytes, std.mem.alignBackward(usize, left, direct_io.alignment))
++            else
++                @min(staged_bytes, left);
++            try pieces.append(gpa, .{ .into = p.into[at..][0..n], .offset = p.offset + at });
++            at += n;
++        }
++    }
++    return pieces;
++}
++
++const Failure = @typeInfo(@typeInfo(@TypeOf(direct_io.File.read)).@"fn".return_type.?).error_union.error_set;
++
++const Work = struct {
++    file: direct_io.File,
++    pieces: []const Piece,
++    next: std.atomic.Value(usize) = .init(0),
++    failed: std.atomic.Value(bool) = .init(false),
++    first: Failure = error.ReadFailed, // written once, by the reader that set `failed`
++
++    fn run(w: *Work) void {
++        var stage: [staged_bytes]u8 align(direct_io.alignment) = undefined;
++        while (!w.failed.load(.monotonic)) {
++            const i = w.next.fetchAdd(1, .monotonic);
++            if (i >= w.pieces.len) return;
++            w.one(w.pieces[i], &stage) catch |err| {
++                if (w.failed.cmpxchgStrong(false, true, .monotonic, .monotonic) == null) w.first = err;
++            };
++        }
++    }
++
++    fn one(w: *Work, p: Piece, stage: direct_io.Buffer) Failure!void {
++        if (p.straight()) {
++            _ = try w.file.read(@alignCast(p.into), p.offset, p.into.len);
++        } else {
++            @memcpy(p.into, try w.file.read(stage, p.offset, p.into.len));
++        }
++    }
++};
++
++/// Every payload read; an error of any reader is returned after all have stopped, and the buffers then hold nothing usable.
++pub fn readAll(gpa: Allocator, s: Straight, payloads: []const Payload) !void {
++    var pieces = try cut(gpa, payloads);
++    defer pieces.deinit(gpa);
++    for (payloads) |p| largePages(p.into);
++    var file = try direct_io.File.open(s.path);
++    defer file.close();
++    if (!file.direct and !builtin.is_test) std.log.scoped(.dsv41).warn("dsv41 prepared: {s} is read through the page cache: its file system refuses direct reads", .{s.path});
++    var w: Work = .{ .file = file, .pieces = pieces.items };
++    var threads: [readers_max]?std.Thread = @splat(null);
++    const n = @min(s.readers, readers_max, pieces.items.len);
++    if (n > 1) for (threads[1..n]) |*th| {
++        th.* = std.Thread.spawn(.{}, Work.run, .{&w}) catch null; // those that did start read its share
++    };
++    w.run();
++    for (threads) |started| if (started) |th| th.join();
++    // the joins order every reader's writes before this read
++    if (w.failed.load(.monotonic)) return w.first;
++}
++
++/// Advice only: a kernel without large pages gives the same bytes.
++fn largePages(into: []u8) void {
++    if (comptime builtin.os.tag != .linux) return;
++    if (into.len < large_bytes) return;
++    const lo = std.mem.alignForward(usize, @intFromPtr(into.ptr), std.heap.page_size_min);
++    const hi = std.mem.alignBackward(usize, @intFromPtr(into.ptr) + into.len, std.heap.page_size_min);
++    _ = std.os.linux.madvise(@ptrFromInt(lo), hi - lo, std.os.linux.MADV.HUGEPAGE);
++}
++
++const t = std.testing;
++
++/// A file of `n` known bytes, padded to a page as prepared files are, and its path.
++fn fixture(tmp: *std.testing.TmpDir, bytes: []u8) ![:0]u8 {
++    for (bytes, 0..) |*b, i| b.* = @truncate((i *% 131) ^ (i >> 7) ^ (i >> 13) ^ 0x5a);
++    try tmp.dir.writeFile(t.io, .{ .sub_path = "f.bin", .data = bytes });
++    const real = try tmp.dir.realPathFileAlloc(t.io, "f.bin", t.allocator);
++    defer t.allocator.free(real);
++    return t.allocator.dupeSentinel(u8, real, 0);
++}
++
++test "tensors of every length, in buffers the drive can write into and in others, hold the file's bytes and no more" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const bytes = try t.allocator.alloc(u8, (21 << 20) + (3 << 12));
++    defer t.allocator.free(bytes);
++    const path = try fixture(&tmp, bytes);
++    defer t.allocator.free(path);
++    const at = [_]struct { offset: usize, len: usize }{
++        .{ .offset = 0, .len = 1 },
++        .{ .offset = 4096, .len = 4095 },
++        .{ .offset = 8192, .len = 4096 },
++        .{ .offset = 12288, .len = 70001 },
++        .{ .offset = 20 << 12, .len = (17 << 20) + 313 }, // three pieces and a tail
++        .{ .offset = bytes.len - 4096, .len = 4000 }, // the file's last page
++    };
++    for ([_]u32{ 2, 3, 8, 16 }) |readers| for ([_]usize{ 0, 16 }) |shift| { // 16: as malloc places large buffers
++        var into: [at.len][]align(4096) u8 = undefined;
++        var payloads: [at.len]Payload = undefined;
++        for (at, &into, &payloads) |a, *b, *p| {
++            b.* = try t.allocator.alignedAlloc(u8, .fromByteUnits(4096), shift + a.len + 64);
++            @memset(b.*, 0xee);
++            p.* = .{ .into = b.*[shift..][0..a.len], .offset = a.offset };
++        }
++        defer for (into) |b| t.allocator.free(b);
++        try readAll(t.allocator, .{ .path = path, .readers = readers }, &payloads);
++        for (at, into) |a, b| {
++            try t.expectEqualSlices(u8, bytes[a.offset..][0..a.len], b[shift..][0..a.len]);
++            for (b[0..shift]) |x| try t.expectEqual(@as(u8, 0xee), x);
++            for (b[shift + a.len ..]) |x| try t.expectEqual(@as(u8, 0xee), x);
++        }
++    };
++}
++
++test "nothing of a file read past the page cache stays in it" {
++    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const bytes = try t.allocator.alloc(u8, 16 << 20);
++    defer t.allocator.free(bytes);
++    const path = try fixture(&tmp, bytes);
++    defer t.allocator.free(path);
++    const f = try tmp.dir.openFile(t.io, "f.bin", .{});
++    defer f.close(t.io);
++    const linux = std.os.linux;
++    if (linux.errno(linux.fsync(f.handle)) != .SUCCESS) return error.SkipZigTest; // only written pages can be dropped
++    _ = linux.fadvise(f.handle, 0, 0, linux.POSIX_FADV.DONTNEED);
++    if (try cachedPages(f.handle, bytes.len) != 0) return error.SkipZigTest; // a file system that lives in memory
++    const into = try t.allocator.alignedAlloc(u8, .fromByteUnits(4096), bytes.len);
++    defer t.allocator.free(into);
++    try readAll(t.allocator, .{ .path = path, .readers = 4 }, &.{.{ .into = into, .offset = 0 }});
++    try t.expectEqualSlices(u8, bytes, into);
++    try t.expectEqual(@as(usize, 0), try cachedPages(f.handle, bytes.len));
++    // the count itself sees a page that is there
++    var one: [1]u8 = undefined;
++    _ = try f.readPositionalAll(t.io, &one, 5 << 20);
++    try t.expect(try cachedPages(f.handle, bytes.len) > 0);
++}
++
++fn cachedPages(fd: std.posix.fd_t, len: usize) !usize {
++    const map = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
++    defer std.posix.munmap(map);
++    const seen = try t.allocator.alloc(u8, len / std.heap.pageSize());
++    defer t.allocator.free(seen);
++    if (std.os.linux.errno(std.os.linux.mincore(map.ptr, len, seen.ptr)) != .SUCCESS) return error.Mincore;
++    var n: usize = 0;
++    for (seen) |s| n += s & 1;
++    return n;
++}
++
++test "a file cut short, a missing one and an offset off its page are errors, whichever reader meets them" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const bytes = try t.allocator.alloc(u8, 20 << 20);
++    defer t.allocator.free(bytes);
++    const path = try fixture(&tmp, bytes);
++    defer t.allocator.free(path);
++    const into = try t.allocator.alignedAlloc(u8, .fromByteUnits(4096), bytes.len);
++    defer t.allocator.free(into);
++    const all: []const Payload = &.{.{ .into = into, .offset = 0 }};
++    for ([_]u64{ bytes.len - 1, bytes.len - 4096, (8 << 20) + 77 }) |len| {
++        const f = try tmp.dir.openFile(t.io, "f.bin", .{ .mode = .read_write });
++        defer f.close(t.io);
++        try f.setLength(t.io, len);
++        for ([_]u32{ 2, 8 }) |readers| try t.expectError(error.EndOfFile, readAll(t.allocator, .{ .path = path, .readers = readers }, all));
++    }
++    try t.expectError(error.BadEntry, readAll(t.allocator, .{ .path = path, .readers = 2 }, &.{.{ .into = into[0..4096], .offset = 512 }}));
++    try t.expectError(error.FileNotFound, readAll(t.allocator, .{ .path = "/nonexistent/L0.bin", .readers = 2 }, all));
++}
++
++test "a layer's images are the same from every count of readers; a changed byte is refused under VERIFY, a cut file always" {
++    const prepared = @import("prepared.zig");
++    const named = @import("named.zig");
++    const pack_mod = @import("pack.zig");
++    const a = t.allocator;
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
++    defer a.free(root);
++    var p = pack_mod.Pack.init(a);
++    defer p.deinit();
++    var c = try prepared.Cache.open(a, t.io, root, try prepared.packDigest(t.io, &p), .{ .rank = 0, .world = 1, .o_groups = 4, .blocks = &.{0}, .dspark = false }, true, true);
++    defer c.deinit();
++    var src: named.Builder = .{ .gpa = a, .io = t.io, .pack = &p };
++    defer src.deinit();
++    for ([_][]const u8{ "large", "small", "one" }, [_]usize{ (9 << 20) + 313, 65536, 1 }, 1..) |name, len, k| {
++        const bytes = try a.alignedAlloc(u8, .@"16", len);
++        for (bytes, 0..) |*b, i| b.* = @truncate((i *% 131) ^ (i >> 7) ^ k);
++        try src.out.append(a, .{ .name = try a.dupe(u8, name), .kind = .u8, .shape = .{ len, 1, 1, 1 }, .rank = 1, .bytes = bytes });
++    }
++    try c.put(&src, "L0");
++    const Read = struct {
++        fn same(cache: *prepared.Cache, pk: *const pack_mod.Pack, want: []const named.Named, readers: u32, verify: bool) !bool {
++            cache.readers = readers;
++            cache.verify = verify;
++            var back: named.Builder = .{ .gpa = layerAllocator(readers, t.allocator), .io = t.io, .pack = pk };
++            defer back.deinit();
++            if (!try cache.get(&back, "L0", want)) {
++                try t.expectEqual(@as(usize, 0), back.out.items.len);
++                return false;
++            }
++            try t.expectEqual(want.len, back.out.items.len);
++            for (want, back.out.items) |w, g| {
++                try t.expectEqualStrings(w.name, g.name);
++                try t.expectEqualSlices(u8, w.bytes, g.bytes);
++            }
++            return true;
++        }
++    };
++    for ([_]u32{ 1, 2, 4, 8, 16 }) |readers| for ([_]bool{ false, true }) |verify| try t.expect(try Read.same(&c, &p, src.out.items, readers, verify));
++    const file = try std.fmt.allocPrint(a, "{s}/L0.bin", .{c.root});
++    defer a.free(file);
++    const f = try std.Io.Dir.cwd().openFile(t.io, file, .{ .mode = .read_write });
++    defer f.close(t.io);
++    const len = try f.length(t.io);
++    var one: [1]u8 = undefined;
++    _ = try f.readPositionalAll(t.io, &one, len / 2);
++    try f.writePositionalAll(t.io, &.{one[0] ^ 1}, len / 2);
++    for ([_]u32{ 1, 8 }) |readers| try t.expect(!try Read.same(&c, &p, src.out.items, readers, true));
++    try f.writePositionalAll(t.io, &one, len / 2);
++    for ([_]u32{ 1, 8 }) |readers| try t.expect(try Read.same(&c, &p, src.out.items, readers, true));
++    try f.setLength(t.io, len - 4096);
++    for ([_]u32{ 1, 8 }) |readers| try t.expect(!try Read.same(&c, &p, src.out.items, readers, false));
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 9882f53b66..cf0cb96a8b 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -5,6 +5,7 @@ const Rule = @import("environment.zig").Rule;
+ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREPARED_ONLY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0; 1 requires verified prepared images without a checkpoint)" },
+     .{ .name = "TF_DSV41_PREPARED_KEY", .scope = .dsv41, .kind = .path, .blank_default = false, .forms = "a 64-digit hexadecimal prepared folder key" },
++    .{ .name = "TF_DSV41_PREPARED_READERS", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 4, 8, 16 }, .forms = "1, 2, 4, 8 or 16 threads that read a prepared file, above 1 straight from the drive (default 1)" },
+     .{ .name = "TF_DSV41_MHC_DEFER", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_COEF_LATE", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_LOOKUP", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case); blank turns lookup drafts off" },

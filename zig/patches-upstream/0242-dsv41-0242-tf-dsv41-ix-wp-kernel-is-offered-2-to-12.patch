@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:26:15 -0500
+Subject: [PATCH 242/247] dsv41 0242: TF_DSV41_IX_WP_KERNEL is offered 2 to 12
+ rows only
+
+At one row cuBLASLt adds in another order on a GB10.
+---
+ docs/environment.md                        |  2 +-
+ zig/src/families/deepseek_v41/ix_wp.zig    | 63 +++++++++++++---------
+ zig/tests/cuda/deepseek_v41/ix_wp_bits.zig | 44 ++++++++-------
+ 3 files changed, 64 insertions(+), 45 deletions(-)
+
+diff --git a/docs/environment.md b/docs/environment.md
+index ba30036250..121386cc9e 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -611,7 +611,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ENGRAM_REMOTE_REQUIRE` | 0 or 1 (default 0). 1: a start without the service fails with the reason |
+ | `TF_DSV41_ENGRAM_REMOTE_LIMIT_MS` | milliseconds from 1 to 1000 (default 50): rows not there this long after they were asked for mean that the other machine is lost |
+ | `TF_DSV41_ENGRAM_X8` | 0 or 1 (default 0). 1: the Engram projection's matrices are also held in 8 bits, every value exact, for windows of 2 to 16 rows (one row stays on cuBLASLt, which adds up in another order there); about 157 MB more a rank. The start is refused if a value does not fit or if one output byte differs from cuBLASLt's at any of the 15 row counts |
+-| `TF_DSV41_IX_WP_KERNEL` | 0 or 1 (default 0). 1: in windows of up to 16 rows the weights of the 32 search heads (`attn.ix_wp`) come from our own kernel wherever cuBLASLt sums in one unbroken chain (2 to 12 rows with 13.x), where the library is slow. The same bytes: they are compared at every start, and one that differs refuses it |
++| `TF_DSV41_IX_WP_KERNEL` | 0 or 1 (default 0). 1: in windows of 2 to 12 rows the weights of the 32 search heads (`attn.ix_wp`) come from our own kernel wherever cuBLASLt says it sums in one unbroken chain, where the library is slow. The same bytes: they are compared at every start, and one that differs refuses it |
+ | `TF_DSV41_SEARCH_FIRST` | 0 or 1 (default 0). 1: while writing, a layer that makes new search keys makes them first on the side stream while the main stream makes the query, instead of one after the other. The same launches on the same bytes in another order. Needs `TF_DSV41_BRANCHES=1` |
+ | `TF_DSV41_GRAPHS_MAX` | a whole graph-cache maximum from 0 to 2147483647 (unset: 48; blank refused) |
+ | `TF_DSV41_PROGRAMS_MAX` | a whole host-program maximum per cache (row and decode) from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited; blank refused) |
+diff --git a/zig/src/families/deepseek_v41/ix_wp.zig b/zig/src/families/deepseek_v41/ix_wp.zig
+index 09ab8a25aa..11c1ee3cc3 100644
+--- a/zig/src/families/deepseek_v41/ix_wp.zig
++++ b/zig/src/families/deepseek_v41/ix_wp.zig
+@@ -9,8 +9,12 @@ const engram_x8 = @import("engram_x8.zig");
+ 
+ const log = std.log.scoped(.dsv41);
+ 
+-/// The most rows the kernel sums at once.
+-pub const rows_max = 16;
++/// The row counts offered to the kernel. One row is fast in the library, and on a GB10 it adds there in another order although
++/// its plan says one chain too; from 13 rows it cuts the sums or is fast (cuBLASLt 13.x).
++pub const rows_min = 2;
++pub const rows_max = 12;
++/// The most rows the kernel can sum at once.
++pub const rows_kernel = 16;
+ const cols = 16; // ix_wp.cuh COLS: outputs a CTA
+ const chunk = 256; // ix_wp.cuh KC
+ 
+@@ -33,9 +37,9 @@ pub const Direct = struct {
+         return .{ .w = w, .n = n, .k = k, .f = f, .run_on = w };
+     }
+ 
+-    /// Only where the library itself sums k in one chain: that is the order the kernel has.
++    /// Only where the library says it sums k in one chain. That is needed, not enough: `compare` decides.
+     pub fn standsFor(t: *const Direct, w: u64, m: u64, n: u64, k: u64, split: cuda.cublaslt.Gemm.Split) bool {
+-        return w == t.w and n == t.n and k == t.k and m <= rows_max and split.parts == 1 and split.scheme == 0;
++        return w == t.w and n == t.n and k == t.k and m >= rows_min and m <= rows_max and split.parts == 1 and split.scheme == 0;
+     }
+ 
+     /// Row-major out[m, n] = x[m, k] . W^T, BF16 in and out.
+@@ -80,30 +84,39 @@ pub const Input = struct {
+     }
+ };
+ 
+-/// The row counts the kernel takes, bit m for m rows, each with the library's bytes on `rows` rows or a few less.
+-pub fn compare(pb: *@import("plain_blas.zig").PlainBlas, t: Direct, i: *Input, rows: usize) !u32 {
++/// How many of the values at `m` rows a launch differ from the library's, `rows` rows or a few less compared.
++pub fn differing(pb: *@import("plain_blas.zig").PlainBlas, t: Direct, i: *Input, rows: usize, m: u64) !usize {
+     const s: cuda.Stream = .borrowed(i.d, null);
+     const n = i.n;
+     const half = (rows_first + 1) * n;
+     const nan: u16 = 0x7fc1;
++    const gemm = try pb.planned(.{ .m = m, .n = n, .k = i.k, .x_rs = i.k, .y_rs = n, .out_dt = .bf16 });
++    try i.y.fill32(@as(u32, nan) << 16 | nan, null);
++    const end = rows / m * m;
++    var at: usize = 0;
++    while (at < end) : (at += m) {
++        const x = i.x.ptr + 2 * at * i.k;
++        try gemm.run(1.0, t.w, x, 0.0, i.y.ptr + 2 * at * n, pb.ws[0].ptr, pb.ws[0].len, s.handle);
++        try t.run(s, x, i.y.ptr + 2 * (half + at * n), m, i.k, n);
++    }
++    try s.synchronize();
++    try i.y.download(0, std.mem.sliceAsBytes(i.host));
++    var bad: usize = 0;
++    for (i.host[0..half], i.host[half..], 0..) |a, b, j| bad += @intFromBool(a != b or (a & 0x7f80 == 0x7f80) != (j >= end * n));
++    return bad;
++}
++
++/// The row counts the kernel takes, bit m for m rows; one value that is not the library's refuses all.
++pub fn compare(pb: *@import("plain_blas.zig").PlainBlas, t: Direct, i: *Input, rows: usize) !u32 {
+     var mask: u32 = 0;
+-    for (1..rows_max + 1) |m| {
+-        const gemm = try pb.planned(.{ .m = m, .n = n, .k = i.k, .x_rs = i.k, .y_rs = n, .out_dt = .bf16 });
+-        if (!t.standsFor(t.w, m, n, i.k, try gemm.split())) continue;
+-        try i.y.fill32(@as(u32, nan) << 16 | nan, null);
+-        const end = rows / m * m;
+-        var at: usize = 0;
+-        while (at < end) : (at += m) {
+-            const x = i.x.ptr + 2 * at * i.k;
+-            try gemm.run(1.0, t.w, x, 0.0, i.y.ptr + 2 * at * n, pb.ws[0].ptr, pb.ws[0].len, s.handle);
+-            try t.run(s, x, i.y.ptr + 2 * (half + at * n), m, i.k, n);
+-        }
+-        try s.synchronize();
+-        try i.y.download(0, std.mem.sliceAsBytes(i.host));
+-        for (i.host[0..half], i.host[half..], 0..) |a, b, j| if (a != b or (a & 0x7f80 == 0x7f80) != (j >= end * n)) {
+-            log.err("TF_DSV41_IX_WP_KERNEL: at {d} rows output {d} is {x:0>4} from cuBLASLt and {x:0>4} from the kernel: not started", .{ m, j, a, b });
++    for (rows_min..rows_max + 1) |m| {
++        const gemm = try pb.planned(.{ .m = m, .n = i.n, .k = i.k, .x_rs = i.k, .y_rs = i.n, .out_dt = .bf16 });
++        if (!t.standsFor(t.w, m, i.n, i.k, try gemm.split())) continue;
++        const bad = try differing(pb, t, i, rows, m);
++        if (bad != 0) {
++            log.err("TF_DSV41_IX_WP_KERNEL: at {d} rows {d} of {d} values are not cuBLASLt's: not started", .{ m, bad, rows / m * m * i.n });
+             return error.IxWpOtherBytes;
+-        };
++        }
+         mask |= @as(u32, 1) << @intCast(m);
+     }
+     return mask;
+@@ -113,9 +126,9 @@ test "the kernel takes its own matrix, small windows and one chain of sums, and
+     const t = std.testing;
+     const d: Direct = try .init(4096, 32, 5120, undefined);
+     const one: cuda.cublaslt.Gemm.Split = .{ .parts = 1, .scheme = 0 };
+-    try t.expect(d.standsFor(4096, 2, 32, 5120, one) and d.standsFor(4096, 16, 32, 5120, one));
+-    try t.expect(!d.standsFor(4096, 17, 32, 5120, one) and !d.standsFor(8192, 2, 32, 5120, one) and !d.standsFor(4096, 2, 32, 1280, one));
+-    try t.expect(!d.standsFor(4096, 16, 32, 5120, .{ .parts = 32, .scheme = 4 }) and !d.standsFor(4096, 1, 32, 5120, .{ .parts = 16, .scheme = 2 }));
++    try t.expect(d.standsFor(4096, 2, 32, 5120, one) and d.standsFor(4096, 12, 32, 5120, one));
++    try t.expect(!d.standsFor(4096, 13, 32, 5120, one) and !d.standsFor(4096, 1, 32, 5120, one) and !d.standsFor(8192, 2, 32, 5120, one) and !d.standsFor(4096, 2, 32, 1280, one));
++    try t.expect(!d.standsFor(4096, 12, 32, 5120, .{ .parts = 32, .scheme = 4 }) and !d.standsFor(4096, 2, 32, 5120, .{ .parts = 16, .scheme = 2 }));
+     try t.expectError(error.Shape, Direct.init(4096, 24, 5120, undefined));
+     try t.expectError(error.Shape, Direct.init(4096, 32, 5000, undefined));
+ }
+diff --git a/zig/tests/cuda/deepseek_v41/ix_wp_bits.zig b/zig/tests/cuda/deepseek_v41/ix_wp_bits.zig
+index 417986be73..f4832d4825 100644
+--- a/zig/tests/cuda/deepseek_v41/ix_wp_bits.zig
++++ b/zig/tests/cuda/deepseek_v41/ix_wp_bits.zig
+@@ -1,5 +1,6 @@
+-//! `ix-wp-bits`: TF_DSV41_IX_WP_KERNEL's kernel against cuBLASLt's own bytes, in the head weights' shape on made-up
+-//! numbers: the server's comparison at its start, spoiled runs it must catch, then both times with the matrix out of the L2.
++//! `ix-wp-bits`: TF_DSV41_IX_WP_KERNEL's kernel against cuBLASLt's own bytes, in the head weights' shape on made-up numbers.
++//! At every row count how many values differ, and both times with the matrix out of the L2; then the comparison the server
++//! makes at its start, and two wrong matrices it must refuse.
+ 
+ const std = @import("std");
+ const cuda = @import("cuda");
+@@ -28,42 +29,47 @@ pub fn run(gpu: check.Gpu) !void {
+     const one: own.Direct = try .init(w.ptr, N, K, try image.function("tf_dsv41_ix_wp"));
+     var x: own.Input = try .init(d, gpa, N, K);
+     defer x.deinit(gpa);
+-    const mask = try own.compare(pb, one, &x, own.rows_first);
+-    try check.expect(mask != 0, "ix-wp: this library cuts the sums at every row count: nothing for the kernel to do", .{});
+-    // each must be refused by the same comparison: the kernel on another matrix (one value's lowest bit), and on one a row off
+-    var other = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(hw));
+-    defer other.free();
+-    const at = 7 * K + 1234;
+-    try other.upload(2 * at, std.mem.asBytes(&(hw[at] ^ 1)));
+-    for ([_]u64{ other.ptr, w.ptr + 2 * 256 }) |wrong| {
+-        var bad = one;
+-        bad.run_on = wrong;
+-        if (own.compare(pb, bad, &x, own.rows_first)) |_| return check.expect(false, "ix-wp: the comparison lets a wrong matrix pass, so it proves nothing", .{}) else |e| if (e != error.IxWpOtherBytes) return e;
+-    }
+-    check.pass("ix-wp: cuBLASLt's bytes at the row counts of mask 0x{x}, {d} values a row count; two wrong matrices refused", .{ mask, own.rows_first * N });
+ 
+     var stream = try cuda.Stream.init(d, false);
+     defer stream.deinit();
+     var sweep = try cuda.DeviceBuffer.alloc(d, 128 << 20); // more than any L2: what was in it is gone
+     defer sweep.free();
++    var fresh = try cuda.DeviceBuffer.alloc(d, 2 * own.rows_kernel * K);
++    defer fresh.free();
+     var a = try cuda.Event.init(d, true);
+     defer a.deinit();
+     var b = try cuda.Event.init(d, true);
+     defer b.deinit();
+-    for (1..own.rows_max + 2) |m| {
++    // every row count, also those the server leaves to the library: what it says of its sums, and what the bytes say
++    for (1..own.rows_kernel + 1) |m| {
+         const gemm = try pb.planned(.{ .m = m, .n = N, .k = K, .x_rs = K, .y_rs = N, .out_dt = .bf16 });
+         const split = try gemm.split();
++        const bad = try own.differing(pb, one, &x, own.rows_first, m);
+         var ms: [2][repeats]f64 = undefined;
+         for (0..repeats) |i| for (&ms, 0..) |*t, which| {
+             try sweep.fill8(@truncate(i), stream.handle);
+             // the window's rows are fresh in the L2, as they are behind the layer's norm
+-            try x.x.copyFrom(0, x.x.ptr + 2 * 64 * K, 2 * m * K, stream.handle);
++            try fresh.copyFrom(0, x.x.ptr, 2 * m * K, stream.handle);
+             try a.record(stream);
+-            if (which == 0) try gemm.run(1.0, w.ptr, x.x.ptr, 0.0, x.y.ptr, pb.ws[0].ptr, pb.ws[0].len, stream.handle) else try one.run(stream, x.x.ptr, x.y.ptr, @min(m, own.rows_max), K, N);
++            if (which == 0) try gemm.run(1.0, w.ptr, fresh.ptr, 0.0, x.y.ptr, pb.ws[0].ptr, pb.ws[0].len, stream.handle) else try one.run(stream, fresh.ptr, x.y.ptr, m, K, N);
+             try b.record(stream);
+             try b.synchronize();
+             t[i] = try cuda.Event.elapsedMs(a, b);
+         };
+-        std.debug.print("RESULT ix-wp {d} rows: cuBLASLt {d:.1} us (k in {d}, scheme {d}), own kernel {d:.1} us{s}\n", .{ m, 1e3 * check.median(&ms[0]), split.parts, split.scheme, 1e3 * check.median(&ms[1]), if (mask >> @intCast(m) & 1 == 1) ", taken" else "" });
++        std.debug.print("RESULT ix-wp {d} rows: cuBLASLt {d:.1} us (k in {d}, scheme {d}), own kernel {d:.1} us, {d} of {d} values differ{s}\n", .{ m, 1e3 * check.median(&ms[0]), split.parts, split.scheme, 1e3 * check.median(&ms[1]), bad, own.rows_first / m * m * N, if (one.standsFor(w.ptr, m, N, K, split)) ", taken" else "" });
+     }
++    // the server's own comparison at its start
++    const mask = own.compare(pb, one, &x, own.rows_first) catch |e| return check.expect(false, "ix-wp: not the library's bytes at every row count taken ({t})", .{e});
++    try check.expect(mask != 0, "ix-wp: this library cuts the sums at every row count: nothing for the kernel to do", .{});
++    // each must be refused by the same comparison: the kernel on another matrix (one value's lowest bit), and on one a row off
++    var other = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(hw));
++    defer other.free();
++    const at = 7 * K + 1234;
++    try other.upload(2 * at, std.mem.asBytes(&(hw[at] ^ 1)));
++    for ([_]u64{ other.ptr, w.ptr + 2 * 256 }) |wrong| {
++        var bad = one;
++        bad.run_on = wrong;
++        if (own.compare(pb, bad, &x, own.rows_first)) |_| return check.expect(false, "ix-wp: the comparison lets a wrong matrix pass, so it proves nothing", .{}) else |e| if (e != error.IxWpOtherBytes) return e;
++    }
++    check.pass("ix-wp: cuBLASLt's bytes at the row counts of mask 0x{x}, {d} values a row count; two wrong matrices refused", .{ mask, own.rows_first * N });
+ }

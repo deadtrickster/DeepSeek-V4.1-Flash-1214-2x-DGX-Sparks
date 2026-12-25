@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:14:47 -0500
+Subject: [PATCH 226/247] dsv41 0226: the switches both Sparks must have alike
+ are compared at the start
+
+If they differ, both refuse to start and say which.
+---
+ zig/src/fabric/tp/bootstrap.zig               |   4 +-
+ zig/src/fabric/tp/tp.zig                      |   6 +-
+ zig/src/families/deepseek_v41/cuda_model.zig  |   5 +-
+ .../deepseek_v41/device_host_test.zig         |   1 +
+ zig/src/families/deepseek_v41/rank_shared.zig | 106 ++++++++++++++++++
+ 5 files changed, 116 insertions(+), 6 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/rank_shared.zig
+
+diff --git a/zig/src/fabric/tp/bootstrap.zig b/zig/src/fabric/tp/bootstrap.zig
+index 19f0640b92..0323f6ce53 100644
+--- a/zig/src/fabric/tp/bootstrap.zig
++++ b/zig/src/fabric/tp/bootstrap.zig
+@@ -308,8 +308,8 @@ test "settings that differ stop every rank" {
+     try std.testing.expectEqual(@as(?anyerror, error.Mismatch), err);
+ }
+ 
+-/// Rank 1 agrees on `theirs.digest()` against rank 0's `ours.digest()`; returns both ranks' results.
+-fn agreeDigests(ours: Config, theirs: Config) !struct { ?anyerror, ?anyerror } {
++/// For tests: rank 1 agrees on `theirs.digest()` against rank 0's `ours.digest()` over a socket; both ranks' results.
++pub fn agreeDigests(ours: Config, theirs: Config) !struct { ?anyerror, ?anyerror } {
+     const l = try testListener();
+     defer sock.close(l.fd);
+     const T = struct {
+diff --git a/zig/src/fabric/tp/tp.zig b/zig/src/fabric/tp/tp.zig
+index a853d1ea24..3ad7986a28 100644
+--- a/zig/src/fabric/tp/tp.zig
++++ b/zig/src/fabric/tp/tp.zig
+@@ -55,7 +55,11 @@ pub const Session = struct {
+         const cfg = requested.resolved();
+         var b = try Bootstrap.open(cfg);
+         defer b.close();
+-        try b.agree(&cfg.digest(), "settings (TF_TP_WORLD, TF_COMM_BACKEND, TF_TP_MAILBOX_MAX_KB, TF_TP_ROCE_RELAY_MAX_KB, TF_TP_ROCE_CHUNKED_KB, TF_TP_FAILFAST, TF_TP_ROCE_WIRE / _FALLBACK, TF_GRAPH_CACHE, the family's own)");
++        b.agree(&cfg.digest(), "settings (TF_TP_WORLD, TF_COMM_BACKEND, TF_TP_MAILBOX_MAX_KB, TF_TP_ROCE_RELAY_MAX_KB, TF_TP_ROCE_CHUNKED_KB, TF_TP_FAILFAST, TF_TP_ROCE_WIRE / _FALLBACK, TF_GRAPH_CACHE, the family's own)") catch |e| {
++            // the digest does not say which: each rank names its own, the two logs side by side show it
++            if (e == error.Mismatch) log.err("tp: rank {d} refuses to start: the ranks' settings differ; this rank's family settings: {s}", .{ cfg.rank, if (cfg.family_settings.len == 0) "none" else cfg.family_settings });
++            return e;
++        };
+         var diag = cuda.p2p_report.begin(cfg.rank, cfg.world);
+         defer diag.end();
+         var lib = try cuda.nccl.Library.openPath(cfg.nccl_lib);
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 0dfed4d618..d92bfe157c 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -168,9 +168,8 @@ pub const Model = struct {
+         const a = m.arena.allocator();
+         const cwd = std.Io.Dir.cwd();
+         m.tcfg = try tp.Config.fromEnv();
+-        // a rank that gathers beside one that does not would pair the wrong exchanges: compared before the first
+-        const knobs = @import("serve_knobs.zig");
+-        if (m.tcfg.world > 1 and try knobs.indexTpShard(&knobs.env)) m.tcfg.family_settings = "TF_DSV41_INDEX_TP_SHARD=1";
++        // the switches both ranks must have alike, compared before the first exchange (rank_shared.zig)
++        if (m.tcfg.world > 1) m.tcfg.family_settings = try @import("rank_shared.zig").settings(a, &@import("serve_knobs.zig").env);
+         try cuda_stage.validateTp(o, m.tcfg.rank, m.tcfg.world);
+         // TF_DSV41_MHC_PF_SPLIT: both ranks or neither, else one waits for an exchange the other never sends
+         m.tcfg.family = @import("mhc_split.zig").combineAgreement(null, &@import("serve_knobs.zig").env);
+diff --git a/zig/src/families/deepseek_v41/device_host_test.zig b/zig/src/families/deepseek_v41/device_host_test.zig
+index 2f9914ec9e..86b31dba92 100644
+--- a/zig/src/families/deepseek_v41/device_host_test.zig
++++ b/zig/src/families/deepseek_v41/device_host_test.zig
+@@ -59,6 +59,7 @@ test {
+     _ = @import("session_restore_test.zig");
+     _ = @import("session_codec_test.zig");
+     _ = @import("session_protocol.zig");
++    _ = @import("rank_shared.zig");
+ }
+ 
+ test "slide admission: DeepSeek refuses before assets or checkpoint access" {
+diff --git a/zig/src/families/deepseek_v41/rank_shared.zig b/zig/src/families/deepseek_v41/rank_shared.zig
+new file mode 100644
+index 0000000000..12e1316ebd
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/rank_shared.zig
+@@ -0,0 +1,106 @@
++//! The switches of round two that change what a rank exchanges or which launches it runs. Set on one rank alone, the pair would
++//! exchange the wrong things or wait for ever, so every rank's are compared at the bootstrap (fabric/tp/config.zig, `family_settings`)
++//! and both refuse to start when they differ. A new switch of that kind belongs in `names`.
++const std = @import("std");
++
++pub const Get = *const fn ([]const u8) ?[]const u8;
++
++/// `on`: whether it is set at all must be alike, its value is rank 0's own business.
++const Name = struct { name: [:0]const u8, compare: enum { value, on } = .value };
++
++pub const names = [_]Name{
++    .{ .name = "TF_DSV41_INDEX_TP_SHARD" },
++    .{ .name = "TF_DSV41_SESSION_DISK_THREAD" },
++    .{ .name = "TF_DSV41_SESSION_KEEP_REPLY" },
++    .{ .name = "TF_DSV41_PF_GROUP" },
++    .{ .name = "TF_DSV41_PF_GROUP_SIDE" },
++    .{ .name = "TF_DSV41_MHC_PF_SPLIT" },
++    .{ .name = "TF_DSV41_MHC_PF_FUSED" },
++    .{ .name = "TF_DSV41_PF_ATTN_OWN" },
++    // the length of a slice is read on rank 0 alone (turns.zig)
++    .{ .name = "TF_DSV41_LAYER_TURNS", .compare = .on },
++    .{ .name = "TF_DSV41_ROUTER_WIDE" },
++    .{ .name = "TF_DSV41_GM_FP8_AHEAD" },
++    .{ .name = "TF_DSV41_GM_FP8_WIDE" },
++};
++
++/// The set ones as "NAME=value ", in this file's order; empty when all are unset or 0 (the digest as without them).
++pub fn settings(a: std.mem.Allocator, get: Get) ![]const u8 {
++    var out: std.ArrayList(u8) = .empty;
++    for (names) |n| {
++        const v = std.mem.trim(u8, get(n.name) orelse continue, " \t\r\n");
++        if (v.len == 0 or std.mem.eql(u8, v, "0")) continue;
++        try out.print(a, "{s}={s} ", .{ n.name, if (n.compare == .on) "on" else v });
++    }
++    return out.items;
++}
++
++const Fake = struct {
++    var pairs: []const [2][]const u8 = &.{};
++    fn get(name: []const u8) ?[]const u8 {
++        for (pairs) |p| if (std.mem.eql(u8, p[0], name)) return p[1];
++        return null;
++    }
++};
++
++/// The switches of round two that change what a rank exchanges or launches, written out apart from `names`: a name missing there fails here.
++const wanted = [_]struct { [:0]const u8, []const u8 }{
++    .{ "TF_DSV41_INDEX_TP_SHARD", "1" },
++    .{ "TF_DSV41_SESSION_DISK_THREAD", "1" },
++    .{ "TF_DSV41_PF_GROUP", "4" },
++    .{ "TF_DSV41_PF_GROUP_SIDE", "1" },
++    .{ "TF_DSV41_MHC_PF_SPLIT", "1" },
++    .{ "TF_DSV41_MHC_PF_FUSED", "1" },
++    .{ "TF_DSV41_PF_ATTN_OWN", "1" },
++    .{ "TF_DSV41_LAYER_TURNS", "250" },
++    .{ "TF_DSV41_ROUTER_WIDE", "1" },
++    .{ "TF_DSV41_GM_FP8_AHEAD", "1" },
++    .{ "TF_DSV41_GM_FP8_WIDE", "4096" },
++    .{ "TF_DSV41_SESSION_KEEP_REPLY", "1" },
++};
++
++fn started(a: std.mem.Allocator, ours: []const [2][]const u8, theirs: []const [2][]const u8) !bool {
++    const tp = @import("tp");
++    defer Fake.pairs = &.{};
++    Fake.pairs = ours;
++    const zero: tp.Config = .{ .family_settings = try settings(a, &Fake.get) };
++    Fake.pairs = theirs;
++    const one: tp.Config = .{ .family_settings = try settings(a, &Fake.get) };
++    const r = try tp.bootstrap.agreeDigests(zero, one);
++    if (r[0] == null and r[1] == null) return true;
++    // both refuse, neither waits for the other
++    try std.testing.expectEqual(@as(?anyerror, error.Mismatch), r[0]);
++    try std.testing.expectEqual(@as(?anyerror, error.Mismatch), r[1]);
++    return false;
++}
++
++test "rank-shared switches: set on one rank alone, either one, both refuse to start; alike or off they start" {
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var missed: usize = 0;
++    for (wanted) |w| {
++        const on = [2][]const u8{ w[0], w[1] };
++        for ([_]bool{ try started(a, &.{on}, &.{}), try started(a, &.{}, &.{on}) }) |ran| if (ran) {
++            std.debug.print("{s}={s} on one rank alone was not refused\n", .{ w[0], w[1] });
++            missed += 1;
++        };
++        try t.expect(try started(a, &.{on}, &.{on}));
++        for ([_][]const u8{ "", " ", "0" }) |off| try t.expect(try started(a, &.{.{ w[0], off }}, &.{}));
++    }
++    try t.expectEqual(@as(usize, 0), missed);
++    // another value is another program, but for the slices rank 0 alone cuts
++    try t.expect(!try started(a, &.{.{ "TF_DSV41_PF_GROUP", "4" }}, &.{.{ "TF_DSV41_PF_GROUP", "2" }}));
++    try t.expect(try started(a, &.{.{ "TF_DSV41_LAYER_TURNS", "250" }}, &.{.{ "TF_DSV41_LAYER_TURNS", "400" }}));
++}
++
++test "rank-shared switches: none set leaves the bootstrap digest as it was" {
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const Config = @import("tp").Config;
++    const text = try settings(arena.allocator(), &Fake.get);
++    try t.expectEqualStrings("", text);
++    try t.expectEqualSlices(u8, &(Config{}).digest(), &(Config{ .family_settings = text }).digest());
++}

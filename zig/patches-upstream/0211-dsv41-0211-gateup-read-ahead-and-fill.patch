@@ -1,0 +1,787 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:17:42 +0000
+Subject: [PATCH] dsv41 0211: gate/up of the fused expert kernel: read ahead, a
+ wide form, idle blocks that fetch the down half
+
+Three switches, all off, all with the served bits:
+TF_DSV41_X3LD_EPI_PD_GU=2: gate/up reads two tiles ahead, as the down half has done since TF_DSV41_X3LD_EPI_PD.
+TF_DSV41_X3LD_EPI_GU_WIDE=1: four columns a load and a store, one acquire-release atomic in place of two full fences.
+After jayleaton/deepseek-v41-tensorfold-spark patch 0103. The product before the last transform is rounded on its own, as
+the served form's is.
+TF_DSV41_X3LD_EPI_GU_FILL=1, 2 or 4 (needs the other two): the launch's blocks without an expert fetch the down launch's first
+column blocks into L2 while the last gate/up blocks finish. Of the places in a layer where one large read ends and the next
+begins, the L2 prefetches cover all but this one.
+
+MEASURED on a GB10, real experts, gate/up and down together at 5 and 6 rows: 17.6 us less a layer with all three and FILL=4;
+read-ahead and the wide form alone change nothing there that stands clear of the spread. Same bytes in all seven forms, 5 of 5
+kernels built wrong caught.
+---
+ docs/environment-names.md                     |   6 +
+ docs/environment.md                           |   3 +
+ zig/kernels/cuda/exl3_block/x3ld_epi.cu       | 175 +++++++++++++++++-
+ zig/src/core/contract/dsv41_1214_records.zig  |   9 +
+ zig/src/cuda/exl3_block_exl3.zig              |  56 +++++-
+ zig/src/families/deepseek_v41/block_moe.zig   |  21 ++-
+ .../deepseek_v41/catalog_geometry.zig         |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   7 +-
+ .../deepseek_v41/kernels_replay_experts.zig   |  20 +-
+ .../deepseek_v41/launch_bounds_test.zig       |  77 +++++++-
+ .../families/deepseek_v41/serve_engine.zig    |   3 +
+ zig/src/platform/environment_dsv41_rules.zig  |   3 +
+ .../cuda/deepseek_v41/x3ld_epi_bench.zig      |  59 +++---
+ zig/tests/cuda/dsv41_main.zig                 |   2 +-
+ 14 files changed, 391 insertions(+), 51 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index f253190f2a..8ccf4d5b7b 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -363,6 +363,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_CALIB_BUDGET_MS` | tool, test | other |
+ | `TF_DSV41_CALIB_CYCLE` | tool, test | other |
+ | `TF_DSV41_CALIB_DEEP_REPS` | tool, test | other |
++| `TF_DSV41_CALIB_DIGEST` | tool, test | other |
+ | `TF_DSV41_CALIB_DIR` | tool, test | writes, loads |
+ | `TF_DSV41_CALIB_FILE` | tool, test | loads |
+ | `TF_DSV41_CALIB_RECHECK` | tool, test | other |
+@@ -415,6 +416,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_ENGRAM_VERIFY` | tool, test | other |
+ | `TF_DSV41_ENGRAM_WAIT_S` | tool, test | other |
+ | `TF_DSV41_ENGRAM_WARM` | tool, test | other |
++| `TF_DSV41_ENGRAM_X8` | tool, test | other |
+ | `TF_DSV41_EXPERT_TOPP` | tool, test | other |
+ | `TF_DSV41_EX_STACKS` | tool, test | other |
+ | `TF_DSV41_FLOAT_LINEAR` | tool, test | other |
+@@ -443,6 +445,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_GRAPH_FLOOR` | tool, test | other |
+ | `TF_DSV41_GRAPH_FLOOR_GIB` | tool, test | other |
+ | `TF_DSV41_GRAPH_LOG` | tool, test | logs |
++| `TF_DSV41_GRAPH_MARKS` | tool, test | other |
+ | `TF_DSV41_GRAPH_ROWS_MAX` | tool, test | other |
+ | `TF_DSV41_GREEDY_GPU` | tool, test | other |
+ | `TF_DSV41_HYBRID_CONTAINS` | tool, test | other |
+@@ -588,6 +591,9 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_TREE_ROWS` | tool, test | other |
+ | `TF_DSV41_WIN_PROF` | tool, test | logs |
+ | `TF_DSV41_X3LD_EPI` | tool, test | other |
++| `TF_DSV41_X3LD_EPI_GU_FILL` | tool, test | other |
++| `TF_DSV41_X3LD_EPI_GU_WIDE` | tool, test | other |
++| `TF_DSV41_X3LD_EPI_PD_GU` | tool, test | other |
+ | `TF_EDIT_CACHE` | release, tool, test | other |
+ | `TF_ERNIE55_HEAD_HALVES` | release, tool, test | other |
+ | `TF_ERNIE55_PDL` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index fbba2a2907..0842d12979 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -650,6 +650,9 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
++| `TF_DSV41_X3LD_EPI_PD_GU` | 1 or 2 (default 1): tiles the gate/up half of the fused expert kernel reads ahead; the same bits |
++| `TF_DSV41_X3LD_EPI_GU_WIDE` | 0 or 1 (default 0). 1: the gate/up half loads and stores four columns an access and counts its arrivals with one atomic; the same bits |
++| `TF_DSV41_X3LD_EPI_GU_FILL` | 0, 1, 2 or 4 column blocks (default 0): the gate/up launch's blocks without an expert fetch the start of the down half's weights into L2; the same bits. Above 0 it needs `TF_DSV41_X3LD_EPI_GU_WIDE=1` and `TF_DSV41_X3LD_EPI_PD_GU=2`; without them the start is refused |
+ | `TF_DSV41_PF_DENSE` | off or 0 or no or false or fused (case-insensitive) |
+ | `TF_DSV41_GM_V2` | 0 or 1 or split |
+ | `TF_DSV41_PF_DENSE_CFG` | configuration id 0-7, optionally followed by group 1-1024 (default 8) |
+diff --git a/zig/kernels/cuda/exl3_block/x3ld_epi.cu b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+index 3143c392ae..1014555425 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld_epi.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+@@ -60,6 +60,28 @@ struct Epi {
+     int act_mode;
+ };
+ 
++// What a gate/up launch with FILL knows of the down launch after it: its pointer and width tables, its shape, and how many
++// of its column blocks (128 columns of every picked expert each) to fetch into L2.
++struct Fill {
++    const int64_t* tp;
++    const int* k2;
++    int K, N, blocks;
++};
++
++// Block `idle` of a gate/up launch's blocks that have no expert: they start when every other block of the launch has, so
++// they have the memory while the last ones finish and the down launch has yet to begin. One expert's tiles of one column
++// block of the down matrix, in the order the down launch takes them; nothing is written. K / 16 rows of tiles, a thread a row.
++__device__ __forceinline__ void fill_down(const Fill& f, const int* __restrict__ uids, int cnt, int idle) {
++    if (idle >= f.blocks * cnt || threadIdx.x >= f.K >> 4) return;
++    const int e = __ldcg(uids + idle % cnt), nb = idle / cnt, bytes = 16 * f.k2[e]; // a tile
++    const char* p = reinterpret_cast<const char*>(f.tp[e]) + ((size_t)threadIdx.x * (f.N >> 4) + nb * 8) * bytes;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(p), "r"(8 * bytes) : "memory");
++#else
++    for (int o = 0; o < 8 * bytes; o += 128) asm volatile("prefetch.global.L2 [%0];" :: "l"(p + o));
++#endif
++}
++
+ // gateup_epilogue_kernel's body for program (p, blk) on one warp (Z read through L2: other CTAs wrote it).
+ __device__ __forceinline__ void gateup_block(const float* __restrict__ Z, int e, const half* __restrict__ svh_g,
+                                              const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+@@ -111,14 +133,93 @@ __device__ __forceinline__ void gateup_block(const float* __restrict__ Z, int e,
+ #endif
+ }
+ 
+-// MODE 0: gate/up + gateup_epilogue; 1: down + down_combine (OutT the combine's output).
+-template <int CB, int NT, int PD, int LO, int HI, int MODE, typename OutT>
++// The arrival of a gate/up CTA in the WIDE form: release (its Z) and acquire (the other CTAs') in the one atomic.
++__device__ __forceinline__ int atomic_add_acq_rel_gpu(int* p, int v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    int old;
++    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
++    return old;
++#else
++    __threadfence();
++    const int old = atomicAdd(p, v);
++    __threadfence();
++    return old;
++#endif
++}
++
++// Four fp16 values in one 8-byte load.
++__device__ __forceinline__ void ldg_h4(const half* p, float (&v)[4]) {
++    const uint2 w = __ldg(reinterpret_cast<const uint2*>(p));
++    const half2 a = *reinterpret_cast<const half2*>(&w.x), b = *reinterpret_cast<const half2*>(&w.y);
++    v[0] = __half2float(__low2half(a));
++    v[1] = __half2float(__high2half(a));
++    v[2] = __half2float(__low2half(b));
++    v[3] = __half2float(__high2half(b));
++}
++
++// gateup_block with a load or a store for four columns where it has one for each (TF_DSV41_X3LD_EPI_GU_WIDE): the same
++// sums in the same order. After jayleaton/deepseek-v41-tensorfold-spark patch 0103 (load4_h2f / store4_f2h there).
++__device__ __forceinline__ void gateup_block_wide(const float* __restrict__ Z, int e, const half* __restrict__ svh_g,
++                                                  const half* __restrict__ svh_u, const half* __restrict__ suh_d,
++                                                  half* __restrict__ xd, int p, int blk, int lane, int P, int N, int SK,
++                                                  float limit, int act_mode) {
++    const int n = blk * 128 + 4 * lane;
++    float gv[4] = {0.f, 0.f, 0.f, 0.f}, uv[4] = {0.f, 0.f, 0.f, 0.f};
++    for (int s = 0; s < SK; ++s) {
++        const float4 zg = __ldcg(reinterpret_cast<const float4*>(Z + ((size_t)(0 * SK + s) * P + p) * N + n));
++        const float4 zu = __ldcg(reinterpret_cast<const float4*>(Z + ((size_t)(1 * SK + s) * P + p) * N + n));
++        gv[0] += zg.x; gv[1] += zg.y; gv[2] += zg.z; gv[3] += zg.w;
++        uv[0] += zu.x; uv[1] += zu.y; uv[2] += zu.z; uv[3] += zu.w;
++    }
++    float hg[4], hu[4], hd[4];
++    ldg_h4(svh_g + (size_t)e * N + n, hg);
++    ldg_h4(svh_u + (size_t)e * N + n, hu);
++    ldg_h4(suh_d + (size_t)e * N + n, hd);
++    fwht128(gv, lane);
++    fwht128(uv, lane);
++    float v[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        float act;
++        if (act_mode == 0) {
++            float gg = fminf(bf16r(gv[j] * HAD_SCALE * hg[j]), limit);
++            float uu = fminf(fmaxf(bf16r(uv[j] * HAD_SCALE * hu[j]), -limit), limit);
++            act = bf16r(bf16r(gg / (1.f + expf(-gg))) * uu);
++        } else {
++            float gg = fminf(gv[j] * HAD_SCALE * hg[j], limit);
++            float uu = fminf(fmaxf(uv[j] * HAD_SCALE * hu[j], -limit), limit);
++            act = gg / (1.f + expf(-gg)) * uu;
++        }
++        // rounded before fwht128 adds it, as gateup_block's is (there the product sits in another basic block): in one block
++        // the compiler would join it to the first addition, and one value in some thousands comes out different
++        v[j] = __fmul_rn(act, hd[j]);
++    }
++    fwht128(v, lane);
++    uint2 o;
++    *reinterpret_cast<half2*>(&o.x) = __halves2half2(__float2half_rn(v[0] * HAD_SCALE), __float2half_rn(v[1] * HAD_SCALE));
++    *reinterpret_cast<half2*>(&o.y) = __halves2half2(__float2half_rn(v[2] * HAD_SCALE), __float2half_rn(v[3] * HAD_SCALE));
++    *reinterpret_cast<uint2*>(xd + (size_t)p * N + n) = o;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    __syncwarp();
++    if ((reinterpret_cast<uintptr_t>(Z) & 127u) == 0u) {
++        for (int ci = lane; ci < 8 * SK; ci += 32) {
++            const int ms = ci >> 2, cl = ci & 3;
++            const float* zp = Z + ((size_t)ms * P + p) * N + blk * 128 + cl * 32;
++            asm volatile("discard.global.L2 [%0], 128;" :: "l"(zp) : "memory");
++        }
++    }
++#endif
++}
++
++// MODE 0: gate/up + gateup_epilogue; 1: down + down_combine (OutT the combine's output). WIDE: MODE 0's other form.
++// FILL: MODE 0 with one plane of blocks more than experts (gridDim.z = P + 1), the blocks past the last expert fill_down.
++template <int CB, int NT, int PD, int LO, int HI, int MODE, typename OutT, bool WIDE = false, bool FILL = false>
+ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half* __restrict__ X1,
+                                          const int64_t* __restrict__ TP0, const int64_t* __restrict__ TP1,
+                                          const int* __restrict__ K2_0, const int* __restrict__ K2_1,
+                                          const int* __restrict__ uids, const int* __restrict__ ucount,
+                                          const int* __restrict__ members, float* __restrict__ Z, int K, int N, int P,
+-                                         int SK, int maxm, int slots, const Epi& a) {
++                                         int SK, int maxm, int slots, const Epi& a, const Fill* fill = nullptr) {
+     static_assert(NT == 8, "a CTA's columns are one 128-column Hadamard block");
+     // ---- ld_kernel<CB, NT, PD, LO, HI, 0>, verbatim but for the Z store in MODE 1 ----
+     // 0113: MODE 1 (down) swizzles (u, nb) so all experts for a column block finish together in L2 (~10x smaller a.y footprint).
+@@ -132,10 +233,18 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+ 
+     const int cnt = __ldcg(ucount);
+-    const int e = __ldcg(uids + u);
++    int at = u;
++    if constexpr (FILL) at = min(u, P - 1);                          // the lists end at P
++    const int e = __ldcg(uids + at);
+     const int m = mtile * 16 + threadIdx.x;
+-    const int code = threadIdx.x < 16 && m < maxm ? __ldcg(members + u * maxm + m) : -1;
+-    const int first = __ldcg(members + u * maxm + mtile * 16);
++    const int code = threadIdx.x < 16 && m < maxm ? __ldcg(members + at * maxm + m) : -1;
++    const int first = __ldcg(members + at * maxm + mtile * 16);
++    if constexpr (FILL) {
++        if (u >= cnt) {
++            fill_down(*fill, uids, cnt, ((u - cnt) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x);
++            return;
++        }
++    }
+     if (u >= cnt || first < 0) return;
+ 
+     __shared__ int rows_sh[16];
+@@ -211,7 +320,37 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+         }
+     __syncthreads();
+ 
+-    if constexpr (MODE == 0) {
++    if constexpr (MODE == 0 && WIDE) {
++        // ---- MODE 0 below, four columns an access, one atomic in place of two full fences ----
++        for (int idx = threadIdx.x; idx < nr * NT * 4; idx += W * 32) {
++            const int row = idx / (NT * 4), col = idx % (NT * 4) * 4;
++            const int r = rows_sh[row];
++            if (r < 0) continue;
++            float4 s = *reinterpret_cast<const float4*>(&red[0][row][col]);
++#pragma unroll
++            for (int w = 1; w < W; ++w) {
++                const float4 z = *reinterpret_cast<const float4*>(&red[w][row][col]);
++                s.x += z.x; s.y += z.y; s.z += z.z; s.w += z.w;
++            }
++            *reinterpret_cast<float4*>(Z + (((size_t)mat * SK + split) * P + r) * N + nt0 * 16 + col) = s;
++        }
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            int* tk = a.ticket + ((size_t)u * MT + mtile) * gridDim.x + blockIdx.x;
++            const int last = atomic_add_acq_rel_gpu(tk, 1) == (int)gridDim.y / MT - 1;   // mats x SK arrivals
++            if (last) *tk = 0;
++            last_sh[0] = last;
++        }
++        __syncthreads();
++        if (!last_sh[0]) return;
++        for (int row = warp; row < nr; row += W) {
++            const int p = rows_sh[row];
++            if (p < 0) continue;
++            const int ep = a.pick[p];
++            if (ep < 0 || ep >= a.E) continue;
++            gateup_block_wide(Z, ep, a.sv0, a.sv1, a.sd, a.xd, p, blockIdx.x, lane, P, N, SK, a.limit, a.act_mode);
++        }
++    } else if constexpr (MODE == 0) {
+         // ---- Z as ld_kernel stores it ----
+         for (int idx = threadIdx.x; idx < nr * NT * 16; idx += W * 32) {
+             const int row = idx / (NT * 16), col = idx % (NT * 16);
+@@ -345,3 +484,25 @@ DSV41_X3LD_EPI_INST(1, 2, 12)
+ DSV41_X3LD_EPI_INST(2, 8, 8)
+ DSV41_X3LD_EPI_INST(2, 2, 10)
+ DSV41_X3LD_EPI_INST(2, 2, 12)
++
++// TF_DSV41_X3LD_EPI_GU_WIDE=1: gate/up's WIDE form at the same settings.
++#define DSV41_X3LD_EPI_WIDE(PD, LO, HI)                                                                             \
++    extern "C" __global__ void __launch_bounds__(128, 3) dsv41_x3ld_epi_guw_##PD##_##LO##_##HI(DSV41_X3LD_EPI_ARGS) { \
++        dsv41_x3ld_epi::epi_body<2, 8, PD, LO, HI, 0, float, true>(DSV41_X3LD_EPI_PASS);                         \
++    }
++DSV41_X3LD_EPI_WIDE(1, 8, 8)
++DSV41_X3LD_EPI_WIDE(1, 2, 10)
++DSV41_X3LD_EPI_WIDE(1, 2, 12)
++DSV41_X3LD_EPI_WIDE(2, 8, 8)
++DSV41_X3LD_EPI_WIDE(2, 2, 10)
++DSV41_X3LD_EPI_WIDE(2, 2, 12)
++
++// TF_DSV41_X3LD_EPI_GU_FILL=<column blocks>: the WIDE form, two tiles ahead, that also fetches the down launch's start.
++#define DSV41_X3LD_EPI_FILL(LO, HI)                                                                                 \
++    extern "C" __global__ void __launch_bounds__(128, 3) dsv41_x3ld_epi_guf_2_##LO##_##HI(                        \
++        DSV41_X3LD_EPI_ARGS, const dsv41_x3ld_epi::Fill f) {                                                      \
++        dsv41_x3ld_epi::epi_body<2, 8, 2, LO, HI, 0, float, true, true>(DSV41_X3LD_EPI_PASS, &f);                \
++    }
++DSV41_X3LD_EPI_FILL(8, 8)
++DSV41_X3LD_EPI_FILL(2, 10)
++DSV41_X3LD_EPI_FILL(2, 12)
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index db05714429..54b9e0397a 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -92,6 +92,15 @@ const entries = [_]Entry{
+     entry("dsv41_sampling", "dsv41_sampling_emc_stats_fin", 32, 0, 1, false, 42, 0, 32),
+     entry("dsv41_sampling", "dsv41_sampling_emc_gumbel_chunk", 256, 0, 1, false, 48, 1696, 256),
+     entry("dsv41_sampling", "dsv41_sampling_emc_nucleus_choose_packed", 256, 0, 1, false, 76, 34456, 256),
++    entry("dsv41_x3ld_epi", "dsv41_x3ld_epi_guf_2_2_10", 128, 0, 1, false, 168, 32848, 128),
++    entry("dsv41_x3ld_epi", "dsv41_x3ld_epi_guf_2_2_12", 128, 0, 1, false, 168, 32848, 128),
++    entry("dsv41_x3ld_epi", "dsv41_x3ld_epi_guf_2_8_8", 128, 0, 1, false, 150, 32848, 128),
++    entry("dsv41_x3ld_epi", "dsv41_x3ld_epi_guw_1_2_10", 128, 0, 1, false, 168, 32848, 128),
++    entry("dsv41_x3ld_epi", "dsv41_x3ld_epi_guw_1_2_12", 128, 0, 1, false, 168, 32848, 128),
++    entry("dsv41_x3ld_epi", "dsv41_x3ld_epi_guw_1_8_8", 128, 0, 1, false, 136, 32848, 128),
++    entry("dsv41_x3ld_epi", "dsv41_x3ld_epi_guw_2_2_10", 128, 0, 1, false, 166, 32848, 128),
++    entry("dsv41_x3ld_epi", "dsv41_x3ld_epi_guw_2_2_12", 128, 0, 1, false, 167, 32848, 128),
++    entry("dsv41_x3ld_epi", "dsv41_x3ld_epi_guw_2_8_8", 128, 0, 1, false, 150, 32848, 128),
+ };
+ 
+ pub const records = blk: {
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index f85b3f1d34..efe327e2fb 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -45,7 +45,19 @@ pub fn ldSymbol(comptime nt: u32, comptime pd: u32, comptime lo: u32, comptime h
+ }
+ 
+ /// TF_DSV41_X3LD_EPI (x3ld_epi.cu): x3ld (nt 8) with the gate/up (`gu`) or down_combine (`dn` fp32, `dnb` bf16) tail.
+-pub const EpiKind = enum { gu, dn, dnb };
++/// `guw`: `gu`'s bits with four columns an access and one atomic in place of two fences (TF_DSV41_X3LD_EPI_GU_WIDE).
++/// `guf`: `guw`, two tiles ahead, whose blocks without an expert fetch the down launch's start into L2 (.._GU_FILL).
++pub const EpiKind = enum {
++    gu,
++    dn,
++    dnb,
++    guw,
++    guf,
++
++    pub fn gateUp(k: EpiKind) bool {
++        return k == .gu or k == .guw or k == .guf;
++    }
++};
+ pub const epi_pds = [_]u32{ 1, 2 };
+ 
+ pub fn epiSymbol(comptime kind: EpiKind, comptime pd: u32, comptime lo: u32, comptime hi: u32) [:0]const u8 {
+@@ -152,7 +164,8 @@ pub const Functions = struct {
+     /// gm2_kernel at GU2 (128-member gate / up, two inputs): x3gm3.cu's instance (TF_DSV41_GM_GU2)
+     gm2_gu2: Gm,
+     gm3: [v3_variants.len]Gm,
+-    epi: [3][epi_pds.len][ranges.len]cuda.Function, // [EpiKind][pd - 1][range]
++    epi: [4][epi_pds.len][ranges.len]cuda.Function, // [EpiKind][pd - 1][range]
++    epi_fill: [ranges.len]cuda.Function, // `guf`, pd 2
+     gm_fp8: ?GmFp8 = null,
+ 
+     pub fn resolveBase(experts: cuda.Module) !Functions {
+@@ -183,9 +196,10 @@ pub const Functions = struct {
+         inline for (pf_cfgs, 0..) |c, ci| inline for (ranges, 0..) |r, ri| {
+             f.pf[ci][ri] = try x3pf.function(pfSymbol(c[0], c[1], r[0], r[1]));
+         };
+-        inline for (.{ EpiKind.gu, EpiKind.dn, EpiKind.dnb }, 0..) |kind, ki| inline for (epi_pds, 0..) |pd, pi| inline for (ranges, 0..) |r, ri| {
++        inline for (.{ EpiKind.gu, EpiKind.dn, EpiKind.dnb, EpiKind.guw }, 0..) |kind, ki| inline for (epi_pds, 0..) |pd, pi| inline for (ranges, 0..) |r, ri| {
+             f.epi[ki][pi][ri] = try x3ld_epi.function(epiSymbol(kind, pd, r[0], r[1]));
+         };
++        inline for (ranges, 0..) |r, ri| f.epi_fill[ri] = try x3ld_epi.function(epiSymbol(.guf, 2, r[0], r[1]));
+         f.group_rot = try router_glue.function("router_group_rot");
+         inline for (gm_k2s, 0..) |k2, ki| {
+             inline for (.{ 1, 2 }) |xm| inline for (0..gu_tiles.len) |c| {
+@@ -319,9 +333,22 @@ comptime {
+     std.debug.assert(@sizeOf(Epi) == 88 and @offsetOf(Epi, "E") == 72);
+ }
+ 
++/// x3ld_epi.cu's Fill (by value): the down launch `guf` reads ahead for, and how many of its column blocks.
++pub const Fill = extern struct {
++    tp: u64,
++    k2: u64,
++    K: c_int,
++    N: c_int,
++    blocks: c_int,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(Fill) == 32 and @offsetOf(Fill, "K") == 16);
++}
++
+ /// The ticket words a fused launch counts on (gate/up: expert x member tile x 128 columns; down: row x 128 columns).
+ pub fn epiTicketWords(g: Grouped, kind: EpiKind) usize {
+-    return if (kind == .gu) g.nexp * ((g.maxm + 15) / 16) * (g.N / 128) else (g.P / g.slots) * (g.N / 128);
++    return if (kind.gateUp()) g.nexp * ((g.maxm + 15) / 16) * (g.N / 128) else (g.P / g.slots) * (g.N / 128);
+ }
+ 
+ /// TF_DSV41_X3LD_EPI's checks: x3ld's at nt 8 and pd 1 / 2, plus the fused tails' shapes (down: one split).
+@@ -330,7 +357,8 @@ pub fn x3ldEpiCheck(g: Grouped, kind: EpiKind, pd: u32) Error!struct { pd: usize
+     const pi = std.mem.indexOfScalar(u32, &epi_pds, pd) orelse return error.Unsupported;
+     if (g.N % 128 != 0 or g.slots == 0 or g.slots > 32 or g.P % g.slots != 0) return error.Shape;
+     switch (kind) {
+-        .gu => if (g.mats != 2) return error.Shape,
++        .gu, .guw => if (g.mats != 2) return error.Shape,
++        .guf => if (g.mats != 2 or pd != 2) return error.Shape,
+         .dn, .dnb => if (g.mats != 1 or g.SK != 1) return error.Shape,
+     }
+     return .{ .pd = pi, .range = c.range };
+@@ -350,21 +378,33 @@ pub const Ops = struct {
+         try go(o.f.ld[if (probe == 3) 1 else 0][c.cfg][c.range].?, o.s, .{ g.nexp, g.N / (16 * nt), g.mats * g.SK * mt }, 128, 0, pdl, &a);
+     }
+ 
+-    /// TF_DSV41_X3LD_EPI: x3ld (nt 8) with the gateup_epilogue (`gu`) or down_combine (`dn` / `dnb`) in its tail.
++    /// TF_DSV41_X3LD_EPI: x3ld (nt 8) with the gateup_epilogue (`gu`, `guw`) or down_combine (`dn` / `dnb`) in its tail.
+     pub fn x3ldEpi(o: Ops, g: Grouped, kind: EpiKind, pd: u32, epi: Epi) !void {
+         const c = try x3ldEpiCheck(g, kind, pd);
+-        if (epi.ticket == 0 or epi.pick == 0) return error.Shape;
++        if (epi.ticket == 0 or epi.pick == 0 or kind == .guf) return error.Shape;
+         const mt = (g.maxm + 15) / 16;
+         var a: cuda.Args = .{};
+         g.add(&a);
+         a.add(epi);
+-        const grid: [3]usize = if (kind == .gu)
++        const grid: [3]usize = if (kind.gateUp())
+             .{ g.N / 128, g.mats * g.SK * mt, g.nexp }
+         else
+             .{ g.nexp, g.mats * g.SK * mt, g.N / 128 };
+         try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, grid, 128, 0, false, &a);
+     }
+ 
++    /// TF_DSV41_X3LD_EPI_GU_FILL: gate/up's `guf`, one plane of blocks more than experts; `fill` is the next down launch.
++    pub fn x3ldEpiFill(o: Ops, g: Grouped, epi: Epi, fill: Fill) !void {
++        const c = try x3ldEpiCheck(g, .guf, 2);
++        if (epi.ticket == 0 or epi.pick == 0 or fill.tp == 0 or fill.k2 == 0 or g.nexp != g.P) return error.Shape;
++        if (fill.K <= 0 or fill.K > 2048 or @rem(fill.K, 16) != 0 or fill.blocks < 1 or fill.blocks * 128 > fill.N) return error.Shape; // a thread a row of tiles
++        var a: cuda.Args = .{};
++        g.add(&a);
++        a.add(epi);
++        a.add(fill);
++        try go(o.f.epi_fill[c.range], o.s, .{ g.N / 128, g.mats * g.SK * ((g.maxm + 15) / 16), g.nexp + 1 }, 128, 0, false, &a);
++    }
++
+     /// x3pf (expert_prefill.grouped): the same Z, MTL member tiles a program.
+     pub fn x3pf(o: Ops, g: Grouped, nt: u32, mtl: u32) !void {
+         const c = try x3pfCheck(g, nt, mtl);
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 6d1e8ce04a..52bf2872c3 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -294,12 +294,23 @@ pub fn moe(e: *E, L: u32) !void {
+         // TF_DSV41_X3LD_EPI: the same x3ld work with the epilogues in its tail behind a last-arrival ticket; same bits
+         const mt = std.math.divCeil(i64, n, 16) catch unreachable;
+         const ticket = try e.buf("{s}.epi", .{sc}, .i32, &.{@max(P * mt * @divExact(I, 128), n * @divExact(D, 128))});
+-        try e.ext("tf_dsv41_x3ld_epi_v1.gateup", &.{
+-            xg,          xu,          tp_g,         tp_u,            k2_g,            k2_u,        uids,        ucount,
+-            members,     z,           .{ .i = 2 },  .{ .i = D },     .{ .i = I },     .{ .i = P }, .{ .i = 4 }, .{ .i = slots },
+-            .{ .i = 2 }, .{ .i = 8 }, .{ .i = 1 },  .{ .i = gu[0] }, .{ .i = gu[1] }, pick,        svh_g,       svh_u,
+-            suh_d,       xd,          .{ .i = Et }, limit,           .{ .i = 1 },     ticket,
++        // gate/up's three switches (the same bits): tiles read ahead, as the down half has them; the wide form; and with
++        // both, blocks of the down launch that gate/up's idle blocks fetch into L2 while its last ones finish
++        const env = @import("sys").environment;
++        const gu_pd: i64 = try env.read(u32, "TF_DSV41_X3LD_EPI_PD_GU", 1);
++        const gu_wide = try env.read(bool, "TF_DSV41_X3LD_EPI_GU_WIDE", false);
++        const gu_fill: i64 = try env.read(u32, "TF_DSV41_X3LD_EPI_GU_FILL", 0);
++        if (gu_fill > 0 and (!gu_wide or gu_pd != 2)) {
++            std.log.scoped(.dsv41).err("TF_DSV41_X3LD_EPI_GU_FILL needs TF_DSV41_X3LD_EPI_GU_WIDE=1 and TF_DSV41_X3LD_EPI_PD_GU=2", .{});
++            return error.InvalidEnvironment;
++        }
++        try e.ext(if (gu_fill > 0) "tf_dsv41_x3ld_epi_v1.gateup_fill" else if (gu_wide) "tf_dsv41_x3ld_epi_v1.gateup_wide" else "tf_dsv41_x3ld_epi_v1.gateup", &.{
++            xg,          xu,          tp_g,            tp_u,            k2_g,            k2_u,        uids,        ucount,
++            members,     z,           .{ .i = 2 },     .{ .i = D },     .{ .i = I },     .{ .i = P }, .{ .i = 4 }, .{ .i = slots },
++            .{ .i = 2 }, .{ .i = 8 }, .{ .i = gu_pd }, .{ .i = gu[0] }, .{ .i = gu[1] }, pick,        svh_g,       svh_u,
++            suh_d,       xd,          .{ .i = Et },    limit,           .{ .i = 1 },     ticket,
+         });
++        if (gu_fill > 0) try e.appendLast(&.{ tp_d, k2_d, .{ .i = I }, .{ .i = D }, .{ .i = gu_fill } });
+         const dn_pd: i64 = @intCast(@import("sys").environment.read(u32, "TF_DSV41_X3LD_EPI_PD", 2) catch 2);
+         try e.ext("tf_dsv41_x3ld_epi_v1.down", &.{
+             xd,          xd,          tp_d,            tp_d,            k2_d,            k2_d,        uids,        ucount,
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index dcdf20536d..62e2c5258f 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -82,6 +82,7 @@ pub fn experts(f: dk.exl3.Functions) void {
+     };
+     for (f.pf) |cfg| for (cfg) |fun| note(fun, 128, 0, 1);
+     for (f.epi) |kind| for (kind) |cfg| for (cfg) |fun| note(fun, 128, 0, 1);
++    for (f.epi_fill) |fun| note(fun, 128, 0, 1);
+     for (f.grouped) |cfg| for (cfg) |fun| note(fun, 128, 0, 1);
+     for (f.dequant) |fun| note(fun, 32, 0, 1);
+     note(f.group, 1024, 49152, 1);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 8ee01536b6..41eebd0f7a 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 134, 78, 45, 56 }, counts);
++    try t.expectEqual([4]usize{ 135, 79, 45, 57 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -230,3 +230,8 @@ test "DeepSeek strict env: prepared-only is opt-in and its selector accepts a co
+     try check("TF_DSV41_PREPARED_ONLY", "2", false);
+     try check("TF_DSV41_PREPARED_KEY", "00000000000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true);
+ }
++
++test "DeepSeek strict env: gate/up's fill takes only the sizes the byte test ran" {
++    for ([_][]const u8{ "0", "1", "2", "4" }) |v| try check("TF_DSV41_X3LD_EPI_GU_FILL", v, true);
++    for ([_][]const u8{ "3", "5", "8", "-1" }) |v| try check("TF_DSV41_X3LD_EPI_GU_FILL", v, false);
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_experts.zig b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+index 0d4ae053ed..43ef2c8426 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -274,10 +274,13 @@ pub fn groupedExt(o: exl3.Ops, ext: []const u8, func: []const u8, args: []const
+ // tf_dsv41_x3ld_epi_v1 (TF_DSV41_X3LD_EPI): x3ld.grouped's arguments to hi, then the epilogue's, then the ticket words
+ pub fn x3ldEpiExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
+     const base = grouped_names ++ [_][]const u8{ "nt", "pd", "lo", "hi", "pick" };
+-    if (is(func, "gateup")) {
+-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &(base ++ [_][]const u8{ "svh_g", "svh_u", "suh_d", "xd", "E", "limit", "act_mode", "ticket" }) };
+-        if (try c.int(16) != 2 or try c.int(17) != 8) return error.Unsupported;
+-        try o.x3ldEpi(try groupedArgs(c, 19), .gu, try c.u(18), .{
++    const wide = is(func, "gateup_wide");
++    const fill = is(func, "gateup_fill");
++    if (wide or fill or is(func, "gateup")) {
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &(base ++ [_][]const u8{ "svh_g", "svh_u", "suh_d", "xd", "E", "limit", "act_mode", "ticket" } ++ [_][]const u8{ "tp_d", "k2_d", "K_d", "N_d", "blocks" }) };
++        if (try c.int(16) != 2 or try c.int(17) != 8 or (fill and try c.int(18) != 2)) return error.Unsupported;
++        const g = try groupedArgs(c, 19);
++        const epi: exl3.Epi = .{
+             .pick = try c.ptr(21),
+             .sv0 = try c.ptr(22),
+             .sv1 = try c.ptr(23),
+@@ -287,7 +290,14 @@ pub fn x3ldEpiExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []co
+             .limit = @floatCast(try c.float(27)),
+             .act_mode = @intCast(try c.int(28)),
+             .ticket = try c.ptr(29),
+-        });
++        };
++        if (fill) try o.x3ldEpiFill(g, epi, .{
++            .tp = try c.ptr(30),
++            .k2 = try c.ptr(31),
++            .K = @intCast(try c.int(32)),
++            .N = @intCast(try c.int(33)),
++            .blocks = @intCast(try c.int(34)),
++        }) else try o.x3ldEpi(g, if (wide) .guw else .gu, try c.u(18), epi);
+         return true;
+     }
+     if (is(func, "down")) {
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index c66114d1a9..59e6b14625 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,7 +112,7 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 71), checked);
++    try t.expectEqual(@as(usize, 80), checked);
+ }
+ 
+ test "DeepSeek bounds: a dense selection past 45 entries a thread launches topk_wide, its candidate blocks topk_b" {
+@@ -169,3 +169,78 @@ test "DeepSeek bounds: a dense selection past 45 entries a thread launches topk_
+     try t.expectError(error.Shape, ops.topKB(a, 1, 16, 8, 47));
+     try t.expectEqual(@as(usize, 1), Fake.n);
+ }
++
++test "DeepSeek bounds: gate/up's forms take the emitted arguments; the fill form gets the down launch's tables and a plane of blocks more" {
++    const abi = cuda.abi;
++    const exl3 = dk.exl3;
++    const Arg = dk.replay.Arg;
++    const Seen = struct { f: usize, grid: [3]c_uint, block: [3]c_uint, shared: c_uint, ptrs: [10]u64, ints: [6]c_int, epi: exl3.Epi, fill: ?exl3.Fill };
++    const Fake = struct {
++        const fill_handle = 500;
++        var seen: Seen = undefined;
++        var n: usize = 0;
++        fn read(comptime T: type, p: ?*anyopaque) T {
++            const v: *align(1) const T = @ptrCast(p.?);
++            return v.*;
++        }
++        fn launch(f: abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint, shared: c_uint, _: abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
++            const p = args.?;
++            const h = @intFromPtr(f.?);
++            seen = .{ .f = h, .grid = .{ gx, gy, gz }, .block = .{ bx, by, bz }, .shared = shared, .ptrs = undefined, .ints = undefined, .epi = read(exl3.Epi, p[16]), .fill = if (h >= fill_handle) read(exl3.Fill, p[17]) else null };
++            for (&seen.ptrs, 0..) |*v, i| v.* = read(u64, p[i]);
++            for (&seen.ints, 10..) |*v, i| v.* = read(c_int, p[i]);
++            n += 1;
++            return abi.success;
++        }
++    };
++    var driver: cuda.Driver = undefined;
++    driver.func_name = null;
++    driver.api.cuLaunchKernel = Fake.launch;
++    var k: dk.Kernels = undefined;
++    for (&k.exl3.epi, 0..) |*kind, a| for (kind, 0..) |*pd, b| for (pd, 0..) |*f, c| {
++        f.* = .{ .d = &driver, .handle = @ptrFromInt(100 + 100 * a + 10 * b + c) };
++    };
++    for (&k.exl3.epi_fill, 0..) |*f, c| f.* = .{ .d = &driver, .handle = @ptrFromInt(Fake.fill_handle + c) };
++    const s: cuda.Stream = .{ .d = &driver, .handle = null };
++    const at = struct {
++        fn at(ptr: u64, shape: []const i64) Arg {
++            return .{ .tensor = .{ .ptr = ptr, .dtype = .i32, .shape = shape, .stride = &.{ 1, 1 } } };
++        }
++    }.at;
++    // five rows of nine picks (the shared expert is one), 5,120 columns in and 1,152 out on one Spark, widths 2 to 10
++    var args = [_]Arg{
++        at(0x100, &.{45}),      at(0x200, &.{45}), at(0x300, &.{385}), at(0x400, &.{385}), at(0x500, &.{385}), at(0x600, &.{385}), at(0x700, &.{45}),   at(0x800, &.{1}),
++        at(0x900, &.{ 45, 5 }), at(0xa00, &.{1}),  .{ .int = 2 },      .{ .int = 5120 },   .{ .int = 1152 },   .{ .int = 45 },     .{ .int = 4 },       .{ .int = 9 },
++        .{ .int = 2 },          .{ .int = 8 },     .{ .int = 2 },      .{ .int = 2 },      .{ .int = 10 },     at(0xb00, &.{45}),  at(0xc00, &.{1}),    at(0xd00, &.{1}),
++        at(0xe00, &.{1}),       at(0xf00, &.{1}),  .{ .int = 385 },    .{ .float = 10.0 }, .{ .int = 1 },      at(0x1000, &.{1}),  at(0x1100, &.{385}), at(0x1200, &.{385}),
++        .{ .int = 1152 },       .{ .int = 5120 },  .{ .int = 2 },
++    };
++    var scratch: dk.replay.Scratch = .{ .ptr = 0, .len = 0 };
++    const ext = "tf_dsv41_x3ld_epi_v1";
++    const range = 1; // widths 2 to 10, the second of the three kernels of a form
++    Fake.n = 0;
++    for ([_][]const u8{ "gateup", "gateup_wide", "gateup_fill" }, [_]usize{ 100 + 10 + range, 400 + 10 + range, Fake.fill_handle + range }, [_]c_uint{ 45, 45, 46 }, 1..) |func, handle, planes, calls| {
++        const fill = calls == 3;
++        try t.expect(try dk.replay.call(&k, s, ext, func, args[0..if (fill) 35 else 30], &.{}, &scratch));
++        try t.expectEqual(calls, Fake.n);
++        const seen = Fake.seen;
++        try t.expectEqual(handle, seen.f);
++        // 1,152 / 128 columns of blocks, two matrices of four splits, a plane an expert
++        try t.expectEqualDeep([3]c_uint{ 9, 8, planes }, seen.grid);
++        try t.expectEqualDeep([3]c_uint{ 128, 1, 1 }, seen.block);
++        try t.expectEqual(@as(c_uint, 0), seen.shared);
++        try t.expectEqualDeep([10]u64{ 0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700, 0x800, 0x900, 0xa00 }, seen.ptrs);
++        try t.expectEqualDeep([6]c_int{ 5120, 1152, 45, 4, 5, 9 }, seen.ints); // K, N, P, SK, maxm, slots
++        try t.expectEqualDeep(exl3.Epi{ .pick = 0xb00, .sv0 = 0xc00, .sv1 = 0xd00, .sd = 0xe00, .xd = 0xf00, .ticket = 0x1000, .E = 385, .limit = 10.0, .act_mode = 1 }, seen.epi);
++        try t.expectEqualDeep(if (fill) @as(?exl3.Fill, .{ .tp = 0x1100, .k2 = 0x1200, .K = 1152, .N = 5120, .blocks = 2 }) else null, seen.fill);
++    }
++    // refused before any launch: one tile ahead, more column blocks than the down matrix has (40), a list shorter than the pairs
++    const bad = [_]struct { usize, Arg, anyerror }{ .{ 18, .{ .int = 1 }, error.Unsupported }, .{ 34, .{ .int = 41 }, error.Shape }, .{ 34, .{ .int = 0 }, error.Shape }, .{ 6, at(0x700, &.{44}), error.Shape } };
++    for (bad) |b| {
++        const kept = args[b[0]];
++        args[b[0]] = b[1];
++        try t.expectError(b[2], dk.replay.call(&k, s, ext, "gateup_fill", &args, &.{}, &scratch));
++        args[b[0]] = kept;
++    }
++    try t.expectEqual(@as(usize, 3), Fake.n);
++}
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 4e59dba30e..96d92ebfbc 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -251,6 +251,9 @@ pub const Served = struct {
+             "TF_DSV41_DS_EXPERT_TOPP_MODE",
+             "TF_DSV41_X3LD_EPI",
+             "TF_DSV41_X3LD_EPI_PD",
++            "TF_DSV41_X3LD_EPI_PD_GU",
++            "TF_DSV41_X3LD_EPI_GU_WIDE",
++            "TF_DSV41_X3LD_EPI_GU_FILL",
+             "TF_DSV41_X3LD_EPI_SPLIT",
+             "TF_DSV41_LIN2",
+             "TF_DSV41_LIN2_CLUSTER",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index d15f9e0372..9882f53b66 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -12,6 +12,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_COPY_DRAFTER", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_V3", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_X3LD_EPI_PD", .scope = .dsv41, .kind = .u32, .min = 1, .max = 2, .forms = "1 or 2" },
++    .{ .name = "TF_DSV41_X3LD_EPI_PD_GU", .scope = .dsv41, .kind = .u32, .min = 1, .max = 2, .forms = "1 or 2" },
++    .{ .name = "TF_DSV41_X3LD_EPI_GU_FILL", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 4 }, .forms = "0 (off), 1, 2 or 4 column blocks" },
++    .{ .name = "TF_DSV41_X3LD_EPI_GU_WIDE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_X3LD_EPI_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_ATTN_SPLIT_SWA_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+diff --git a/zig/tests/cuda/deepseek_v41/x3ld_epi_bench.zig b/zig/tests/cuda/deepseek_v41/x3ld_epi_bench.zig
+index c2d18e81a6..ab6bfbe0a3 100644
+--- a/zig/tests/cuda/deepseek_v41/x3ld_epi_bench.zig
++++ b/zig/tests/cuda/deepseek_v41/x3ld_epi_bench.zig
+@@ -195,20 +195,27 @@ const Run = struct {
+         try r.o.downCombine(t.z.ptr, r.pick, m.svh_d.ptr, t.y.ptr, r.wts, t.out.ptr, r.R, P, D, 1, r.slots, m.Et, r.bf16);
+     }
+ 
+-    /// TF_DSV41_X3LD_EPI's two
+-    fn fused(r: *const Run, t: *const Outs) !void {
++    /// TF_DSV41_X3LD_EPI's two, in one of their forms
++    fn fused(r: *const Run, t: *const Outs, form: Form) !void {
+         const m = r.m;
+-        try r.o.x3ldEpi(r.grouped(true, 0, t.z.ptr), .gu, 1, .{ .pick = r.pick, .sv0 = m.svh_g.ptr, .sv1 = m.svh_u.ptr, .sd = m.suh_d.ptr, .xd = t.xd.ptr, .ticket = r.ticket, .E = @intCast(m.Et), .limit = limit, .act_mode = 1 });
+-        try r.o.x3ldEpi(r.grouped(false, t.xd.ptr, t.z.ptr), if (r.bf16) .dnb else .dn, 1, .{ .pick = r.pick, .sv0 = m.svh_d.ptr, .y = t.y.ptr, .wts = r.wts, .out = t.out.ptr, .ticket = r.ticket, .E = @intCast(m.Et) });
++        const gu: exl3.Epi = .{ .pick = r.pick, .sv0 = m.svh_g.ptr, .sv1 = m.svh_u.ptr, .sd = m.suh_d.ptr, .xd = t.xd.ptr, .ticket = r.ticket, .E = @intCast(m.Et), .limit = limit, .act_mode = 1 };
++        const g = r.grouped(true, 0, t.z.ptr);
++        if (form.fill == 0) try r.o.x3ldEpi(g, form.gu, form.pd, gu) else try r.o.x3ldEpiFill(g, gu, .{ .tp = m.down.table.ptr, .k2 = m.down.k2.ptr, .K = I, .N = D, .blocks = form.fill });
++        try r.o.x3ldEpi(r.grouped(false, t.xd.ptr, t.z.ptr), if (r.bf16) .dnb else .dn, form.pd, .{ .pick = r.pick, .sv0 = m.svh_d.ptr, .y = t.y.ptr, .wts = r.wts, .out = t.out.ptr, .ticket = r.ticket, .E = @intCast(m.Et) });
+     }
+ };
+ 
++/// Gate/up plain or wide (TF_DSV41_X3LD_EPI_GU_WIDE), the tiles both halves read ahead (.._PD_GU, .._PD), and the down
++/// half's column blocks gate/up's idle blocks fetch (.._GU_FILL).
++const Form = struct { gu: exl3.EpiKind, pd: u32, fill: c_int = 0 };
++const forms = [_]Form{ .{ .gu = .gu, .pd = 1 }, .{ .gu = .gu, .pd = 2 }, .{ .gu = .guw, .pd = 1 }, .{ .gu = .guw, .pd = 2 }, .{ .gu = .guf, .pd = 2, .fill = 2 } };
++
+ fn median(xs: []f32) f32 {
+     std.mem.sort(f32, xs, {}, std.sort.asc(f32));
+     return xs[xs.len / 2];
+ }
+ 
+-fn timeIt(stream: cuda.Stream, d: *const cuda.Driver, r: *const Run, t: *const Outs, fused: bool, reps: usize) !f32 {
++fn timeIt(stream: cuda.Stream, d: *const cuda.Driver, r: *const Run, t: *const Outs, form: ?Form, reps: usize) !f32 {
+     var t0 = try cuda.Event.init(d, true);
+     defer t0.deinit();
+     var t1 = try cuda.Event.init(d, true);
+@@ -217,7 +224,7 @@ fn timeIt(stream: cuda.Stream, d: *const cuda.Driver, r: *const Run, t: *const O
+     const n = @min(reps, ms.len);
+     for (0..n) |i| {
+         try t0.record(stream);
+-        if (fused) try r.fused(t) else try r.unfused(t);
++        if (form) |f| try r.fused(t, f) else try r.unfused(t);
+         try t1.record(stream);
+         try t1.synchronize();
+         ms[i] = try cuda.Event.elapsedMs(t0, t1);
+@@ -324,19 +331,25 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?
+         var got = try Outs.init(d, P, R, std.mem.sliceAsBytes(y0));
+         defer got.deinit();
+         const r: Run = .{ .o = o, .m = m, .R = R, .slots = slots, .pick = pick_d.ptr, .wts = wts.ptr, .uids = uids.ptr, .ucount = ucount.ptr, .members = members.ptr, .xg = xg.ptr, .xu = xu.ptr, .ticket = ticket.ptr, .bf16 = cs.bf16 };
+-        for (0..2) |_| {
+-            try r.unfused(&ref);
+-            try r.fused(&got);
+-        }
+-        try stream.synchronize();
+         const label = try std.fmt.allocPrint(gpa, "x3ld-epi {s} {s} out, {d} rows", .{ m.name, if (cs.bf16) "bf16" else "fp32", R });
+         defer gpa.free(label);
+         std.debug.print("{s}: {d} pairs, {d} pruned\n", .{ label, P, pruned });
+-        // Xd, y, out (Z is scratch: the unfused down overwrites gate/up's, the fused down does not store its own)
+-        try sameDevice(gpa, "Xd", got.xd, ref.xd, 2 * P * I);
+-        try sameDevice(gpa, "y", got.y, ref.y, 4 * P * D);
+-        try sameDevice(gpa, "out", got.out, ref.out, (if (cs.bf16) @as(usize, 2) else 4) * R * D);
+-        {
++        try r.unfused(&ref);
++        try r.unfused(&ref);
++        const tu = try timeIt(stream, d, &r, &ref, null, reps);
++        var tf: f32 = undefined;
++        for (forms, 0..) |f, fi| {
++            try got.xd.fill8(0, null);
++            try got.out.fill8(0xff, null);
++            for (0..2) |_| {
++                try got.z.fill32(0x7fc0_0000, stream.handle); // a gate/up sum that comes late or never must not find the last run's
++                try r.fused(&got, f);
++            }
++            try stream.synchronize();
++            // Xd, y, out (Z is scratch: the unfused down overwrites gate/up's, the fused down does not store its own)
++            try sameDevice(gpa, "Xd", got.xd, ref.xd, 2 * P * I);
++            try sameDevice(gpa, "y", got.y, ref.y, 4 * P * D);
++            try sameDevice(gpa, "out", got.out, ref.out, (if (cs.bf16) @as(usize, 2) else 4) * R * D);
+             const tk = try gpa.alloc(i32, tw);
+             defer gpa.free(tk);
+             try ticket.download(0, std.mem.sliceAsBytes(tk));
+@@ -344,17 +357,17 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?
+                 std.debug.print("FAIL {s}: ticket word {d} is {d} after the launches\n", .{ label, i, v });
+                 return error.TicketNotReset;
+             };
++            const ms = try timeIt(stream, d, &r, &got, f, reps);
++            // the timed runs must leave the same bits too
++            try stream.synchronize();
++            try sameDevice(gpa, "out after the timed runs", got.out, ref.out, (if (cs.bf16) @as(usize, 2) else 4) * R * D);
++            std.debug.print("  BITEXACT {t} {d} ahead; unfused {d:.3} ms (4 launches), fused {d:.3} ms (2 launches): {d:.1} us ({d:.1}%)\n", .{ f.gu, f.pd, tu, ms, 1000.0 * (tu - ms), 100.0 * (ms - tu) / tu });
++            if (fi == 0) tf = ms;
+         }
+-        const tu = try timeIt(stream, d, &r, &ref, false, reps);
+-        const tf = try timeIt(stream, d, &r, &got, true, reps);
+-        // the timed runs must leave the same bits too
+-        try stream.synchronize();
+-        try sameDevice(gpa, "out after the timed runs", got.out, ref.out, (if (cs.bf16) @as(usize, 2) else 4) * R * D);
+-        std.debug.print("  BITEXACT; unfused {d:.3} ms (4 launches), fused {d:.3} ms (2 launches): {d:.1} us ({d:.1}%)\n", .{ tu, tf, 1000.0 * (tu - tf), 100.0 * (tf - tu) / tu });
+         if (cs.bf16 and m == &backbone) {
+             total_u += tu;
+             total_f += tf;
+         }
+     };
+-    check.pass("BITEXACT x3ld-epi: fused == unfused (Z, Xd, y, out) at {d} row counts x 3 cases; backbone bf16 sum unfused {d:.3} ms, fused {d:.3} ms", .{ nrows, total_u, total_f });
++    check.pass("BITEXACT x3ld-epi: fused == unfused (Z, Xd, y, out) at {d} row counts x 3 cases x {d} forms; backbone bf16 sum unfused {d:.3} ms, fused (first form) {d:.3} ms", .{ nrows, forms.len, total_u, total_f });
+ }
+diff --git a/zig/tests/cuda/dsv41_main.zig b/zig/tests/cuda/dsv41_main.zig
+index 45c3f4284c..0f102f1655 100644
+--- a/zig/tests/cuda/dsv41_main.zig
++++ b/zig/tests/cuda/dsv41_main.zig
+@@ -39,7 +39,7 @@ const usage =
+     \\  mhc-probe [windows]  the 16-row mHC boundary under cache states, buffer layouts and a cross-stream dependency
+     \\  x3gm3-bench [rows,..] [reps]  x3gm v3 against v2 at the served prefill shapes: bits and time (synthetic data)
+     \\  combine-add        routed combine plus shared add: eager/graph bytes, rounding, bounds and time
+-    \\  x3ld-epi [rows,..] [reps]  TF_DSV41_X3LD_EPI: fused x3ld + epilogues against the four launches (bits, time)
++    \\  x3ld-epi [rows,..] [reps]  TF_DSV41_X3LD_EPI: fused x3ld + epilogues, all forms, against the four launches (bits, time)
+     \\  mhc-alloc [windows]  the 16-row mHC boundary's time with buffers per cuMemAlloc / arena / VMM (TF_DSV41_ARENA)
+     \\  stream-rb <aot dir> [--reps N]  _stream_rb2 / _rb4 against _stream (Triton AOT set): bits and time (synthetic)
+     \\  lin2 [reps]        TF_DSV41_LIN2's two-tile linears against the originals: bits at 17-32 rows, time (synthetic data)

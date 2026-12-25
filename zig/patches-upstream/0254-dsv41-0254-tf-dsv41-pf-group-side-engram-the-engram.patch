@@ -1,0 +1,602 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:01:12 -0500
+Subject: [PATCH 254/263] dsv41 0254: TF_DSV41_PF_GROUP_SIDE_ENGRAM, the Engram
+ layers' exchanges travel while another piece computes
+
+0219 for the two exchanges it left out. The same calls on the same bytes in another order; each piece of a group stages its own table rows.
+About 206 MB more a Spark, 130 of them only while a long prompt is read. Needs TF_DSV41_PF_GROUP_SIDE=1.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ .../deepseek_v41/block_prefill_group.zig      |   2 +-
+ .../deepseek_v41/block_prefill_group_side.zig |  77 +++++++---
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/forward.zig     |   4 +
+ .../families/deepseek_v41/forward_engram.zig  |   2 +-
+ .../deepseek_v41/forward_prefill_glue.zig     |   3 +
+ .../families/deepseek_v41/pfgroup_test.zig    | 133 +++++++++++++++++-
+ zig/src/families/deepseek_v41/rank_shared.zig |   2 +
+ zig/src/families/deepseek_v41/serve_knobs.zig |   5 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   6 +
+ zig/src/platform/environment_deepseek.zig     |   1 +
+ .../platform/environment_deepseek_test.zig    |   1 +
+ 15 files changed, 215 insertions(+), 27 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 3cc8f3f231..431a67a0e2 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -535,6 +535,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_PF_GROUP` | tool, test | other |
+ | `TF_DSV41_PF_GROUP_SIDE` | tool, test | other |
+ | `TF_DSV41_PF_GROUP_COMPANY` | tool, test | other |
++| `TF_DSV41_PF_GROUP_SIDE_ENGRAM` | tool, test | other |
+ | `TF_DSV41_PF_OVERLAP` | tool, test | other |
+ | `TF_DSV41_PF_OVERLAP_SITE` | tool, test | other |
+ | `TF_DSV41_PF_TBO` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 230d2d653c..342c009af4 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -690,6 +690,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_MHC_SITE_ROWS` | a whole count 0 or 256..4096, a multiple of 16 (default 0) |
+ | `TF_DSV41_PF_GROUP` | a whole count 0 or 2..4 (default 0): while one prompt is read and nothing else runs, this many pieces of 2,048 rows go through a layer together: attention, KV store, index and mHC a piece at a time as before, the routed experts once for all, so their weights leave memory once. The same bits with the same expert kernels. Takes about 1.3 GiB while such a prompt is read (4 pieces; 1.0 with `TF_DSV41_PF_MOE_FP8=1`); if that would leave less than `TF_DSV41_PF_WS_FLOOR_GIB` on a rank, the pieces run one at a time. Needs `TF_DSV41_PREFILL=replay` and `TF_DSV41_GM_V2=1`; not with `TF_DSV41_PF_4K`, `TF_DSV41_PF_TBO` or `TF_DSV41_PF_OVERLAP` |
+ | `TF_DSV41_PF_GROUP_SIDE` | 0 or 1 (default 0). 1: a group's exchanges travel on the side stream while another piece of the group computes; the same calls on the same bytes in another order, about 20 MiB more while such a prompt is read. Needs `TF_DSV41_PF_GROUP`, `TF_DSV41_BRANCHES=1` and two ranks |
++| `TF_DSV41_PF_GROUP_SIDE_ENGRAM` | 0 or 1 (default 0). 1: the two exchanges of an Engram layer travel on the side stream too, and each piece of a group has staging of its own for its table rows, so the host reads them ahead; the same calls on the same bytes in another order, about 76 MB more at the start and 109 MB more while such a prompt is read. Needs `TF_DSV41_PF_GROUP_SIDE=1` |
+ | `TF_DSV41_ENDING_FIRST` | 0 or 1 (default 0). 1: while a waiting prompt can end its reading within a round, no longer one gets rows beside it, so a short request's first word does not wait for up to two pieces of a long prompt. The same rows are read, in another order. The oldest waiting prompt goes at most 4 reading turns in a row without a row, whatever comes beside it: the next one gives it half. Refused with TF_DSV41_PREFILL_OLDEST_PCT |
+ | `TF_DSV41_PF_GROUP_COMPANY` | a whole count of rows (default 0: off), with TF_DSV41_PF_GROUP: after another request was in beside a prompt that is read, the prompt goes on in groups of half the size for so many rows, and the queue is looked at when the card is through with each. A request that comes then waits for half a group. A prompt that never had company is read as without it |
+ | `TF_DSV41_PF_TBO_GM_SMS` | a whole count 0 or 8..48 (default 0) |
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index fd062dbdc2..f94234a4c1 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -134,6 +134,8 @@ pub const Options = struct {
+     pf_tbo: bool = false,
+     /// TF_DSV41_PF_GROUP_SIDE: a group's exchanges on the side stream behind another member's work (`branches`, TP=2)
+     pf_group_side: bool = false,
++    /// TF_DSV41_PF_GROUP_SIDE_ENGRAM: under it the Engram layers' two exchanges as well, each member's table rows staged apart
++    pf_group_side_engram: bool = false,
+     /// TF_DSV41_ATTN_PF_CUDA: a prompt's attention core on attn_pf.cuh, the bytes of Triton's `_fused`
+     attn_pf_cuda: bool = false,
+     /// TF_DSV41_ATTN_RMS2_CUDA: a prompt's q_norm and kv_norm on attn_rms2.cuh, the bytes of Triton's `_rms2`
+diff --git a/zig/src/families/deepseek_v41/block_prefill_group.zig b/zig/src/families/deepseek_v41/block_prefill_group.zig
+index e11fad2b31..5bf015237d 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_group.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_group.zig
+@@ -197,7 +197,7 @@ pub fn emitGroup(a: std.mem.Allocator, cfg: *const Config, w: *const block.Width
+             try p.add(cs[c.experts..c.end], .{ .member = i }, .none);
+         }
+     }
+-    return if (o.pf_group_side) @import("block_prefill_group_side.zig").hide(a, p.out.items, rows) else p.out.items;
++    return if (o.pf_group_side) @import("block_prefill_group_side.zig").hide(a, p.out.items, rows, o.pf_group_side_engram) else p.out.items;
+ }
+ 
+ /// Layer `L`'s routed experts over every member's rows (`first`: member 0's rows, the group's first).
+diff --git a/zig/src/families/deepseek_v41/block_prefill_group_side.zig b/zig/src/families/deepseek_v41/block_prefill_group_side.zig
+index 6d3b3bb669..74288176c9 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_group_side.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_group_side.zig
+@@ -14,6 +14,10 @@
+ //! bytes may be on their way while the first's are used. The group order is after BeastLlama's (random-llama, Apache-2.0).
+ //! The kernels, their inputs and each member's own order are untouched: same bytes.
+ //!
++//! TF_DSV41_PF_GROUP_SIDE_ENGRAM: the Engram layers' two sending steps go the same way, the tables' halves and the wkv
++//! projection's halves, each into one of two copies. The host reads every member's table rows ahead, in the members' order,
++//! each into staging of its own (forward_engram.zig): with one staging for all it waits for the card and the card for it.
++//!
+ //! The first exchange of a layer is not hidden: the layer begins before it, with nothing on its way, so that another
+ //! slot's program can run there. A step that sends on the main stream first waits for the side stream: one link, one order.
+ const std = @import("std");
+@@ -41,7 +45,11 @@ const kinds = [_]Kind{
+     twice("L.mhc.routes"),
+     twice("L.pick"),
+     twice("L.wts"),
++    // TF_DSV41_PF_GROUP_SIDE_ENGRAM, the last `engram_kinds`: the tables' rows; the projection, its halves put together in place
++    twice("L.engram.rows"),
++    twice("L.engram.kv"),
+ };
++const engram_kinds = 2;
+ 
+ /// `role` and a second one in the group's workspace.
+ fn twice(comptime role: []const u8) Kind {
+@@ -57,6 +65,10 @@ const cost = struct {
+     const route = 1000;
+     const rotate = 1300;
+     const table = 1500;
++    // TF_DSV41_PF_GROUP_SIDE_ENGRAM (arm P16, the calls' own times)
++    const table_send = 1100;
++    const wkv = 4300;
++    const wkv_send = 3700;
+ };
+ 
+ /// What must run in the members' order: the host's tables and ids; the slot's rows, rings and carries.
+@@ -85,17 +97,31 @@ const Member = struct {
+     arrives: u64 = 0,
+ };
+ 
+-/// Whether an exchange sends its argument `i` (what it does not send it receives, or lands in).
+-fn sent(c: Call, i: usize) bool {
+-    return i == 0 or (i == 4 and eql(u8, c.name, "glue.mhc_gather_out"));
++/// What an exchange does with its argument `i`: it sends it, or a value of its own lands there. `.neither`: the layer's number,
++/// and the gathered projection, which stands where this rank's half was.
++fn way(c: Call, i: usize) enum { goes, lands, neither } {
++    if (isTable(c)) return if (i == 0) .lands else .neither; // what it sends is the host's
++    if (isWkvGather(c)) return if (i == 0) .goes else if (i == 1) .lands else .neither;
++    return if (i == 0 or (i == 4 and eql(u8, c.name, "glue.mhc_gather_out"))) .goes else .lands;
+ }
+ 
+-fn sends(c: Call) bool {
++fn sends(c: Call, engram: bool) bool {
+     if (calls.isExchange(c)) return true;
++    if (engram and (isTable(c) or isWkvGather(c))) return true;
+     for ([_][]const u8{ "glue.mhc_swap", "glue.mhc_gather_out", "glue.own_gather" }) |n| if (c.glue and eql(u8, c.name, n)) return true;
+     return false;
+ }
+ 
++/// This rank's heads' rows of an Engram table into its first argument, the peer's beside them.
++fn isTable(c: Call) bool {
++    return c.glue and eql(u8, c.name, "glue.engram_rows");
++}
++
++/// Both ranks' halves of the wkv projection together in the buffer this rank's half was written to.
++fn isWkvGather(c: Call) bool {
++    return c.glue and eql(u8, c.name, "glue.engram_wkv_gather");
++}
++
+ /// Whether step `c` exchanges on the main stream itself (the tokens' embedding, the Engram tables' halves, the last rows,
+ /// and TF_DSV41_INDEX_TP_SHARD's gather of the selected keys inside a source layer's attention).
+ fn sendsItself(c: Call) bool {
+@@ -132,7 +158,7 @@ fn routed(cs: []const Call) bool {
+     return false;
+ }
+ 
+-fn part(cs: []const Call, last: bool) Item {
++fn part(cs: []const Call, last: bool, engram: bool) Item {
+     var p: Item = .{ .cs = cs, .sends = false };
+     for (cs) |c| {
+         if (std.mem.startsWith(u8, c.name, "tf_dsv41_mhc_pf_v1.") or eql(u8, c.name, "_site")) p.time += cost.site;
+@@ -140,7 +166,8 @@ fn part(cs: []const Call, last: bool) Item {
+         if (std.mem.startsWith(u8, c.name, "tf_dsv41_router_gemv_v2.")) p.time += if (touches(c, "L.mhc.routes")) cost.route / 2 else cost.route;
+         if (eql(u8, c.name, "tf_dsv41_x3gm_v1.rot") and !routed(cs)) p.time += cost.rotate;
+         if (inHostOrder(c)) p.order.host = true;
+-        if (eql(u8, c.name, "glue.engram_rows")) p.time += cost.table;
++        if (isTable(c)) p.time += cost.table;
++        if (engram and std.mem.startsWith(u8, c.name, "tf_dsv41_plain_bf16.") and touches(c, "L.engram.kv")) p.time += cost.wkv;
+         for ([_][]const u8{ "_kv_store", "_index_k", "_pool_norm", "glue.stage_in", "glue.stage_out", "glue.proj_carry", "glue.ced_stash", "glue.copy_rows" }) |n| {
+             if (eql(u8, c.name, n)) p.order.state = true;
+         }
+@@ -151,7 +178,7 @@ fn part(cs: []const Call, last: bool) Item {
+ }
+ 
+ /// One member's calls of a layer as items, and the lives of its travelling buffers.
+-fn member(a: std.mem.Allocator, all: []const Call, rows: i64) !Member {
++fn member(a: std.mem.Allocator, all: []const Call, rows: i64, engram: bool) !Member {
+     var cs = all;
+     // the ratio-2 carry to the next member copies what the attention's part projected: it belongs behind it
+     if (isCarry(all[all.len - 1])) {
+@@ -168,27 +195,30 @@ fn member(a: std.mem.Allocator, all: []const Call, rows: i64) !Member {
+     }
+     var items: std.ArrayList(Item) = .empty;
+     var from: usize = 0;
+-    for (cs, 0..) |c, i| if (sends(c)) {
+-        if (i > from) try items.append(a, part(cs[from..i], false));
+-        try items.append(a, .{ .cs = cs[i .. i + 1], .sends = true });
++    for (cs, 0..) |c, i| if (sends(c, engram)) {
++        if (i > from) try items.append(a, part(cs[from..i], false, engram));
++        // the tables' rows are read on the host as the call is issued: in the members' order
++        try items.append(a, .{ .cs = cs[i .. i + 1], .sends = true, .order = .{ .host = isTable(c) } });
+         from = i + 1;
+     };
+     if (from == cs.len) return error.Unsupported; // somebody reads the last exchange in this layer
+-    try items.append(a, part(cs[from..], true));
+-    return .{ .rows = @intCast(rows), .items = items.items, .lives = try lives(a, items.items) };
++    try items.append(a, part(cs[from..], true, engram));
++    return .{ .rows = @intCast(rows), .items = items.items, .lives = try lives(a, items.items, engram) };
+ }
+ 
+ /// A travelling value begins at the exchange that receives it or the part before the exchange that sends it, and ends at
+ /// the last item that names its buffer before the next begins; a buffer one part uses up lives in that part.
+-fn lives(a: std.mem.Allocator, items: []const Item) ![]Life {
++fn lives(a: std.mem.Allocator, items: []const Item, engram: bool) ![]Life {
+     var out: std.ArrayList(Life) = .empty;
+-    for (kinds, 0..) |k, ki| for (k.roles) |role| {
++    for (kinds[0..if (engram) kinds.len else kinds.len - engram_kinds], 0..) |k, ki| for (k.roles) |role| {
+         const begins = try a.alloc(bool, items.len);
+         @memset(begins, false);
+         for (items, 0..) |x, i| if (x.sends) {
+             var goes = false;
+-            for (x.cs[0].args, 0..) |y, k_arg| if (names(y.arg, role)) {
+-                if (sent(x.cs[0], k_arg)) goes = true else begins[i] = true;
++            for (x.cs[0].args, 0..) |y, k_arg| if (names(y.arg, role)) switch (way(x.cs[0], k_arg)) {
++                .goes => goes = true,
++                .lands => begins[i] = true,
++                .neither => {},
+             };
+             if (goes) {
+                 var j = i;
+@@ -229,6 +259,7 @@ const Layer = struct {
+     sent: u64 = 0,
+     waited: u64 = 0,
+     open: bool = false,
++    engram: bool,
+ 
+     const busy = std.math.maxInt(u64);
+     /// `side`: the exchange that reads it last (0: the main stream does), which its next writer there waits for
+@@ -264,7 +295,7 @@ const Layer = struct {
+ 
+     fn send(l: *Layer, m: *Member) !void {
+         const x = m.items[m.at];
+-        const time: u64 = if (calls.isExchange(x.cs[0])) cost.whole else cost.half;
++        const time: u64 = if (calls.isExchange(x.cs[0])) cost.whole else if (isTable(x.cs[0])) cost.table_send else if (isWkvGather(x.cs[0])) cost.wkv_send else cost.half;
+         var c = try l.placed(m, x.cs[0]);
+         c.fork = true;
+         c.side = true;
+@@ -319,7 +350,7 @@ const Layer = struct {
+         switch (x) {
+             .t, .opaque_table => |t| {
+                 if (t.role != .buf) return x;
+-                const k = for (kinds, 0..) |k, i| {
++                const k = for (kinds[0..if (l.engram) kinds.len else kinds.len - engram_kinds], 0..) |k, i| {
+                     if (for (k.roles) |r| {
+                         if (eql(u8, r, t.role.buf)) break true;
+                     } else false) break i;
+@@ -354,7 +385,7 @@ const Layer = struct {
+ 
+     fn emit(l: *Layer) !void {
+         while (true) {
+-            for (l.members) |*m| while (m.at < m.items.len and m.items[m.at].sends and l.take(m)) try l.send(m);
++            for (l.members, 0..) |*m, i| while (m.at < m.items.len and m.items[m.at].sends and l.inOrder(i) and l.take(m)) try l.send(m);
+             var best: ?usize = null;
+             var key: [2]u64 = undefined;
+             var left = false;
+@@ -399,8 +430,8 @@ const Layer = struct {
+     }
+ };
+ 
+-/// The group's program `cs` of segments of `rows` with its exchanges hidden.
+-pub fn hide(a: std.mem.Allocator, cs: []const Call, rows: []const i64) ![]Call {
++/// The group's program `cs` of segments of `rows` with its exchanges hidden; `engram`: the Engram layers' two as well.
++pub fn hide(a: std.mem.Allocator, cs: []const Call, rows: []const i64, engram: bool) ![]Call {
+     var out: std.ArrayList(Call) = .empty;
+     var at: usize = 0;
+     while (at < cs.len) {
+@@ -414,10 +445,10 @@ pub fn hide(a: std.mem.Allocator, cs: []const Call, rows: []const i64) ![]Call {
+             const from = i;
+             while (i < end and cs[i].member == k) i += 1;
+             if (i == from) return error.Unsupported;
+-            m.* = try member(a, cs[from..i], rows[k]);
++            m.* = try member(a, cs[from..i], rows[k], engram);
+         }
+         const first = out.items.len;
+-        var l: Layer = .{ .a = a, .out = &out, .members = members };
++        var l: Layer = .{ .a = a, .out = &out, .members = members, .engram = engram };
+         try l.emit();
+         for (out.items[first..]) |*c| c.begin = .none;
+         out.items[first].begin = begin;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index d0b35a7e40..d58290838e 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 163, 87, 45, 63 }, counts);
++    try t.expectEqual([4]usize{ 164, 87, 45, 63 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index 21fac2e513..eeaa878d95 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -65,6 +65,8 @@ pub const Forward = struct {
+     engram: ?*const eh.Host = null,
+     gathered: ?cuda.DeviceBuffer = null,
+     rows_stage: [eh.max_layers]hs.Stage = @splat(.{}), // Engram's own pinned staging, one a layer (copies may overlap)
++    /// TF_DSV41_PF_GROUP_SIDE_ENGRAM: a group's later members' (Call.member - 1), so the host fills them ahead of the card
++    rows_stage_more: [@import("block_prefill_group.zig").max_members - 1][eh.max_layers]hs.Stage = @splat(@splat(.{})),
+     /// a bf16 [rows, hidden] send buffer for the exchanges whose partial is not bf16 already (embedding, MoE)
+     send: ?cuda.DeviceBuffer = null,
+     /// the window's token ids (the embedding step reads them; window() copies them into ids_own)
+@@ -166,6 +168,7 @@ pub const Forward = struct {
+         try f.ids_stage.wait();
+         try f.uploads.wait();
+         for (&f.rows_stage) |*x| try x.wait();
++        for (&f.rows_stage_more) |*m| for (m) |*x| try x.wait();
+         if (f.graphed) |g| try g.drain();
+     }
+     pub fn close(f: *Forward) !void {
+@@ -178,6 +181,7 @@ pub const Forward = struct {
+         f.ids_stage.close() catch unreachable;
+         f.uploads.close() catch unreachable;
+         for (&f.rows_stage) |*x| x.close() catch unreachable;
++        for (&f.rows_stage_more) |*m| for (m) |*x| x.close() catch unreachable;
+         f.transaction.deinit(f.gpa);
+         if (f.graphed) |g| {
+             g.deinitAfterDrain();
+diff --git a/zig/src/families/deepseek_v41/forward_engram.zig b/zig/src/families/deepseek_v41/forward_engram.zig
+index 2ff5d2265f..1784c04d77 100644
+--- a/zig/src/families/deepseek_v41/forward_engram.zig
++++ b/zig/src/families/deepseek_v41/forward_engram.zig
+@@ -39,7 +39,7 @@ pub fn engramRows(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+     // an earlier copy out of this layer's staging must have left: a segment waits for it, smaller ones the stream
+     const li = std.mem.indexOfScalar(u32, h.layer_ids, L) orelse return error.NotEngram;
+     if (n <= hs.chunk) try r.stream.synchronize();
+-    const stage = &f.rows_stage[li];
++    const stage = if (f.opts.pf_group_side_engram and c.member > 0) &f.rows_stage_more[c.member - 1][li] else &f.rows_stage[li];
+     const host = try stage.take(r.d, bytes);
+     try f.fillEngramRows(h, L, @alignCast(std.mem.bytesAsSlice(u16, host)));
+     const send = try f.sendBuffer(r, bytes);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index e6449c1205..9274804f9d 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -109,6 +109,9 @@ pub fn ready(f: *Forward) !void {
+         const cols = h.headShard(f.comm.rank(), f.comm.world())[1] * @as(usize, f.cfg.engram_head_dim);
+         _ = try grow(&f.gathered, r.d, W * 2 * rows * cols);
+         for (0..h.layer_ids.len) |li| _ = try f.rows_stage[li].take(r.d, 2 * rows * cols);
++        if (f.opts.pf_group_side_engram) for (f.rows_stage_more[0 .. st.group - 1]) |*m| {
++            for (m[0..h.layer_ids.len]) |*x| _ = try x.take(r.d, 2 * rows * cols);
++        };
+     }
+     _ = try f.ids_stage.take(r.d, 8 * rows);
+     try r.stream.synchronize();
+diff --git a/zig/src/families/deepseek_v41/pfgroup_test.zig b/zig/src/families/deepseek_v41/pfgroup_test.zig
+index 0d21cf4e46..6b02a8e40c 100644
+--- a/zig/src/families/deepseek_v41/pfgroup_test.zig
++++ b/zig/src/families/deepseek_v41/pfgroup_test.zig
+@@ -19,6 +19,9 @@ pub fn widths(a: std.mem.Allocator) !block.Widths {
+     try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
+     // the routed experts' widths, as the loaded weights give them: 3 and 4 bits present
+     for (0..40) |L| try w.gm.put(a, @intCast(L), .{ (1 << 6) | (1 << 8), (1 << 6) | (1 << 8) });
++    // our weights keep Engram's projection as floats (the start's log: "L1.engram.wkv.plain"), the fixture's do not: only so does
++    // TF_DSV41_ENGRAM_WKV_SHARD cut it in halves
++    for ([_][]const u8{ "L1.engram.wkv", "L14.engram.wkv" }) |name| (w.dense.getPtr(name) orelse return error.TestUnexpectedResult).* = 0;
+     return w;
+ }
+ 
+@@ -76,6 +79,9 @@ const effects = [_]Effect{
+     .{ .name = "glue.swiglu", .w = &.{2} },
+     .{ .name = "tensorfold_exl3_experts_v1.combine_add", .w = &.{3} },
+     .{ .name = "glue.engram_rows", .w = &.{0} },
++    // TF_DSV41_ENGRAM_WKV_SHARD: this rank's half of the projection, then both halves in its place
++    .{ .name = "tf_dsv41_plain_bf16.gemm", .w = &.{2} },
++    .{ .name = "glue.engram_wkv_gather", .w = &.{ 1, 2 } },
+     .{ .name = "tf_dsv41_glue_v1.engram_fuse_dec", .rw = &.{0} },
+     .{ .name = "glue.proj", .w = &.{2} },
+     .{ .name = "tf_dsv41_plain_bf16.gemm_f32", .w = &.{2} },
+@@ -931,6 +937,16 @@ pub fn routed(o: block.Options) block.Options {
+     return x;
+ }
+ 
++/// As the Sparks read: the wkv projection by halves, and with `side` the Engram layers' exchanges on the side stream too.
++fn engramHalves(rank: u32, split: bool, side: bool) block.Options {
++    var x = if (split) halves(beside, rank, true, true) else beside;
++    x.world = 2;
++    x.rank = rank;
++    x.engram_wkv_shard = true;
++    x.pf_group_side_engram = side;
++    return x;
++}
++
+ test "TF_DSV41_PF_GROUP split and hidden: a group with a short last member writes past no buffer planned for the full one" {
+     // nothing checks a buffer's end at run time (run.Runner.tensorAddr): a role larger here than planned writes over its neighbour
+     var wa = std.heap.ArenaAllocator.init(testing.allocator);
+@@ -939,7 +955,7 @@ test "TF_DSV41_PF_GROUP split and hidden: a group with a short last member write
+     const w = try widths(wa.allocator());
+     const last = (1 << 20) - 4 * 2048 - 2;
+     var seen: usize = 0;
+-    for ([_]block.Options{ beside, halves(served, 0, true, true), halves(served, 1, true, true), halves(beside, 0, true, false), halves(beside, 0, true, true), halves(beside, 1, true, true), halves(beside, 1, false, true), routed(halves(served, 1, true, true)), routed(halves(beside, 0, true, true)), routed(halves(beside, 1, true, false)) }) |o| {
++    for ([_]block.Options{ beside, halves(served, 0, true, true), halves(served, 1, true, true), halves(beside, 0, true, false), halves(beside, 0, true, true), halves(beside, 1, true, true), halves(beside, 1, false, true), routed(halves(served, 1, true, true)), routed(halves(beside, 0, true, true)), routed(halves(beside, 1, true, false)), engramHalves(0, true, true), engramHalves(1, true, true), engramHalves(0, false, true), routed(engramHalves(0, true, true)), routed(engramHalves(1, true, true)) }) |o| {
+         var arena = std.heap.ArenaAllocator.init(testing.allocator);
+         defer arena.deinit();
+         const a = arena.allocator();
+@@ -986,6 +1002,121 @@ test "TF_DSV41_PF_GROUP_SIDE leaves every byte the segments leave one after anot
+     }
+ }
+ 
++test "TF_DSV41_PF_GROUP_SIDE_ENGRAM leaves every byte the segments leave one after another, alone and beside a chat that writes" {
++    for (cases) |cse| for ([_]u32{ 0, 1 }) |rank| for ([_]bool{ false, true }) |split| for ([_]bool{ false, true }) |writers| {
++        try testing.expect(try sameAsSingly(engramHalves(rank, split, true), cse, writers, false, null));
++    };
++    // with the pieces of the next round on top: each rank routes its own rows, and the dense projections joined or in 8-bit copies
++    for (cases) |cse| for ([_]u32{ 0, 1 }) |rank| for ([_]bool{ false, true }) |fp8| {
++        var o = routed(engramHalves(rank, true, true));
++        try testing.expect(try sameAsSingly(o, cse, true, fp8, null));
++        o.index_tp_shard = true;
++        o.stream_rb = 2;
++        o.pfd = &fused_dense;
++        o.pfd_join = true;
++        try testing.expect(try sameAsSingly(o, cse, true, fp8, null));
++        o.pfd_plain = .all;
++        try testing.expect(try sameAsSingly(o, cse, true, fp8, null));
++    };
++}
++
++test "TF_DSV41_PF_GROUP_SIDE_ENGRAM under TF_DSV41_LAYER_TURNS: at every cut nothing is on its way and no Engram buffer is read before it is written" {
++    // the byte tests above run a writing round at every layer over every role; here the two streams: a round runs on the main one
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    for (cases) |cse| for ([_]block.Options{ engramHalves(0, false, true), engramHalves(0, true, true), engramHalves(1, true, true), routed(engramHalves(0, true, true)), routed(engramHalves(1, true, true)) }) |base| for ([_]bool{ false, true }) |shard| {
++        var o = base;
++        o.index_tp_shard = shard;
++        o.stream_rb = 2;
++        const cs = try group.emitGroup(a, &cfg, &w, o, false, &enc, cse.rows, cse.start);
++        try testing.expectEqual(@as(usize, 0), (try @import("branches.zig").shared(a, cs)).len);
++        var left: usize = 0;
++        var cut: usize = 0;
++        var tables: usize = 0;
++        for ([_]bool{ true, false }) |right| {
++            const bad = try a.dupe(calls.Call, cs);
++            if (!right) for (bad) |*c| if (c.join) {
++                c.join = false; // no last wait: the test can tell
++            };
++            left = 0;
++            cut = 0;
++            tables = 0;
++            var marks: [8]usize = @splat(0);
++            var sent: usize = 0;
++            var waited: usize = 0;
++            for (bad) |c| {
++                if (c.begin == .layer) {
++                    cut += 1;
++                    left += @intFromBool(sent > waited);
++                }
++                waited = @max(waited, if (c.join) sent else if (c.wait > 0) marks[c.wait - 1] else waited);
++                if (c.side) {
++                    tables += @intFromBool(std.mem.startsWith(u8, c.name, "glue.engram_"));
++                    sent += 1;
++                    marks[c.mark - 1] = sent;
++                }
++            }
++            try testing.expectEqual(enc.len - 1, cut);
++            try testing.expectEqual(4 * cse.rows.len, tables);
++            try testing.expectEqual(right, left == 0);
++        }
++    };
++}
++
++test "TF_DSV41_PF_GROUP_SIDE_ENGRAM: the host reads the members' tables in their order, two exchanges a member and layer go out; a shared copy is told" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    for (cases) |cse| for ([_]bool{ false, true }) |split| {
++        const cs = try group.emitGroup(a, &cfg, &w, engramHalves(0, split, true), false, &enc, cse.rows, cse.start);
++        const off = try group.emitGroup(a, &cfg, &w, engramHalves(0, split, false), false, &enc, cse.rows, cse.start);
++        try testing.expectEqual(off.len, cs.len);
++        var tables: usize = 0;
++        var gathers: usize = 0;
++        for (cs) |c| {
++            if (std.mem.eql(u8, c.name, "glue.engram_rows")) {
++                try testing.expect(c.side);
++                // layer 1's members, then layer 14's
++                try testing.expectEqual(tables % cse.rows.len, c.member);
++                try testing.expectEqual(@as(i64, if (tables < cse.rows.len) 1 else 14), c.args[1].arg.i);
++                tables += 1;
++            }
++            if (std.mem.eql(u8, c.name, "glue.engram_wkv_gather")) {
++                try testing.expect(c.side);
++                gathers += 1;
++            }
++        }
++        try testing.expectEqual(2 * cse.rows.len, tables);
++        try testing.expectEqual(2 * cse.rows.len, gathers);
++        for (off) |c| if (std.mem.startsWith(u8, c.name, "glue.engram_")) try testing.expect(!c.side);
++        const before = try hidden(a, off);
++        const now = try hidden(a, cs);
++        try testing.expectEqual(before[0] + 4 * cse.rows.len, now[0]);
++        // each Engram layer's first table is bare, as every layer's first exchange; four equal members hide all their others
++        const full = cse.rows.len == 4 and cse.rows[3] == cse.rows[0];
++        errdefer std.debug.print("{d} members, split {}: {d} of {d} bare, {d} before\n", .{ cse.rows.len, split, now[1], now[0], before[1] });
++        if (full) try testing.expect(now[1] <= before[1] + 2);
++        // both ranks in the same order
++        const other = try group.emitGroup(a, &cfg, &w, engramHalves(1, split, true), false, &enc, cse.rows, cse.start);
++        try testing.expectEqual(cs.len, other.len);
++        for (cs, other) |x, y| {
++            try testing.expectEqualStrings(x.name, y.name);
++            try testing.expectEqual([4]u8{ x.member, @intFromBool(x.side), @intCast(x.mark), @intCast(x.wait) }, [4]u8{ y.member, @intFromBool(y.side), @intCast(y.mark), @intCast(y.wait) });
++        }
++        if (full) for ([_][2][]const u8{ .{ "L.k4~x1~engram.rows", "L.engram.rows" }, .{ "L.k4~x1~engram.kv", "L.engram.kv" } }) |x| {
++            const bad = try a.dupe(calls.Call, cs);
++            var n: usize = 0;
++            for (bad) |*c| n += try rename(a, c, x[0], x[1]);
++            try testing.expect(n > 0 and (try @import("branches.zig").shared(a, bad)).len > 0);
++        };
++    };
++}
++
+ /// The program's exchanges and how many of them no kernel runs beside; fails on any buffer both streams touch at once.
+ fn hidden(a: std.mem.Allocator, cs: []const calls.Call) ![2]usize {
+     for (try @import("branches.zig").shared(a, cs)) |r| {
+diff --git a/zig/src/families/deepseek_v41/rank_shared.zig b/zig/src/families/deepseek_v41/rank_shared.zig
+index 294907053e..a7c5fe0f7a 100644
+--- a/zig/src/families/deepseek_v41/rank_shared.zig
++++ b/zig/src/families/deepseek_v41/rank_shared.zig
+@@ -13,6 +13,7 @@ pub const names = [_]Name{
+     .{ .name = "TF_DSV41_SESSION_DISK_THREAD" },
+     .{ .name = "TF_DSV41_PF_GROUP" },
+     .{ .name = "TF_DSV41_PF_GROUP_SIDE" },
++    .{ .name = "TF_DSV41_PF_GROUP_SIDE_ENGRAM" },
+     .{ .name = "TF_DSV41_MHC_PF_SPLIT" },
+     .{ .name = "TF_DSV41_MHC_PF_FUSED" },
+     .{ .name = "TF_DSV41_PF_ATTN_OWN" },
+@@ -69,6 +70,7 @@ const wanted = [_]struct { [:0]const u8, []const u8 }{
+     .{ "TF_DSV41_SESSION_DISK_THREAD", "1" },
+     .{ "TF_DSV41_PF_GROUP", "4" },
+     .{ "TF_DSV41_PF_GROUP_SIDE", "1" },
++    .{ "TF_DSV41_PF_GROUP_SIDE_ENGRAM", "1" },
+     .{ "TF_DSV41_MHC_PF_SPLIT", "1" },
+     .{ "TF_DSV41_MHC_PF_FUSED", "1" },
+     .{ "TF_DSV41_PF_ATTN_OWN", "1" },
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 9129b9f32b..e5c455ebd8 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -150,6 +150,11 @@ pub fn pfGroupSide(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_PF_GROUP_SIDE", get("TF_DSV41_PF_GROUP_SIDE"), false);
+ }
+ 
++/// TF_DSV41_PF_GROUP_SIDE_ENGRAM (under TF_DSV41_PF_GROUP_SIDE): the Engram layers' exchanges too (block.Options.pf_group_side_engram).
++pub fn pfGroupSideEngram(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_PF_GROUP_SIDE_ENGRAM", get("TF_DSV41_PF_GROUP_SIDE_ENGRAM"), false);
++}
++
+ /// TF_DSV41_STREAM_RB (unset / 0 off, 1, 2 or 4): the stream top-k's twin: 1 `_stream_pf`, 2 / 4 `_stream_rb<N>`.
+ pub fn streamRb(get: Get) !i64 {
+     return @import("sys").environment.value(i64, "TF_DSV41_STREAM_RB", get("TF_DSV41_STREAM_RB"), 0);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index dd00bc5f35..79ac88a642 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -184,6 +184,11 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+         std.log.scoped(.dsv41).err("TF_DSV41_PF_GROUP_SIDE=1 needs TF_DSV41_PF_GROUP=2..4, TF_DSV41_BRANCHES=1 (its side stream) and two ranks", .{});
+         return error.BadKnob;
+     }
++    f.opts.pf_group_side_engram = try pk.pfGroupSideEngram(&env);
++    if (f.opts.pf_group_side_engram and !f.opts.pf_group_side) {
++        std.log.scoped(.dsv41).err("TF_DSV41_PF_GROUP_SIDE_ENGRAM=1 needs TF_DSV41_PF_GROUP_SIDE=1", .{});
++        return error.BadKnob;
++    }
+     f.opts.gm_gu2 = try gmGu2(&env);
+     f.opts.mhc_site_rows = try mhcSiteRows(&env);
+     f.opts.mhc_pf_fused = try mhcPfFused(&env);
+@@ -269,6 +274,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     if (f.opts.pf_tbo) log.info("prefill tbo: encoder segments two at a time on two streams, x3gm on at most {d} SMs (0: all){s}", .{ dk.exl3.gm_sms_cap, if (f.opts.pf_overlap > 0) "; TF_DSV41_PF_OVERLAP is off under it" else "" });
+     if (pf.state(f).group > 0) log.info("prefill groups: a prompt read alone runs up to {d} segments of {d} rows together, the routed experts once a layer for all ({s} inputs)", .{ pf.state(f).group, f.opts.prefill_rows, if (pf.state(f).group_fp8) "8-bit" else "16-bit" });
+     if (f.opts.pf_group_side) log.info("prefill groups: the exchanges on the side stream, each behind another segment's work", .{});
++    if (f.opts.pf_group_side_engram) log.info("prefill groups: Engram's exchanges on the side stream too, each segment's table rows staged apart", .{});
+     if (f.opts.pf_overlap > 0) log.info("prefill overlap: a segment's exchanges in {d} row pieces on the side stream{s}", .{ f.opts.pf_overlap, if (f.opts.pf_overlap_site) ", every piece; the next mixing site in the same pieces, each after its own" else "" });
+     log.info("serve knobs: pf_dense {s}, prefill rows {d}{s}, index budget {d} MiB, R1 {s}, prefetch ahead {s}, x3gm v2 {t}, prefill {t}, mhc pfdec {d}", .{ if (f.opts.pfd != null) "fused" else "off", if (big) pf4k_rows else @as(u32, @intCast(f.opts.prefill_rows)), if (big) " (4K: one x3gm block a segment, in the prefill's own workspace)" else "", f.opts.index_budget >> 20, if (f.opts.r1) "on" else "off", if (pf.state(f).late) "on, behind the launches" else if (pf.state(f).ahead) "on" else "off", f.opts.gm_v2, pf.state(f).mode, f.opts.mhc_pf_rows });
+ }
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 85f49b3742..797024bb45 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -98,6 +98,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_MHC_SITE_ROWS", .scope = .dsv41, .kind = .u64, .min = 256, .max = 4096, .step = 16, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 256..4096, a multiple of 16 (default 0)" },
+             .{ .name = "TF_DSV41_PF_GROUP", .scope = .dsv41, .kind = .u32, .min = 2, .max = 4, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 2..4 (default 0)" },
+             .{ .name = "TF_DSV41_PF_GROUP_SIDE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++            .{ .name = "TF_DSV41_PF_GROUP_SIDE_ENGRAM", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_PF_TBO_GM_SMS", .scope = .dsv41, .kind = .u32, .min = 8, .max = 48, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 8..48 (default 0)" },
+             .{ .name = "TF_DSV41_STREAM_RB", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 4 }, .trim = " ", .forms = "a whole count 0 / 1 / 2 / 4 (default 0)" },
+             .{ .name = "TF_DSV41_MHC_PFDEC", .scope = .dsv41, .kind = .u64, .max = 64, .trim = " \t", .forms = "a whole count 0..64 (default 0)" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index db92fc1c26..69488bec04 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -98,6 +98,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_PF_TBO", "1" },
+         .{ "TF_DSV41_PF_GROUP", "4" },
+         .{ "TF_DSV41_PF_GROUP_SIDE", "1" },
++        .{ "TF_DSV41_PF_GROUP_SIDE_ENGRAM", "1" },
+         .{ "TF_DSV41_LAYER_TURNS", "250" },
+         .{ "TF_DSV41_DEBT_BOUND", "1" },
+         .{ "TF_DSV41_ENDING_FIRST", "1" },

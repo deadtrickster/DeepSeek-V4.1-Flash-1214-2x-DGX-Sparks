@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:18:50 +0000
+Subject: [PATCH] dsv41 0215: TF_DSV41_DSPARK_WIDE_UPTO, a round of one or two
+ replies always drafts the whole block
+
+How wide to draft (3 or 5) was priced from running averages of the chances. The average hides the rounds whose first guesses
+are all near certain, and positions 4 and 5 are only learned when five are drafted, so five was drafted in 1 to 3 % of the
+rounds (MEASURED, two Sparks). 1 or 2: a round in which at most that many replies draft takes five. 3 is refused: the boot
+measurement never times five guesses at three replies. Default 0: priced as before. Only guesses change; which words pass is
+the check's decision, as before.
+
+NOT SERVED: MEASURED -0.1 % with two replies and not shown with one. Kept because the switch and its tests are here.
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ .../families/deepseek_v41/draft/calib_env.zig |  1 +
+ .../deepseek_v41/draft/calib_env_test.zig     |  3 ++
+ .../deepseek_v41/draft/cost_table_test.zig    | 39 +++++++++++++++++++
+ zig/src/families/deepseek_v41/draft/depth.zig |  9 +++++
+ .../deepseek_v41/env_validate_test.zig        |  7 +++-
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 8 files changed, 61 insertions(+), 1 deletion(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index d39fdcceed..b6d48e43d9 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -400,6 +400,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_DRAFT_TEMP_SCALE` | tool, test | other |
+ | `TF_DSV41_DRAFT_TIMED` | tool, test | other |
+ | `TF_DSV41_DSPARK_BLOCK` | tool, test | other |
++| `TF_DSV41_DSPARK_WIDE_UPTO` | tool, test | other |
+ | `TF_DSV41_ENGRAM_AIO` | tool, test | other |
+ | `TF_DSV41_ENGRAM_CACHE` | tool, test | other |
+ | `TF_DSV41_ENGRAM_CPU` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 2fef4fd12f..b54b826d41 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -655,6 +655,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
++| `TF_DSV41_DSPARK_WIDE_UPTO` | 0 to 2 (default 0): a round in which at most this many replies draft takes the whole block (5) instead of the width the running averages price; only guesses change, never which words the check allows. Three is refused: the boot measurement has no price for five guesses at three replies |
+ | `TF_DSV41_X3LD_EPI_PD_GU` | 1 or 2 (default 1): tiles the gate/up half of the fused expert kernel reads ahead; the same bits |
+ | `TF_DSV41_X3LD_EPI_GU_WIDE` | 0 or 1 (default 0). 1: the gate/up half loads and stores four columns an access and counts its arrivals with one atomic; the same bits |
+ | `TF_DSV41_X3LD_EPI_GU_FILL` | 0, 1, 2 or 4 column blocks (default 0): the gate/up launch's blocks without an expert fetch the start of the down half's weights into L2; the same bits. Above 0 it needs `TF_DSV41_X3LD_EPI_GU_WIDE=1` and `TF_DSV41_X3LD_EPI_PD_GU=2`; without them the start is refused |
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index f6dae87cac..71b2af7fdd 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -245,6 +245,7 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
+     s.w2_on = try @import("sys").environment.value(bool, "TF_DSV41_DSPARK_W2", get("TF_DSV41_DSPARK_W2"), true);
+     s.w1_on = try @import("sys").environment.value(bool, "TF_DSV41_DSPARK_W1", get("TF_DSV41_DSPARK_W1"), false);
+     s.force_w = try @import("sys").environment.value(u32, "TF_DSV41_DSPARK_FORCE_W", get("TF_DSV41_DSPARK_FORCE_W"), 0);
++    s.wide_upto = try @import("sys").environment.value(u32, "TF_DSV41_DSPARK_WIDE_UPTO", get("TF_DSV41_DSPARK_WIDE_UPTO"), 0);
+     s.emit_j = try @import("sys").environment.value(u32, "TF_DSV41_DSPARK_EMIT_J", get("TF_DSV41_DSPARK_EMIT_J"), 0);
+     s.ds_compact = try @import("sys").environment.value(bool, "TF_DSV41_DS_COMPACT", get("TF_DSV41_DS_COMPACT"), true);
+     return s;
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env_test.zig b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+index 7ca1a2ab94..7ae88b0ac4 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env_test.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+@@ -130,6 +130,9 @@ test "the depth's knobs read as Python's" {
+     Env.pairs = &.{ .{ "TF_DSV41_DEPTH", "static" }, .{ "TF_DSV41_DRAFT_SKIP", "off" }, .{ "TF_DSV41_DEPTH_JOINT", "2" }, .{ "TF_DSV41_DEPTH_FAIR", "1.5" }, .{ "TF_DSV41_GRAPH_ROWS_MAX", "32" } };
+     const s = try calib_env.depthSettings(&Env.get);
+     try std.testing.expect(s.mode == .static and s.cap == 3 and !s.skip and s.joint == 2 and s.fair == 1.5 and s.max_rows == 32);
++    try std.testing.expect(d.wide_upto == 0 and s.wide_upto == 0);
++    Env.pairs = &.{.{ "TF_DSV41_DSPARK_WIDE_UPTO", "2" }};
++    try std.testing.expectEqual(@as(u32, 2), (try calib_env.depthSettings(&Env.get)).wide_upto);
+     Env.pairs = &.{.{ "TF_DSV41_DRAFT_DEPTH", "16" }};
+     try std.testing.expectError(error.InvalidEnvironment, calib_env.depthSettings(&Env.get));
+     Env.pairs = &.{.{ "TF_DSV41_DEPTH_JOINT", "3" }};
+diff --git a/zig/src/families/deepseek_v41/draft/cost_table_test.zig b/zig/src/families/deepseek_v41/draft/cost_table_test.zig
+index 546bc2c303..f7381efcdf 100644
+--- a/zig/src/families/deepseek_v41/draft/cost_table_test.zig
++++ b/zig/src/families/deepseek_v41/draft/cost_table_test.zig
+@@ -290,3 +290,42 @@ test "a stored table whose pass is implausible against its rows is never read ba
+     try t_.expectEqual(calib_env.Source.measure, got.source); // measured again, not the stored 105 ms
+     try t_.expectError(error.ImplausibleCosts, calib_env.load(gpa, io, .{ .mode = "cached", .file = path }, want, 64));
+ }
++
++/// Two Sparks, 2026-12-23, rank 0, MEASURED: check pass 1-8 rows and the draft pass by width; one and two replies.
++fn sparkTable(verify: *[8]f64) costs_mod.Costs {
++    verify.* = .{ 22.73, 27.48, 29.69, 33.76, 36.88, 39.07, 40.95, 44.14 };
++    var c: costs_mod.Costs = .{ .verify = verify, .draft = 3.147, .slot = 4.68 };
++    c.draft_by_w[3] = .{ 3.147, 3.784, 4.499, 4.873 };
++    c.draft_by_w[5] = .{ 3.599, 4.723, 0.0, 0.0 };
++    return c;
++}
++
++/// The width of the round after `rounds`, each the chances a slot's drafts had, with `n` replies alike.
++fn widthAfter(set: depth.Settings, n: usize, rounds: []const []const f64) !u32 {
++    var v: [8]f64 = undefined;
++    var d = try depth.Depth.init(gpa, sparkTable(&v), 5, set);
++    defer d.deinit();
++    const ids = [_]u32{ 0, 1, 2, 3 };
++    for (rounds) |q| for (ids[0..n]) |sl| {
++        _ = try d.choose(sl, q, q.len, n == 1, 7);
++    };
++    return d.chooseDraftWidth(ids[0..n], &[_]bool{ true, true, true, true }, 3, 5, 3);
++}
++
++test "TF_DSV41_DSPARK_WIDE_UPTO: that many replies always draft the whole block, more are priced as before" {
++    // Every other round is near certain. There five beat three: 1 + .99 + .98 + .97 + .96 + .95 = 5.85 tokens for 39.07 + 3.60 ms
++    // against 3.94 for 33.76 + 3.15, 0.137 a ms against 0.107. The averages the price uses do not show it.
++    const sure = [_]f64{ 0.99, 0.99, 0.99 };
++    const unsure = [_]f64{ 0.40, 0.35, 0.30 };
++    const mixed = [_][]const f64{ &sure, &unsure, &sure, &unsure, &sure, &unsure };
++    const today: depth.Settings = .{ .joint = 2, .narrow_width = 3, .w2_on = false };
++    for (1..5) |n| try t_.expectEqual(@as(u32, 3), try widthAfter(today, n, &mixed));
++    for (1..3) |upto| { // three replies have no price for five guesses, the setting refuses 3
++        var set = today;
++        set.wide_upto = @intCast(upto);
++        for (1..5) |n| try t_.expectEqual(@as(u32, if (n <= upto) 5 else 3), try widthAfter(set, n, &mixed));
++        for (1..5) |n| try t_.expectEqual(@as(u32, if (n <= upto) 5 else 3), try widthAfter(set, n, &.{})); // the first round
++        set.force_w = 3; // the test switch still rules
++        try t_.expectEqual(@as(u32, 3), try widthAfter(set, 1, &mixed));
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 31b518f40e..054cb73b1b 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -30,6 +30,7 @@ pub const Settings = struct {
+     w2_on: bool = true, // TF_DSV41_DSPARK_W2: include W=2 (FULL2) in S>=2 portfolio
+     w1_on: bool = false, // TF_DSV41_DSPARK_W1: include W=1 (FULL1) challenger in S>=3 portfolio
+     force_w: u32 = 0, // TF_DSV41_DSPARK_FORCE_W: force explicit width W (1..block) for controlled ablations
++    wide_upto: u32 = 0, // TF_DSV41_DSPARK_WIDE_UPTO: a round in which at most this many replies draft takes the whole block (0: priced)
+     emit_j: u32 = 0, // TF_DSV41_DSPARK_EMIT_J: decoupled FULL emission depth J (0 => J==W, else min(J,W))
+     ds_compact: bool = true, // TF_DSV41_DS_COMPACT: post-final-attention W=3->J=2 compaction at S>=3
+ };
+@@ -326,6 +327,14 @@ pub const Depth = struct {
+             d.last_round_width = wide;
+             return wide;
+         }
++        // The price below comes from averages of the chances; they hide the rounds whose first guesses are all near
++        // certain, where the wide pass pays most. With few replies it pays on the whole, so it is not priced at all.
++        if (S <= d.set.wide_upto and S <= max_wide_group and S * wide <= 16) {
++            d.last_round_width = wide;
++            if (wide < d.diag_w_picks.len) d.diag_w_picks[wide] += 1;
++            d.diag_wide_picks += 1;
++            return wide;
++        }
+         var cands_buf: [6]u32 = undefined;
+         var nc: usize = 0;
+         if (d.set.w1_on and S >= 3 and 1 <= wide and S * 1 <= 16) {
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 174cc6e6f3..79f9c09116 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 136, 80, 45, 60 }, counts);
++    try t.expectEqual([4]usize{ 136, 81, 45, 60 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -244,3 +244,8 @@ test "DeepSeek strict env: gate/up's fill takes only the sizes the byte test ran
+     for ([_][]const u8{ "0", "1", "2", "4" }) |v| try check("TF_DSV41_X3LD_EPI_GU_FILL", v, true);
+     for ([_][]const u8{ "3", "5", "8", "-1" }) |v| try check("TF_DSV41_X3LD_EPI_GU_FILL", v, false);
+ }
++
++test "DeepSeek strict env: the whole draft block for at most two replies, the shapes the boot measurement prices" {
++    for ([_][]const u8{ "0", "1", "2" }) |v| try check("TF_DSV41_DSPARK_WIDE_UPTO", v, true);
++    for ([_][]const u8{ "3", "4", "-1", "all" }) |v| try check("TF_DSV41_DSPARK_WIDE_UPTO", v, false);
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 56cc7e5927..6a3b6db7a6 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -56,6 +56,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DSPARK_W2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (include W=2 FULL2 in S>=2 DSpark width portfolio; default 1)" },
+     .{ .name = "TF_DSV41_DSPARK_W1", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (include W=1 FULL1 challenger in S>=3 DSpark width portfolio; default 0)" },
+     .{ .name = "TF_DSV41_DSPARK_FORCE_W", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0 (auto) or forced DSpark width 1..5 for controlled ablations" },
++    .{ .name = "TF_DSV41_DSPARK_WIDE_UPTO", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .forms = "0 (width priced each round), 1 or 2: a round in which at most this many replies draft takes the whole DSpark block" },
+     .{ .name = "TF_DSV41_DSPARK_EMIT_J", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0 (J==W) or decoupled FULL Markov emission depth 1..W" },
+     .{ .name = "TF_DSV41_PF_DENSE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_MOE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

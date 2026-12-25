@@ -1,0 +1,561 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:45:50 +0000
+Subject: [PATCH] dsv41 0202: TF_TP_ROCE_TRACE records the times of every RoCE
+ exchange
+
+The proxy thread writes one 48-byte record an exchange (doorbell, post, the peer's arrival, copied out) into a mapped
+file, <file>.r<rank>. Each rank's record is on its own clock: half the difference of the two waits is how late one rank
+was, half their sum the one-way time. Unset: one untaken branch a poll. No kernel changes.
+
+An arrival seen before its own doorbell is kept: the poller, off its core for a whole exchange, can take two doorbells
+in one pass while the peer's flag of the next one is already there. The first of the two has no true time and is
+recorded as 0. Test: two doorbells in one pass.
+
+Keep the file in /dev/shm: on a disk the page writes stalled the link's thread for up to 29 ms.
+---
+ docs/environment-names.md        |   1 +
+ zig/build/tp.zig                 |   4 +
+ zig/src/fabric/tp/config.zig     |   3 +
+ zig/src/fabric/tp/roce.zig       |  28 +++-
+ zig/src/fabric/tp/roce_test.zig  |  55 ++++++-
+ zig/src/fabric/tp/roce_trace.zig | 250 +++++++++++++++++++++++++++++++
+ zig/src/fabric/tp/tp.zig         |   6 +-
+ 7 files changed, 344 insertions(+), 3 deletions(-)
+ create mode 100644 zig/src/fabric/tp/roce_trace.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 97d6966d56..779c50b9fa 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -1048,6 +1048,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_TP_ROCE_RELAY_MAX_KB` | release, tool, test | other |
+ | `TF_TP_ROCE_STAGGER_NS` | release, tool, test | other |
+ | `TF_TP_ROCE_TC` | release, tool, test | other |
++| `TF_TP_ROCE_TRACE` | release, tool, test | other |
+ | `TF_TP_ROCE_WIRE` | release, tool, test | other |
+ | `TF_TP_STATS` | release, tool, test | logs |
+ | `TF_TP_TRACE` | release, tool, test | logs |
+diff --git a/zig/build/tp.zig b/zig/build/tp.zig
+index bec81b0836..8dacf36b42 100644
+--- a/zig/build/tp.zig
++++ b/zig/build/tp.zig
+@@ -129,6 +129,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
+     const mail_run = b.addRunArtifact(b.addTest(.{ .root_module = mail }));
+     b.step("test-tp-mailbox-host", "Mailbox layout, rank-order sums and flag/epoch protocol for 2 to 8 CPU ranks").dependOn(&mail_run.step);
+     if (host.result.os.tag != .linux) tp_step.dependOn(&mail_run.step);
++    if (host.result.os.tag == .linux) {
++        const trace = b.addRunArtifact(b.addTest(.{ .root_module = test_module, .filters = &.{"trace"} }));
++        b.step("test-roce-trace-host", "The RoCE proxy's exchange recorder: early and late peers, two ranks over shared memory").dependOn(&trace.step);
++    }
+     const multi_root = module(b, host, .debug, runtime(b, host, .debug));
+     multi_root.root_source_file = b.path("zig/src/fabric/tp/roce_multi_host.zig");
+     const multi = b.addRunArtifact(b.addTest(.{ .root_module = multi_root }));
+diff --git a/zig/src/fabric/tp/config.zig b/zig/src/fabric/tp/config.zig
+index e3bbbab971..a630a0ffbb 100644
+--- a/zig/src/fabric/tp/config.zig
++++ b/zig/src/fabric/tp/config.zig
+@@ -74,6 +74,8 @@ pub const Config = struct {
+     roce_fast: u32 = 0,
+     /// TF_TP_ROCE_BLOCKS: the largest RoCE grid, a power of two 1..16; launch shape only, the bytes are the same.
+     roce_blocks: u32 = 16,
++    /// TF_TP_ROCE_TRACE=<file>: the proxy records every exchange's times in <file>.r<rank> (roce_trace.zig).
++    roce_trace: ?[]const u8 = null,
+     /// Pin the proxy thread (it busy-spins one core between exchanges).
+     roce_cpu: ?u32 = null,
+     /// `shm` runs the RoCE protocol on one host without RDMA (tests); `verbs` is the real wire.
+@@ -161,6 +163,7 @@ pub const Config = struct {
+             log.warn("TF_TP_ROCE_BLOCKS={d}: expected a power of two", .{c.roce_blocks});
+             return error.BadSetting;
+         }
++        c.roce_trace = get("TF_TP_ROCE_TRACE");
+         if (get("TF_TP_ROCE_CPU")) |_| c.roce_cpu = try int(u32, get, "TF_TP_ROCE_CPU", 0, 0, 4095);
+         if (get("TF_TP_ROCE_WIRE")) |w| c.roce_wire = std.meta.stringToEnum(@TypeOf(c.roce_wire), w) orelse {
+             log.warn("TF_TP_ROCE_WIRE={s}: expected verbs or shm", .{w});
+diff --git a/zig/src/fabric/tp/roce.zig b/zig/src/fabric/tp/roce.zig
+index b7866a95ca..3554f6c07c 100644
+--- a/zig/src/fabric/tp/roce.zig
++++ b/zig/src/fabric/tp/roce.zig
+@@ -9,6 +9,7 @@ const rv = @import("roce_verbs.zig");
+ const shm = @import("roce_shm.zig");
+ const guard = @import("roce_guard.zig");
+ const HostRegister = @import("mailbox.zig").HostRegister;
++const Trace = @import("roce_trace.zig").Trace;
+ const posix = std.posix;
+ const DevicePtr = collective.DevicePtr;
+ const DType = collective.DType;
+@@ -75,6 +76,8 @@ pub const Options = struct {
+     fast: u32 = 0,
+     /// TF_TP_ROCE_BLOCKS: the largest grid (config.roce_blocks)
+     blocks: u32 = 16,
++    /// TF_TP_ROCE_TRACE: the proxy records every exchange's times here (roce_trace.zig; null: no clock is read)
++    trace: ?Trace = null,
+     /// The shm wire's stripes, as HCAs: its posts take the verbs wire's split and bounds.
+     shm_stripes: u32 = 1,
+     /// Tests: sees every shm post's stripes before the copy.
+@@ -134,6 +137,8 @@ pub const Roce = struct {
+     running: std.atomic.Value(bool) = .init(false),
+     proxy_alive: std.atomic.Value(bool) = .init(false),
+     last_seq: u32 = 0,
++    /// TF_TP_ROCE_TRACE: the proxy thread's alone once it runs
++    trace: ?Trace = null,
+     err_buf: [160]u8 = undefined,
+     err_len: usize = 0,
+     // host emulation of the kernel's side (tests)
+@@ -152,7 +157,7 @@ pub const Roce = struct {
+         const len = regionBytes(slot);
+         const r = try std.heap.page_allocator.create(Roce);
+         errdefer std.heap.page_allocator.destroy(r);
+-        r.* = .{ .me = b.rank, .slot_bytes = slot, .timeout_ns = o.timeout_ns, .fast = o.fast, .max_grid = o.blocks, .region = undefined, .mapping = undefined, .wire = undefined, .cpu = o.cpu };
++        r.* = .{ .me = b.rank, .slot_bytes = slot, .timeout_ns = o.timeout_ns, .fast = o.fast, .max_grid = o.blocks, .region = undefined, .mapping = undefined, .wire = undefined, .cpu = o.cpu, .trace = o.trace };
+         // 1. the regions and the wire, each rank alone; every rank learns whether all did
+         const ok = r.openWire(b, o, len) catch |e| blk: {
+             log.warn("[tensorfold] tp roce: rank {d} setup failed: {t}", .{ b.rank, e });
+@@ -280,6 +285,8 @@ pub const Roce = struct {
+         r.word(w_abort).store(1, .release);
+         r.running.store(false, .release);
+         if (r.thread) |t| t.join();
++        if (r.trace) |*t| t.deinit();
++        r.trace = null;
+         const quiet = r.quiesce();
+         if (was_failed or !quiet) {
+             const why = if (was_failed) "failed" else "did not quiesce";
+@@ -360,12 +367,16 @@ pub const Roce = struct {
+     fn proxyLoop(r: *Roce) void {
+         defer r.proxy_alive.store(false, .release);
+         if (r.cpu) |cpu| pin(cpu);
++        const flags = r.flagWords();
++        // the last op's words, whichever way the loop ends: a stop, an abort or a failure
++        defer if (r.trace) |*t| t.poll(&flags, r.word(w_completed).load(.acquire), sock.nowNs);
+         var idle: u64 = 0;
+         while (r.running.load(.acquire)) {
+             if (r.aborted.load(.acquire) or r.word(w_abort).load(.acquire) != 0) {
+                 r.halt();
+                 return;
+             }
++            if (r.trace) |*t| t.poll(&flags, r.word(w_completed).load(.acquire), sock.nowNs);
+             const seq = r.word(w_seq).load(.acquire);
+             if (seq == r.last_seq) {
+                 idle += 1;
+@@ -374,6 +385,10 @@ pub const Roce = struct {
+                 continue;
+             }
+             idle = 0;
++            const door: u64 = if (r.trace != null) sock.nowNs() else 0;
++            // this doorbell means the op before is copied out, so its flags are here; the peer cannot write that slot
++            // again until the post below: the last sure look at them, however long this thread was off its core
++            if (r.trace) |*t| t.poll(&flags, r.word(w_completed).load(.acquire), sock.nowNs);
+             var pending = seq -% r.last_seq;
+             if (pending > 2) return r.fail("doorbell skipped {d} ops (posted {d}, now {d})", .{ pending, r.last_seq, seq });
+             var s = r.last_seq +% 1;
+@@ -385,11 +400,21 @@ pub const Roce = struct {
+                 if (padded == 0 or padded % 16 != 0 or padded > r.slot_bytes) return r.fail("op {d} of {d} bytes", .{ s, padded });
+                 r.wire.post(s & 1, s, padded) catch |e| return r.fail("post of op {d}: {t}", .{ s, e });
+                 r.last_seq = s;
++                if (r.trace) |*t| t.begin(s, padded, guard.activeHcas(r.wire.hcas(), padded), if (s == seq) door else 0, sock.nowNs());
+             }
+             r.wire.reap() catch |e| return r.fail("completion: {t}", .{e});
+         }
+     }
+ 
++    /// The flag words the peer's HCAs write, [slot][HCA] (TF_TP_ROCE_TRACE reads them beside the kernel).
++    fn flagWords(r: *const Roce) [2][2]*const std.atomic.Value(u32) {
++        var out: [2][2]*const std.atomic.Value(u32) = undefined;
++        for (&out, 0..) |*slot, s| for (slot, 0..) |*w, h| {
++            w.* = @ptrCast(@alignCast(r.region[flag_off + (2 * s + h) * flag_stride ..].ptr));
++        };
++        return out;
++    }
++
+     pub fn fits(r: *const Roce, n: usize) bool {
+         return n <= r.slot_bytes;
+     }
+@@ -527,6 +552,7 @@ pub const Roce = struct {
+         }
+         @memcpy(out[(1 - r.me) * n + off ..][0..theirs], r.region[send_off + 2 * r.slot_bytes + slot * r.slot_bytes ..][0..theirs]);
+         r.host_epoch = seq;
++        r.word(w_completed).store(seq, .release); // tp_roce's last write of an op
+     }
+ };
+ 
+diff --git a/zig/src/fabric/tp/roce_test.zig b/zig/src/fabric/tp/roce_test.zig
+index ec6bc4d65e..bb6e74dcbd 100644
+--- a/zig/src/fabric/tp/roce_test.zig
++++ b/zig/src/fabric/tp/roce_test.zig
+@@ -8,6 +8,7 @@ const bootstrap = @import("bootstrap.zig");
+ const sock = @import("sock.zig");
+ const reference = @import("reference.zig");
+ const Bootstrap = bootstrap.Bootstrap;
++const Trace = @import("roce_trace.zig").Trace;
+ 
+ const Run = struct {
+     port: u16,
+@@ -29,6 +30,9 @@ const Run = struct {
+     stripes: u32 = 1,
+     /// Each rank's shm posts as the tap saw them: how many, and how many left their slot or the region.
+     taps: [2]Tap = .{ .{}, .{} },
++    /// TF_TP_ROCE_TRACE: both ranks record here, and rank 1 reaches every op this much later
++    trace: ?[]const u8 = null,
++    lag_ns: u64 = 0,
+ };
+ 
+ /// Counts an shm wire's posts and any stripe outside its slot, its flag words or the region.
+@@ -62,7 +66,8 @@ fn body(run: *Run, me: u32, lfd: sock.Fd) ?anyerror {
+     if (run.wire == .verbs) _ = rv.parseSpecs(run.devs[me], @ptrCast(&spec)) catch |e| return e;
+     const mine = &run.taps[me];
+     mine.tap = .{ .ctx = mine, .seen = Tap.seen };
+-    const r = roce.Roce.init(null, &b, "", .{ .wire = run.wire, .hcas = if (run.wire == .verbs) &spec else &.{}, .max_bytes = run.max_bytes, .timeout_ns = run.timeout_ns, .shm_stripes = run.stripes, .tap = &mine.tap }) catch |e| return e;
++    const trace: ?Trace = if (run.trace) |p| Trace.init(p, me, 4096) catch |e| return e else null;
++    const r = roce.Roce.init(null, &b, "", .{ .trace = trace, .wire = run.wire, .hcas = if (run.wire == .verbs) &spec else &.{}, .max_bytes = run.max_bytes, .timeout_ns = run.timeout_ns, .shm_stripes = run.stripes, .tap = &mine.tap }) catch |e| return e;
+     defer r.deinit();
+     var abort_thread: ?std.Thread = null;
+     defer if (abort_thread) |t| t.join();
+@@ -79,6 +84,7 @@ fn body(run: *Run, me: u32, lfd: sock.Fd) ?anyerror {
+             if (run.abort_after_ms) |ms| abort_thread = std.Thread.spawn(.{}, abortLater, .{ r, ms }) catch null;
+         };
+         // sizes from 1 byte to the slot, odd ones included, both slots and wrap-arounds
++        if (me == 1 and run.lag_ns > 0) sock.sleepNs(run.lag_ns);
+         const n = 1 + (k * 7919) % (if (run.chunked) 4 * run.max_bytes else run.max_bytes);
+         reference.fill(in[0..n], .u8, me, k);
+         reference.fill(peer[0..n], .u8, 1 - me, k);
+@@ -137,6 +143,53 @@ test "the shm wire striped as over two HCAs: every post inside its slot and the
+     }
+ }
+ 
++test "the trace over the shm wire: every exchange recorded on both ranks, and the late rank named without comparing clocks" {
++    var dir = std.testing.tmpDir(.{});
++    defer dir.cleanup();
++    var pb: [256]u8 = undefined;
++    const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/trace", .{&dir.sub_path});
++    const lag: u64 = 300 * std.time.ns_per_us;
++    var run: Run = .{ .port = 0, .wire = .shm, .ops = 200, .stripes = 2, .trace = path, .lag_ns = lag };
++    try twoRanks(&run);
++    for (run.errs) |e| if (e) |err| return err;
++    const rt = @import("roce_trace.zig");
++    var files: [2][]align(8) u8 = undefined;
++    for (&files, 0..) |*f, me| {
++        var nb: [300]u8 = undefined;
++        const name = try std.fmt.bufPrint(&nb, "{s}.r{d}", .{ path, me });
++        f.* = try std.Io.Dir.cwd().readFileAllocOptions(std.testing.io, name, std.testing.allocator, .unlimited, .@"8", null);
++    }
++    defer for (files) |f| std.testing.allocator.free(f);
++    // Both ranks share this host's clock, so the truth is at hand: the doorbells themselves say who was late. The
++    // serving ranks have no common clock, and must get the same answer from each rank's own differences.
++    var decided: u32 = 0;
++    for (1..201) |k| {
++        var x: [2]rt.Record = undefined;
++        for (files, &x) |f, *y| {
++            const all: [*]const rt.Record = @ptrCast(@alignCast(f[rt.header_bytes..].ptr));
++            y.* = all[k];
++            try std.testing.expectEqual(@as(u32, @intCast(k)), y.seq);
++            try std.testing.expect(y.bytes >= 16 and y.bytes % 16 == 0);
++            try std.testing.expect(y.arrive != 0);
++            if (y.door == 0) {
++                // no true time: rung before the doorbell of k + 1, which the same pass took (seen before k was posted)
++                try std.testing.expect(k < 200 and all[k + 1].door != 0 and all[k + 1].door <= y.posted);
++            } else try std.testing.expect(y.posted >= y.door);
++        }
++        // a write never arrives before the peer's doorbell, whichever rank was early
++        try std.testing.expect(x[0].arrive >= x[1].door and x[1].arrive >= x[0].door);
++        if (x[0].door == 0 or x[1].door == 0) continue;
++        const one_way = @max(x[0].arrive - x[1].door, x[1].arrive - x[0].door);
++        const truth: i64 = @as(i64, @intCast(x[1].door)) - @as(i64, @intCast(x[0].door));
++        if (@abs(truth) <= one_way) continue; // closer than the wire: either answer is right
++        decided += 1;
++        const lateness = rt.lateness(x[0], x[1]);
++        try std.testing.expect((lateness > 0) == (truth > 0));
++        try std.testing.expect(@abs(lateness - truth) <= one_way);
++    }
++    try std.testing.expect(decided > 0);
++}
++
+ test "chunked gathers over the shm wire: strides up to four slots in slot-sized ops, tails empty on both ranks skipped" {
+     var run: Run = .{ .port = 0, .wire = .shm, .ops = 2000, .chunked = true, .stripes = 2 };
+     try twoRanks(&run);
+diff --git a/zig/src/fabric/tp/roce_trace.zig b/zig/src/fabric/tp/roce_trace.zig
+new file mode 100644
+index 0000000000..4883fb77dc
+--- /dev/null
++++ b/zig/src/fabric/tp/roce_trace.zig
+@@ -0,0 +1,250 @@
++//! TF_TP_ROCE_TRACE=<file>: the RoCE proxy's flight recorder, one record an exchange, in a file mapped by both the
++//! process and the kernel, so a crash keeps the last exchanges. The proxy alone writes it; no kernel changes. Name a
++//! file in memory (/dev/shm/...): a disk's file system can stall the proxy when it takes back a written page.
++const std = @import("std");
++const log = @import("log.zig");
++const sock = @import("sock.zig");
++const linux = std.os.linux;
++
++pub const magic: u64 = 0x31_45_43_41_52_54_46_54; // "TFTRACE1"
++pub const header_bytes = 4096;
++/// 2^20 exchanges: about three hours of one reply at 95 exchanges a round, 48 MiB.
++pub const default_records: u32 = 1 << 20;
++
++/// All times are this rank's CLOCK_MONOTONIC ns; 0: not seen. The ranks' clocks are never compared: for one exchange,
++/// (r0.arrive - r0.door) + (r1.arrive - r1.door) is twice the one-way time, and half their difference is who was late.
++pub const Record = extern struct {
++    seq: u32 = 0,
++    bytes: u32 = 0,
++    /// the proxy saw the kernel's doorbell: this rank's shard is staged
++    door: u64 = 0,
++    /// the write was handed to the HCA
++    posted: u64 = 0,
++    /// the peer's flag of every HCA it uses arrived in this rank's memory
++    arrive: u64 = 0,
++    /// the kernel's completed word: the shard is copied out
++    done: u64 = 0,
++    reserved: u64 = 0,
++};
++
++/// How much later rank 1's shard was staged than rank 0's (ns; negative: rank 0 was the late one), each rank's record
++/// on its own clock. Off by half the difference of the two directions' one-way times.
++pub fn lateness(r0: Record, r1: Record) i64 {
++    const a0: i64 = @bitCast(r0.arrive -% r0.door);
++    const a1: i64 = @bitCast(r1.arrive -% r1.door);
++    return @divTrunc(a0 - a1, 2);
++}
++
++/// The mean one-way time of an exchange, doorbell to flag (ns), from each rank's own clock.
++pub fn oneWay(r0: Record, r1: Record) i64 {
++    const a0: i64 = @bitCast(r0.arrive -% r0.door);
++    const a1: i64 = @bitCast(r1.arrive -% r1.door);
++    return @divTrunc(a0 + a1, 2);
++}
++
++pub const Header = extern struct {
++    magic: u64 = magic,
++    rank: u32,
++    record_bytes: u32 = @sizeOf(Record),
++    capacity: u32,
++    /// the last sequence recorded (the ring's head: record seq % capacity)
++    last_seq: u32 = 0,
++    /// CLOCK_REALTIME minus CLOCK_MONOTONIC at open, to place the file against a log
++    epoch_ns: i64 = 0,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(Record) == 48);
++    std.debug.assert(@sizeOf(Header) == 32);
++}
++
++pub const max_hcas = 2;
++
++pub const Trace = struct {
++    map: []align(std.heap.page_size_min) u8,
++    capacity: u32,
++    /// each flag word (slot, HCA) as last read, and when it changed: a peer that is early is seen before our doorbell
++    flag: [2][max_hcas]u32 = @splat(@splat(0)),
++    flag_at: [2][max_hcas]u64 = @splat(@splat(0)),
++    /// exchanges posted whose arrival or completion was not seen yet (at most the transport's two slots)
++    open: [2]?struct { seq: u32, hcas: u32 } = .{ null, null },
++
++    pub fn fileBytes(capacity: u32) usize {
++        return header_bytes + @as(usize, capacity) * @sizeOf(Record);
++    }
++
++    /// Creates `path`.r<rank> and maps it, every page written before the first exchange.
++    pub fn init(path: []const u8, rank: u32, capacity: u32) !Trace {
++        if (capacity == 0 or path.len == 0) return error.BadTrace;
++        var buf: [512]u8 = undefined;
++        const name = try std.fmt.bufPrintSentinel(&buf, "{s}.r{d}", .{ path, rank }, 0);
++        const rc = linux.open(name, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
++        if (linux.errno(rc) != .SUCCESS) return error.TraceOpen;
++        const fd: i32 = @intCast(rc);
++        defer _ = linux.close(fd);
++        const len = fileBytes(capacity);
++        if (linux.errno(linux.ftruncate(fd, @intCast(len))) != .SUCCESS) return error.TraceSize;
++        const map = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
++        @memset(map, 0); // every page is present before the proxy's first pass over the ring
++        const t: Trace = .{ .map = map, .capacity = capacity };
++        t.header().* = .{ .rank = rank, .capacity = capacity, .epoch_ns = epochNs() };
++        log.info("[tensorfold] tp roce: trace of the last {d} exchanges in {s}", .{ capacity, name });
++        return t;
++    }
++
++    pub fn deinit(t: *Trace) void {
++        std.posix.munmap(t.map);
++    }
++
++    pub fn header(t: *const Trace) *Header {
++        return @ptrCast(@alignCast(t.map.ptr));
++    }
++
++    pub fn at(t: *const Trace, seq: u32) *Record {
++        const all: [*]Record = @ptrCast(@alignCast(t.map[header_bytes..].ptr));
++        return &all[seq % t.capacity];
++    }
++
++    /// A doorbell seen at `door` (0: rung before one seen in the same pass, its time unknown), its write over `hcas`
++    /// HCAs posted at `posted`. The peer's flags may be here already, and once this write is posted the peer may put
++    /// seq + 2 over them before the next look: an arrival seen so far is stamped now.
++    pub fn begin(t: *Trace, seq: u32, bytes: u32, hcas: u32, door: u64, posted: u64) void {
++        const slot = seq & 1;
++        t.at(seq).* = .{ .seq = seq, .bytes = bytes, .door = door, .posted = posted };
++        t.open[slot] = .{ .seq = seq, .hcas = @min(hcas, max_hcas) };
++        t.stampArrival(slot);
++        t.header().last_seq = seq;
++    }
++
++    fn stampArrival(t: *Trace, slot: usize) void {
++        const op = t.open[slot] orelse return;
++        const rec = t.at(op.seq);
++        if (rec.arrive != 0) return;
++        var last: u64 = 0;
++        for (t.flag[slot][0..op.hcas], t.flag_at[slot][0..op.hcas]) |v, ns| {
++            if (v != op.seq) return;
++            last = @max(last, ns);
++        }
++        rec.arrive = last;
++    }
++
++    /// One look at the words the peer's NIC and this rank's kernel write; `now` is only read when one changed.
++    pub fn poll(t: *Trace, flags: *const [2][max_hcas]*const std.atomic.Value(u32), completed: u32, now: *const fn () u64) void {
++        for (flags, &t.flag, &t.flag_at) |words, *seen, *when| for (words, seen, when) |w, *v, *ns| {
++            const x = w.load(.acquire);
++            if (x == v.*) continue;
++            v.* = x;
++            ns.* = now();
++        };
++        for (&t.open, 0..) |*o, slot| {
++            const op = o.* orelse continue;
++            const rec = t.at(op.seq);
++            t.stampArrival(slot);
++            // the completed word only grows (wrapping): an exchange at or behind it has been copied out
++            if (rec.arrive != 0 and completed -% op.seq < 1 << 31) {
++                rec.done = now();
++                o.* = null;
++            }
++        }
++    }
++};
++
++fn epochNs() i64 {
++    var real: std.c.timespec = undefined;
++    var mono: std.c.timespec = undefined;
++    _ = std.c.clock_gettime(.REALTIME, &real);
++    _ = std.c.clock_gettime(.MONOTONIC, &mono);
++    const s = std.time.ns_per_s;
++    return (@as(i64, @intCast(real.sec)) - @as(i64, @intCast(mono.sec))) * s + @as(i64, @intCast(real.nsec)) - @as(i64, @intCast(mono.nsec));
++}
++
++fn testNow() u64 {
++    const T = struct {
++        var t: u64 = 100;
++    };
++    T.t += 1;
++    return T.t;
++}
++
++test "trace: an early peer is stamped before our doorbell, a late one after, and done waits for both HCAs" {
++    var dir = std.testing.tmpDir(.{});
++    defer dir.cleanup();
++    var pb: [256]u8 = undefined;
++    const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/t", .{&dir.sub_path});
++    var t = try Trace.init(path, 1, 4);
++    defer t.deinit();
++    var words: [2][2]std.atomic.Value(u32) = @splat(@splat(.init(0)));
++    const flags: [2][2]*const std.atomic.Value(u32) = .{ .{ &words[0][0], &words[0][1] }, .{ &words[1][0], &words[1][1] } };
++    // seq 1 (slot 1), two HCAs: the peer is early on both; our doorbell comes later
++    words[1][0].store(1, .release);
++    t.poll(&flags, 0, testNow);
++    words[1][1].store(1, .release);
++    t.poll(&flags, 0, testNow);
++    const door = testNow();
++    t.begin(1, 40960, 2, door, testNow());
++    t.poll(&flags, 0, testNow);
++    try std.testing.expect(t.at(1).arrive != 0 and t.at(1).arrive < door);
++    try std.testing.expectEqual(@as(u64, 0), t.at(1).done);
++    t.poll(&flags, 1, testNow);
++    try std.testing.expect(t.at(1).done > door);
++    // seq 2 (slot 0), the peer late, its second HCA last; the first flag alone is not an arrival
++    const door2 = testNow();
++    t.begin(2, 10240, 2, door2, testNow());
++    words[0][0].store(2, .release);
++    t.poll(&flags, 1, testNow);
++    try std.testing.expectEqual(@as(u64, 0), t.at(2).arrive);
++    words[0][1].store(2, .release);
++    t.poll(&flags, 1, testNow);
++    try std.testing.expect(t.at(2).arrive > door2);
++    try std.testing.expectEqual(@as(u64, 0), t.at(2).done);
++    t.poll(&flags, 2, testNow);
++    try std.testing.expect(t.at(2).done > t.at(2).arrive);
++    // seq 3 on one HCA: the second flag never comes; the ring reuses slot 3 % 4 and the header names the head
++    t.begin(3, 16, 1, testNow(), testNow());
++    words[1][0].store(3, .release);
++    t.poll(&flags, 3, testNow);
++    try std.testing.expect(t.at(3).done != 0);
++    try std.testing.expectEqual(@as(u32, 3), t.header().last_seq);
++    try std.testing.expectEqual(@as(u32, 1), t.header().rank);
++    t.begin(5, 16, 1, testNow(), testNow());
++    try std.testing.expectEqual(@as(u32, 5), t.at(1).seq);
++}
++
++test "trace: two doorbells in one pass, and the peer's next write over the flags before the next look" {
++    var dir = std.testing.tmpDir(.{});
++    defer dir.cleanup();
++    var pb: [256]u8 = undefined;
++    const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/t", .{&dir.sub_path});
++    var t = try Trace.init(path, 0, 8);
++    defer t.deinit();
++    var words: [2][2]std.atomic.Value(u32) = @splat(@splat(.init(0)));
++    const flags: [2][2]*const std.atomic.Value(u32) = .{ .{ &words[0][0], &words[0][1] }, .{ &words[1][0], &words[1][1] } };
++    // the poller was off its core: seq 1 is exchanged and 2 is staged when it looks; both of 1's flags are here
++    for (&words[1]) |*w| w.store(1, .release);
++    t.poll(&flags, 1, testNow);
++    const door = testNow();
++    t.begin(1, 10240, 2, 0, testNow());
++    t.begin(2, 10240, 2, door, testNow());
++    // the peer has this rank's 2 and writes 3 into 1's slot before the next look
++    for (&words[1]) |*w| w.store(3, .release);
++    t.poll(&flags, 1, testNow);
++    try std.testing.expect(t.at(1).arrive != 0 and t.at(1).arrive < door);
++    try std.testing.expect(t.at(1).done != 0);
++    try std.testing.expectEqual(@as(u64, 0), t.at(1).door);
++    try std.testing.expectEqual(door, t.at(2).door);
++    try std.testing.expectEqual(@as(u64, 0), t.at(2).arrive);
++}
++
++test "trace: clocks an hour apart give the same lateness and one-way time" {
++    // rank 1 staged 40 us after rank 0; 6 us each way. By hand: rank 0 waits 46 us, rank 1's peer came 34 us early.
++    const hour: u64 = 3600 * std.time.ns_per_s;
++    const r0: Record = .{ .door = 1_000_000, .arrive = 1_046_000 };
++    const r1: Record = .{ .door = hour + 1_040_000, .arrive = hour + 1_006_000 };
++    try std.testing.expectEqual(@as(i64, 40_000), lateness(r0, r1));
++    try std.testing.expectEqual(@as(i64, 6_000), oneWay(r0, r1));
++}
++
++test "trace: a path that cannot be created refuses" {
++    try std.testing.expectError(error.TraceOpen, Trace.init("/nonexistent/dir/t", 0, 4));
++    try std.testing.expectError(error.BadTrace, Trace.init("", 0, 4));
++}
+diff --git a/zig/src/fabric/tp/tp.zig b/zig/src/fabric/tp/tp.zig
+index 1eefc60214..29b8b0142e 100644
+--- a/zig/src/fabric/tp/tp.zig
++++ b/zig/src/fabric/tp/tp.zig
+@@ -20,6 +20,7 @@ pub const group = @import("group.zig");
+ pub const mailbox = @import("mailbox.zig");
+ pub const hybrid = @import("hybrid.zig");
+ pub const roce = @import("roce.zig");
++pub const roce_trace = @import("roce_trace.zig");
+ pub const roce_multi = @import("roce_multi.zig");
+ pub const roce_suite_policy = @import("roce_suite_policy.zig");
+ pub const RoceLink = @import("roce_link.zig").Link;
+@@ -101,7 +102,9 @@ pub const Session = struct {
+         var specs: [roce_verbs.max_hcas]roce_verbs.HcaSpec = undefined;
+         var n_specs: usize = 0;
+         if (cfg.roce_wire == .verbs) n_specs = try roce_pick.resolve(cfg, b, &specs);
+-        const opts: roce.Options = .{ .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = specs[0..n_specs], .traffic_class = cfg.roce_tc, .cpu = cfg.roce_cpu, .max_bytes = cfg.mailbox_max_bytes, .timeout_ns = cfg.mailbox_timeout_ns, .fast = cfg.roce_fast, .blocks = cfg.roce_blocks };
++        // a trace that cannot be written fails the boot (never the fallback below)
++        const trace_: ?roce_trace.Trace = if (cfg.roce_trace) |p| try roce_trace.Trace.init(p, cfg.rank, roce_trace.default_records) else null;
++        const opts: roce.Options = .{ .trace = trace_, .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = specs[0..n_specs], .traffic_class = cfg.roce_tc, .cpu = cfg.roce_cpu, .max_bytes = cfg.mailbox_max_bytes, .timeout_ns = cfg.mailbox_timeout_ns, .fast = cfg.roce_fast, .blocks = cfg.roce_blocks };
+         const r = roce.Roce.init(d, b, image, opts) catch |e| return s.roceFallback(e);
+         s.roce = r;
+         if (cfg.roce_chunked_bytes > 0 and !r.chunk_abi) {
+@@ -225,6 +228,7 @@ test {
+     _ = roce_pick;
+     _ = planlink;
+     _ = @import("roce_guard.zig");
++    _ = @import("roce_trace.zig");
+     _ = @import("roce_multi_guard.zig");
+     _ = @import("roce_multi_pairs.zig");
+     _ = @import("roce_verbs_test.zig");

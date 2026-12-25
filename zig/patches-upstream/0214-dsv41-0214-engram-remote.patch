@@ -1,0 +1,2057 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:12:34 +0000
+Subject: [PATCH] dsv41 0214: TF_DSV41_ENGRAM_REMOTE, Engram rows from another
+ machine's memory
+
+Unset (the default) nothing changes: the rows come from this rank's drive by the same steps. Set to the service's
+address (one, or one a rank in rank order), every row of both tables is read from that machine's memory by one-sided
+RDMA reads into buffers of the reader's own, through the row source the drive already serves (issue, wait, record,
+release). The packed tables stay on the drive.
+
+At the start: the service must name tables with this rank's hashes; then the first and last record, the manifest's
+samples and 4,096 others are read both ways and compared. TF_DSV41_ENGRAM_REMOTE_REQUIRE=1 refuses a start without it.
+
+The other machine gone, late (TF_DSV41_ENGRAM_REMOTE_LIMIT_MS, 50), failing or holding other rows: state "lost", once,
+inside the call that met it. What was on its way is read again from the drive, the buffers a late read could still
+land in are not used again, the completion queue is not looked at again, one error line, and the drive serves every
+row until the next start. The clock is read before each look, so a thread off its core loses nothing.
+
+/metrics, only while the setting is on: tensorfold:engram_remote_state, _lost_total, engram_rows_read_total{source}.
+zig build dsv41-engram-remote: a program that times and compares both sources, and a small test service with faults.
+
+Protocol v1, spoken by the service in memory-service/. Holding the tables in a third machine's memory is our own earlier
+idea: https://github.com/ProprietaryLegal/dsv41-remote-engram-rdma.
+---
+ docs/environment-names.md                     |   3 +
+ docs/environment.md                           |   3 +
+ zig/build/dsv41_cuda.zig                      |   2 +
+ zig/src/fabric/tp/tp.zig                      |   1 +
+ zig/src/families/deepseek_v41/engram_io.zig   |  67 +++-
+ zig/src/families/deepseek_v41/engram_link.zig | 262 ++++++++++++
+ .../families/deepseek_v41/engram_remote.zig   | 243 +++++++++++
+ .../deepseek_v41/engram_remote_open.zig       |  74 ++++
+ .../deepseek_v41/engram_remote_probe.zig      | 250 ++++++++++++
+ .../deepseek_v41/engram_remote_serve.zig      |  88 ++++
+ .../deepseek_v41/engram_remote_test.zig       | 377 ++++++++++++++++++
+ .../deepseek_v41/engram_remote_verbs.zig      | 286 +++++++++++++
+ .../deepseek_v41/engram_rows_linux.zig        |   6 +
+ .../deepseek_v41/env_validate_test.zig        |   6 +-
+ .../families/deepseek_v41/forward_engram.zig  |   1 +
+ zig/src/families/deepseek_v41/shared_test.zig |   2 +
+ zig/src/platform/engram_source.zig            |  28 ++
+ zig/src/platform/environment_dsv41_rules.zig  |   3 +
+ zig/src/platform/sys.zig                      |   1 +
+ zig/src/server/status_routes.zig              |   1 +
+ 20 files changed, 1686 insertions(+), 18 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/engram_link.zig
+ create mode 100644 zig/src/families/deepseek_v41/engram_remote.zig
+ create mode 100644 zig/src/families/deepseek_v41/engram_remote_open.zig
+ create mode 100644 zig/src/families/deepseek_v41/engram_remote_probe.zig
+ create mode 100644 zig/src/families/deepseek_v41/engram_remote_serve.zig
+ create mode 100644 zig/src/families/deepseek_v41/engram_remote_test.zig
+ create mode 100644 zig/src/families/deepseek_v41/engram_remote_verbs.zig
+ create mode 100644 zig/src/platform/engram_source.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 93ac07998a..d39fdcceed 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -412,6 +412,9 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_ENGRAM_QD` | tool, test | other |
+ | `TF_DSV41_ENGRAM_READERS` | tool, test | other |
+ | `TF_DSV41_ENGRAM_REAP_BATCH` | tool, test | other |
++| `TF_DSV41_ENGRAM_REMOTE` | tool, test | other |
++| `TF_DSV41_ENGRAM_REMOTE_LIMIT_MS` | tool, test | other |
++| `TF_DSV41_ENGRAM_REMOTE_REQUIRE` | tool, test | other |
+ | `TF_DSV41_ENGRAM_SPIN_US` | tool, test | other |
+ | `TF_DSV41_ENGRAM_URING` | tool, test | other |
+ | `TF_DSV41_ENGRAM_VERIFY` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 07ebf8b829..2fef4fd12f 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -605,6 +605,9 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ENGRAM_WAIT_S` | a finite number from 0 to 18446744073 (default 300) |
+ | `TF_DSV41_ENGRAM_CPU` | auto or off (default off). auto: the Engram gate's worker leaves the launch thread's pinned core for the other fast cores, the NVMe keep-alive for the slow ones. The reader threads used where io_uring is not allowed stay on the launch core |
+ | `TF_DSV41_ENGRAM_SPIN_US` | a whole count of microseconds from 0 to 20000 (default 0): how long the gate's worker watches for the next round before it sleeps. Above 0 it needs `TF_DSV41_ENGRAM_CPU=auto`; without it the start is refused |
++| `TF_DSV41_ENGRAM_REMOTE` | unset or blank (default): the Engram rows come from this rank's drive. Else the address:port of the service that holds this rank's packed tables in another machine's memory, or one address a rank in rank order with commas: every row is then read from there by RDMA. When that machine is gone, late or holds other tables, the drive serves every row until the next start (one error line, `tensorfold:engram_remote_state` 2). The packed tables stay on the drive |
++| `TF_DSV41_ENGRAM_REMOTE_REQUIRE` | 0 or 1 (default 0). 1: a start without the service fails with the reason |
++| `TF_DSV41_ENGRAM_REMOTE_LIMIT_MS` | milliseconds from 1 to 1000 (default 50): rows not there this long after they were asked for mean that the other machine is lost |
+ | `TF_DSV41_ENGRAM_X8` | 0 or 1 (default 0). 1: the Engram projection's matrices are also held in 8 bits, every value exact, for windows of 2 to 16 rows (one row stays on cuBLASLt, which adds up in another order there); about 157 MB more a rank. The start is refused if a value does not fit or if one output byte differs from cuBLASLt's at any of the 15 row counts |
+ | `TF_DSV41_GRAPHS_MAX` | a whole graph-cache maximum from 0 to 2147483647 (unset: 48; blank refused) |
+ | `TF_DSV41_PROGRAMS_MAX` | a whole host-program maximum per cache (row and decode) from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited; blank refused) |
+diff --git a/zig/build/dsv41_cuda.zig b/zig/build/dsv41_cuda.zig
+index e86ca028a3..2564e73735 100644
+--- a/zig/build/dsv41_cuda.zig
++++ b/zig/build/dsv41_cuda.zig
+@@ -61,6 +61,8 @@ pub fn steps(b: *std.Build, served: std.Build.ResolvedTarget) void {
+     const check_target = b.resolveTargetQuery(.{ .cpu_arch = b.graph.host.result.cpu.arch, .os_tag = .linux, .abi = .gnu });
+     const heads_check = b.addExecutable(.{ .name = "tf-dsv41-prefill-heads", .root_module = module(b, check_target, "prefill_heads_check.zig", false) });
+     b.step("dsv41-prefill-heads", "Build the AOT-only padded attention comparison for Linux, never run").dependOn(&b.addInstallArtifact(heads_check, .{}).step);
++    const remote_probe = b.addExecutable(.{ .name = "tf-dsv41-engram-remote", .root_module = moduleAt(b, served, .ReleaseSafe, "engram_remote_probe.zig", false) });
++    b.step("dsv41-engram-remote", "Build the Engram remote reader's probe: rows from the service against the drive's, both timed").dependOn(&b.addInstallArtifact(remote_probe, .{}).step);
+     const pf_contract = b.addExecutable(.{ .name = "tf-dsv41-prefill-contract", .root_module = module(b, check_target, "prefill_contract.zig", false) });
+     b.step("dsv41-prefill-contract", "Build the AOT-only prefill core contract (gates 1-4, controls) for Linux, never run").dependOn(&b.addInstallArtifact(pf_contract, .{}).step);
+     const pf_contract_host = b.addRunArtifact(b.addTest(.{ .root_module = module(b, b.graph.host, "prefill_contract.zig", false) }));
+diff --git a/zig/src/fabric/tp/tp.zig b/zig/src/fabric/tp/tp.zig
+index a92e6a0fc0..0d6531e162 100644
+--- a/zig/src/fabric/tp/tp.zig
++++ b/zig/src/fabric/tp/tp.zig
+@@ -28,6 +28,7 @@ pub const roce_verbs = @import("roce_verbs.zig");
+ pub const roce_pick = @import("roce_pick.zig");
+ pub const planlink = @import("planlink.zig");
+ pub const Verbs = @import("verbs").Verbs;
++pub const verbs_abi = @import("verbs").abi;
+ 
+ pub const Collective = collective.Collective;
+ pub const DType = collective.DType;
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index c92ddb9a6d..fb67a14123 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -4,6 +4,7 @@ const std = @import("std");
+ const linux = std.os.linux;
+ const engram_rows = @import("engram_rows.zig");
+ const dio = @import("engram_dio.zig");
++const remote = @import("engram_remote.zig");
+ const Rows = engram_rows.Rows;
+ const Header = engram_rows.Header;
+ const header_bytes = engram_rows.header_bytes;
+@@ -31,9 +32,12 @@ pub const Batch = struct {
+     read: bool = false,
+     taken: u32 = 0,
+     unread: u8 = 0, // `rows` calls that settled it unread: a TF_DSV41_PREFETCH_AHEAD batch waits through one
++    /// asked from another machine (engram_remote.zig): `buf` is the link's, record k at k * row_bytes; null: the drive
++    far: ?remote.Far = null,
+ 
+     /// The record of `rows[k]` (k found by the caller).
+     pub fn record(b: *const Batch, k: usize, lo: u64) []const u8 {
++        if (b.far != null) return b.buf[k * row_bytes ..][0..row_bytes];
+         var a: usize = 0;
+         var z: usize = b.ext.len;
+         while (z - a > 1) {
+@@ -79,7 +83,7 @@ pub const Batch = struct {
+     pub fn release(b: *Batch, gpa: std.mem.Allocator) void {
+         gpa.free(b.rows);
+         gpa.free(b.ext);
+-        gpa.free(b.buf);
++        if (b.far) |x| x.link.vtable.give(x.link.ptr, b.buf) else gpa.free(b.buf);
+         gpa.free(b.split_reads);
+         b.in_use = false;
+     }
+@@ -643,11 +647,11 @@ pub fn recover(r: anytype) !void {
+     };
+ }
+ 
+-/// A batch for sorted unique `rows` of table `ti`, its extents submitted; `urgent`: runs before queued read-ahead.
+-pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+-    try recover(r);
+-    const t = &r.tables[ti];
+-    const gpa = r.gpa;
++/// Where a batch's rows lie on the drive and the memory they are read into.
++const Plan = struct { ext: []Extent, buf: []align(page) u8, split_reads: []const [2]Read };
++
++/// The drive's reads for sorted unique `rows_in` of table `t`: extents of whole sectors, near ones merged.
++pub fn plan(gpa: std.mem.Allocator, t: *const Table, rows_in: []const u64) !Plan {
+     var ext: std.ArrayList(Extent) = .empty;
+     errdefer ext.deinit(gpa);
+     var total: usize = 0;
+@@ -671,8 +675,7 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+     }
+     // The packed-space buffer is followed by aligned staging for the two arrays.
+     const split_reads: [][2]Read = if (t.split != null) try gpa.alloc([2]Read, ext.items.len) else &.{};
+-    var published = false;
+-    errdefer if (!published) gpa.free(split_reads);
++    errdefer gpa.free(split_reads);
+     if (t.split) |src| for (ext.items, split_reads) |e, *reads| {
+         const first = rows_in[e.first];
+         const last = rows_in[e.first + e.count - 1];
+@@ -680,12 +683,29 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+         reads[1] = splitRead(src.scale_start, 8, first, last, &total);
+     };
+     const buf = try gpa.alignedAlloc(u8, .fromByteUnits(page), std.mem.alignForward(usize, total, page));
+-    errdefer if (!published) gpa.free(buf);
++    errdefer gpa.free(buf);
++    return .{ .ext = try ext.toOwnedSlice(gpa), .buf = buf, .split_reads = split_reads };
++}
++
++/// A batch for sorted unique `rows` of table `ti`, its extents submitted; `urgent`: runs before queued read-ahead.
++pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
++    try recover(r);
++    if (@hasField(@TypeOf(r.*), "remote")) if (r.remote != .off) {
++        if (r.remote == .on) if (try remote.start(r, ti, rows_in)) |bi| return bi;
++        remote.byDrive(rows_in.len);
++    };
++    const t = &r.tables[ti];
++    const gpa = r.gpa;
++    const p0 = try plan(gpa, t, rows_in);
++    var published = false;
++    errdefer if (!published) {
++        gpa.free(p0.ext);
++        gpa.free(p0.buf);
++        gpa.free(p0.split_reads);
++    };
+     const owned = try gpa.dupe(u64, rows_in);
+     errdefer if (!published) gpa.free(owned);
+-    const extents = try ext.toOwnedSlice(gpa);
+-    errdefer if (!published) gpa.free(extents);
+-    const b: Batch = .{ .table = ti, .rows = owned, .ext = extents, .buf = buf, .split_reads = split_reads, .left = 0 };
++    const b: Batch = .{ .table = ti, .rows = owned, .ext = p0.ext, .buf = p0.buf, .split_reads = p0.split_reads, .left = 0 };
+     try t.map.ensureUnusedCapacity(gpa, @intCast(owned.len));
+     if (r.pool) |p| {
+         // the batch's slot and its extents queued under the pool's lock (a worker settles batches.items[bi])
+@@ -706,15 +726,20 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+         if (r.batches.items[bi].left == 0) discard(r, bi);
+     }
+     for (owned) |x| t.map.putAssumeCapacity(x, .{ .pending = bi });
++    try send(r, bi);
++    return bi;
++}
++
++/// Counts and submits batch `bi`'s reads to the drive (no reader threads).
++pub fn send(r: anytype, bi: u32) !void {
+     const bp = &r.batches.items[bi];
++    const t = &r.tables[bp.table];
+     r.stats.reads += bp.readCount();
+     for (0..bp.readCount()) |k| {
+         const j = bp.job(t, bi, k);
+         r.stats.bytes += if (t.split == null) j.buf.len else j.expected();
+     }
+     if (@hasDecl(@TypeOf(r.*), "submitBatch")) try r.submitBatch(bi) else try submitBatch(r, bi);
+-
+-    return bi;
+ }
+ 
+ const flush_timeout_ns: u64 = 30 * std.time.ns_per_s;
+@@ -736,7 +761,7 @@ fn flushSq(r: *Rows, g: *linux.IoUring) !void {
+             backoff_ns = 50 * std.time.ns_per_us;
+             continue;
+         }
+-        try reapReady(r);
++        try reapRing(r);
+         if (nowNs() - t0 >= flush_timeout_ns) {
+             return error.EngramReadFailed;
+         }
+@@ -757,7 +782,7 @@ fn submitBatch(r: *Rows, bi: u32) !void {
+             const sqe = g.read(tag, j.fd, .{ .buffer = j.buf }, j.off) catch blk: {
+                 // a full submission queue: flush what is queued and reap ready completions, then retry
+                 try flushSq(r, g);
+-                try reapReady(r);
++                try reapRing(r);
+                 break :blk try g.read(tag, j.fd, .{ .buffer = j.buf }, j.off);
+             };
+             _ = sqe;
+@@ -875,8 +900,14 @@ fn complete(r: *Rows, tag: u64, result: i64) void {
+     b.left -= 1;
+ }
+ 
+-/// Non-blocking drain of all ready io_uring completions so completed warm batches settle promptly.
++/// What has landed, from the other machine and from the ring, without waiting.
+ pub fn reapReady(r: *Rows) !void {
++    while (r.remote == .on and try remote.pump(r)) {}
++    return reapRing(r);
++}
++
++/// Non-blocking drain of all ready io_uring completions so completed warm batches settle promptly.
++fn reapRing(r: *Rows) !void {
+     const g = &(r.ring orelse return);
+     var cqes: [64]linux.io_uring_cqe = undefined;
+     while (true) {
+@@ -904,6 +935,7 @@ pub fn reap(r: *Rows, at_least: u32) !void {
+ 
+ /// Completes every accepted or queued request. Errors leave the full owner published for retry/close.
+ pub fn drain(r: *Rows, bi: u32) !void {
++    try remote.wait(r, bi);
+     if (r.pool) |p| {
+         p.lock();
+         defer p.unlock();
+@@ -932,6 +964,7 @@ pub fn discard(r: anytype, bi: u32) void {
+ 
+ /// Blocks until batch `bi`'s reads are done.
+ pub fn wait(r: *Rows, bi: u32) !void {
++    try remote.wait(r, bi); // of a remote batch: there, or being read from the drive now
+     if (r.pool) |p| {
+         p.lock();
+         defer p.unlock();
+diff --git a/zig/src/families/deepseek_v41/engram_link.zig b/zig/src/families/deepseek_v41/engram_link.zig
+new file mode 100644
+index 0000000000..876580a794
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_link.zig
+@@ -0,0 +1,262 @@
++//! Engram rows from another machine's memory: the setting, the handshake's bytes and the reader's interface.
++//!
++//! The other machine holds this rank's packed tables byte for byte and lets the network card here read them (one-sided
++//! RDMA reads), so a record's place there is its place in the file. This file has no device code: engram_remote.zig is
++//! the row reader's side, engram_remote_verbs.zig the card's.
++const std = @import("std");
++const format = @import("engram_rows.zig");
++const environment = @import("sys").environment;
++
++pub const max_tables = 4;
++pub const max_queues = 16;
++pub const version = 1;
++pub const page = format.page;
++
++/// A packed table as both sides name it: any field that differs is another table.
++pub const Table = struct { layer: u32, lo: u64, hi: u64, total: u64, size: u64, sha: [32]u8 };
++
++/// Why the rows come from the local drive although the setting asks for the other machine.
++pub const Why = enum {
++    absent, // nobody answers at the address
++    loading,
++    identity, // it holds other tables, or a record there differs from the drive's
++    refused, // its reason is in the log
++    device, // no card with this link's address, or the card refused a step
++    memory, // no more registered memory
++    closed, // the service is gone
++    failed, // a read came back with an error
++    late, // a batch was not there within the limit
++    no_manifest, // the tables' own manifest is missing or names other files
++    no_uring, // the drive's reader threads are in use: the remote reader needs io_uring or serial reads
++
++    pub fn text(w: Why) []const u8 {
++        return switch (w) {
++            .absent => "no answer from the service",
++            .loading => "the service is still loading its tables",
++            .identity => "the service holds other rows than this rank's drive",
++            .refused => "the service refused",
++            .device => "no usable network card on this link",
++            .memory => "the card registers no more memory",
++            .closed => "the service closed the line",
++            .failed => "a read failed",
++            .late => "rows did not come in time",
++            .no_manifest => "no manifest that names this rank's tables",
++            .no_uring => "the drive is read by threads (no io_uring)",
++        };
++    }
++};
++
++pub const Settings = struct { host: []const u8, port: u16, require: bool = false, limit_ns: u64 = 50 * std.time.ns_per_ms };
++
++/// Rank `rank`'s address in `text`: the only one, or its own of `world` in rank order.
++pub fn address(text: []const u8, rank: u32, world: u32) !Settings {
++    var it = std.mem.splitScalar(u8, text, ',');
++    var n: u32 = 0;
++    var mine: ?[]const u8 = null;
++    while (it.next()) |raw| : (n += 1) {
++        const one = std.mem.trim(u8, raw, " \t");
++        _ = try parse(one);
++        if (n == rank) mine = one;
++        if (n == 0 and mine == null) mine = one;
++    }
++    if (n != 1 and n != world) return error.BadEngramRemote;
++    return parse(mine.?);
++}
++
++fn parse(one: []const u8) !Settings {
++    const colon = std.mem.lastIndexOfScalar(u8, one, ':') orelse return error.BadEngramRemote;
++    const port = std.fmt.parseInt(u16, one[colon + 1 ..], 10) catch return error.BadEngramRemote;
++    if (port == 0) return error.BadEngramRemote;
++    var parts = std.mem.splitScalar(u8, one[0..colon], '.');
++    var n: u32 = 0;
++    while (parts.next()) |p| : (n += 1) _ = std.fmt.parseInt(u8, p, 10) catch return error.BadEngramRemote;
++    if (n != 4) return error.BadEngramRemote;
++    return .{ .host = one[0..colon], .port = port };
++}
++
++/// TF_DSV41_ENGRAM_REMOTE for this rank; null: off.
++pub fn settings(rank: u32, world: u32) !?Settings {
++    const text = std.mem.trim(u8, environment.rawText("TF_DSV41_ENGRAM_REMOTE") orelse return null, " \t");
++    if (text.len == 0) return null;
++    var s = try address(text, rank, world);
++    s.require = try environment.read(bool, "TF_DSV41_ENGRAM_REMOTE_REQUIRE", false);
++    s.limit_ns = @as(u64, try environment.read(u32, "TF_DSV41_ENGRAM_REMOTE_LIMIT_MS", 50)) * std.time.ns_per_ms;
++    return s;
++}
++
++// ---------------------------------------------------------------- the handshake (PROTOCOL.md, version 1)
++
++pub const Queue = extern struct { qpn: u32 = 0, psn: u32 = 0 };
++
++const WireTable = extern struct { layer: u32, row_bytes: u32, lo: u64, hi: u64, total: u64, size: u64, sha: [32]u8, zero: u64 = 0 };
++
++/// What a Spark asks for. Little-endian words, as both machines hold them.
++pub const Hello = extern struct {
++    magic: [8]u8 = "DSV41ERQ".*,
++    version: u32 = version,
++    rank: u32,
++    world: u32,
++    tables: u32,
++    queues: u32,
++    reads: u32,
++    gid: [16]u8,
++    mtu: u32,
++    zero: u32 = 0,
++    zero2: u64 = 0,
++    table: [max_tables]WireTable = @splat(std.mem.zeroes(WireTable)),
++    queue: [max_queues]Queue = @splat(.{}),
++
++    pub fn set(h: *Hello, tables: []const Table) void {
++        for (tables, h.table[0..tables.len]) |t, *w| w.* = .{ .layer = t.layer, .row_bytes = format.row_bytes, .lo = t.lo, .hi = t.hi, .total = t.total, .size = t.size, .sha = t.sha };
++    }
++
++    pub fn get(h: *const Hello, i: usize) Table {
++        const w = h.table[i];
++        return .{ .layer = w.layer, .lo = w.lo, .hi = w.hi, .total = w.total, .size = w.size, .sha = w.sha };
++    }
++};
++
++pub const Status = enum(u32) { ready = 0, loading = 1, identity = 2, bad_request = 3, cannot = 4, _ };
++pub const Held = extern struct { addr: u64 = 0, len: u64 = 0, rkey: u32 = 0, zero: u32 = 0, zero2: u64 = 0 };
++
++/// What the service answers.
++pub const Welcome = extern struct {
++    magic: [8]u8 = "DSV41ERA".*,
++    version: u32 = version,
++    status: Status = .ready,
++    started_ns: u64 = 0,
++    queues: u32 = 0,
++    reads: u32 = 0,
++    gid: [16]u8 = @splat(0),
++    mtu: u32 = 0,
++    zero: u32 = 0,
++    zero2: u64 = 0,
++    table: [max_tables]Held = @splat(.{}),
++    text: [192]u8 = @splat(0),
++    queue: [max_queues]Queue = @splat(.{}),
++
++    pub fn reason(w: *const Welcome) []const u8 {
++        return std.mem.sliceTo(&w.text, 0);
++    }
++
++    /// The answer to `h`, or why it is none: every table at its full length, the queues asked for, no more reads.
++    pub fn check(w: *const Welcome, h: *const Hello) ?Why {
++        if (!std.mem.eql(u8, &w.magic, "DSV41ERA") or w.version != version) return .refused;
++        switch (w.status) {
++            .ready => {},
++            .loading => return .loading,
++            .identity => return .identity,
++            else => return .refused,
++        }
++        if (w.queues != h.queues or w.reads == 0 or w.reads > h.reads or w.mtu == 0 or w.mtu > h.mtu) return .refused;
++        for (w.table[0..h.tables], h.table[0..h.tables]) |have, want| if (have.addr == 0 or have.len != want.size) return .identity;
++        for (w.queue[0..h.queues]) |q| if (q.qpn == 0) return .refused;
++        return null;
++    }
++};
++
++comptime {
++    std.debug.assert(@import("builtin").cpu.arch.endian() == .little);
++    std.debug.assert(@sizeOf(Hello) == 512 and @sizeOf(Welcome) == 512 and @sizeOf(WireTable) == 80 and @sizeOf(Held) == 32);
++    std.debug.assert(@offsetOf(Hello, "gid") == 32 and @offsetOf(Hello, "mtu") == 48 and @offsetOf(Hello, "table") == 64 and @offsetOf(Hello, "queue") == 384);
++    std.debug.assert(@offsetOf(Welcome, "started_ns") == 16 and @offsetOf(Welcome, "gid") == 32 and @offsetOf(Welcome, "table") == 64 and
++        @offsetOf(Welcome, "text") == 192 and @offsetOf(Welcome, "queue") == 384);
++}
++
++// ---------------------------------------------------------------- the reader's interface
++
++pub const Failure = error{EngramRemoteFailed};
++pub const Posted = struct { records: usize, owed: u32 };
++
++/// A connected service. One thread at a time (the gate's lock holds that for the rows, too).
++pub const Link = struct {
++    ptr: *anyopaque,
++    vtable: *const VTable,
++
++    pub const VTable = struct {
++        /// Registered memory of at least `n` bytes. It belongs to the link: only remote reads ever land in it.
++        take: *const fn (ptr: *anyopaque, n: usize) anyerror![]align(page) u8,
++        give: *const fn (ptr: *anyopaque, buf: []align(page) u8) void,
++        /// Asks for `rows[from..]` of table `ti` (first row `lo`) into `buf`, record k at k * row_bytes, as many as the
++        /// queues have room for (possibly none); `owed`: completions that will carry `tag`.
++        post: *const fn (ptr: *anyopaque, tag: u32, ti: u32, lo: u64, buf: []align(page) u8, rows: []const u64, from: usize) Failure!Posted,
++        /// Completions that have landed, one tag each; returns at once.
++        poll: *const fn (ptr: *anyopaque, tags: []u32) Failure!usize,
++        /// The service's line, looked at without waiting: false once it is closed.
++        there: *const fn (ptr: *anyopaque) bool,
++        /// The queues destroyed: no byte lands after it returns. The memory stays until `close`.
++        cut: *const fn (ptr: *anyopaque) void,
++        close: *const fn (ptr: *anyopaque) void,
++    };
++};
++
++/// What a row reader reads from: `off`: the drive, as without the setting. `lost` keeps the link's memory, nothing else.
++pub const State = union(enum) { off, on: Link, lost: ?Link };
++
++const testing = std.testing;
++
++test "engram remote: an address for this rank, or one a rank; anything else is a wrong setting" {
++    const both = "192.0.2.1:18611, 198.51.100.1:18611";
++    try testing.expectEqualStrings("192.0.2.1", (try address(both, 0, 2)).host);
++    try testing.expectEqualStrings("198.51.100.1", (try address(both, 1, 2)).host);
++    // the recipe gives each Spark its own: two texts, neither a list
++    try testing.expectEqualStrings("192.0.2.1", (try address("192.0.2.1:18611", 0, 2)).host);
++    const own = try address("198.51.100.1:18611", 1, 2);
++    try testing.expectEqualStrings("198.51.100.1", own.host);
++    try testing.expectEqual(@as(u16, 18611), own.port);
++    for ([_][]const u8{ "", ",", "192.0.2.1", "192.0.2.1:", "192.0.2.1:0", "192.0.2.1:99999", "memhost:18611", "192.0.2:18611", "192.0.2.1:18611,", "192.0.2.1:1,198.51.100.1:1,203.0.113.1:1" }) |bad|
++        try testing.expectError(error.BadEngramRemote, address(bad, 0, 2));
++    try testing.expectError(error.BadEngramRemote, address(both, 0, 4)); // four ranks, two addresses
++}
++
++test "engram remote: the handshake's bytes stand where the protocol's page puts them" {
++    var h: Hello = .{ .rank = 1, .world = 2, .tables = 2, .queues = 16, .reads = 16, .gid = @splat(0xab), .mtu = 5 };
++    h.set(&.{
++        .{ .layer = 1, .lo = 192001740, .hi = 384006168, .total = 384006168, .size = 50689173088, .sha = @splat(0xf8) },
++        .{ .layer = 14, .lo = 192007016, .hi = 384016682, .total = 384016682, .size = 50690555920, .sha = @splat(0xa6) },
++    });
++    h.queue[15] = .{ .qpn = 0x010203, .psn = 7 };
++    const b = std.mem.asBytes(&h);
++    const u32At = struct {
++        fn at(x: []const u8, i: usize) u32 {
++            return std.mem.readInt(u32, x[i..][0..4], .little);
++        }
++    }.at;
++    const u64At = struct {
++        fn at(x: []const u8, i: usize) u64 {
++            return std.mem.readInt(u64, x[i..][0..8], .little);
++        }
++    }.at;
++    try testing.expectEqualStrings("DSV41ERQ", b[0..8]);
++    for ([_][2]u32{ .{ 8, 1 }, .{ 12, 1 }, .{ 16, 2 }, .{ 20, 2 }, .{ 24, 16 }, .{ 28, 16 }, .{ 48, 5 }, .{ 144, 14 }, .{ 148, 264 }, .{ 504, 0x010203 }, .{ 508, 7 } }) |x| try testing.expectEqual(x[1], u32At(b, x[0]));
++    for ([_][2]u64{ .{ 152, 192007016 }, .{ 160, 384016682 }, .{ 168, 384016682 }, .{ 176, 50690555920 }, .{ 216, 0 } }) |x| try testing.expectEqual(x[1], u64At(b, x[0]));
++    try testing.expectEqual(@as(u8, 0xa6), b[184]);
++    try testing.expectEqual(@as(u8, 0xa6), b[215]);
++    try testing.expectEqual(h.get(1), Table{ .layer = 14, .lo = 192007016, .hi = 384016682, .total = 384016682, .size = 50690555920, .sha = @splat(0xa6) });
++
++    var w: Welcome = .{ .queues = 16, .reads = 16, .mtu = 5 };
++    for (&w.queue) |*q| q.qpn = 9;
++    w.table[0] = .{ .addr = 4096, .len = 50689173088, .rkey = 1 };
++    w.table[1] = .{ .addr = 8192, .len = 50690555920, .rkey = 2 };
++    try testing.expectEqual(@as(?Why, null), w.check(&h));
++    // an answer that is not one: each named
++    var x = w;
++    x.status = .loading;
++    try testing.expectEqual(Why.loading, x.check(&h).?);
++    x.status = .identity;
++    try testing.expectEqual(Why.identity, x.check(&h).?);
++    x.status = @fromBackingInt(77);
++    try testing.expectEqual(Why.refused, x.check(&h).?);
++    x = w;
++    x.table[1].len -= 264; // a table one record short
++    try testing.expectEqual(Why.identity, x.check(&h).?);
++    x = w;
++    x.version = 2;
++    try testing.expectEqual(Why.refused, x.check(&h).?);
++    x = w;
++    x.reads = 17;
++    try testing.expectEqual(Why.refused, x.check(&h).?);
++    x = w;
++    x.queue[3].qpn = 0;
++    try testing.expectEqual(Why.refused, x.check(&h).?);
++}
+diff --git a/zig/src/families/deepseek_v41/engram_remote.zig b/zig/src/families/deepseek_v41/engram_remote.zig
+new file mode 100644
+index 0000000000..4de8848249
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_remote.zig
+@@ -0,0 +1,243 @@
++//! TF_DSV41_ENGRAM_REMOTE on the row reader's side: batches asked from another machine, and the way back to the drive.
++//!
++//! Three states. `off`: this file does nothing. `on`: every batch is asked over the link. `lost`: entered once, on the
++//! first sign that the other machine is gone or late, and never left; the batches still on their way are read from the
++//! drive inside the call that noticed, so no window fails. A late record can do no harm: what the link's reads land in
++//! is the link's own memory, no drive read uses it, and after `lost` none of it is used again or freed before `close`.
++const std = @import("std");
++const quiet = @import("builtin").is_test;
++const io = @import("engram_io.zig");
++const link = @import("engram_link.zig");
++const format = @import("engram_rows.zig");
++const Rows = format.Rows;
++const row_bytes = format.row_bytes;
++const nowNs = io.nowNs;
++const shown = @import("sys").engram_source;
++const log = std.log.scoped(.dsv41);
++
++/// A batch asked over `link` at `asked_ns`.
++pub const Far = struct { link: link.Link, asked_ns: u64 };
++
++/// How long a call waits for rows before it looks at the service's line, and again between looks.
++const look_ns = 200 * std.time.ns_per_us;
++
++/// A batch for sorted unique `rows` of table `ti` asked over the link. Null: the link was lost before the batch was
++/// made, so the caller reads from the drive. (Lost later, the batch is the drive's when this returns.)
++pub fn start(r: *Rows, ti: u32, rows: []const u64) !?u32 {
++    const l = r.remote.on;
++    if (!l.vtable.there(l.ptr)) {
++        try lose(r, .closed);
++        return null;
++    }
++    const buf = l.vtable.take(l.ptr, rows.len * row_bytes) catch |e| {
++        if (!quiet) log.err("engram: {d} bytes for rows from the other machine: {t}", .{ rows.len * row_bytes, e });
++        try lose(r, .memory);
++        return null;
++    };
++    var made = false;
++    errdefer if (!made) l.vtable.give(l.ptr, buf);
++    const owned = try r.gpa.dupe(u64, rows);
++    errdefer if (!made) r.gpa.free(owned);
++    const t = &r.tables[ti];
++    try t.map.ensureUnusedCapacity(r.gpa, @intCast(owned.len));
++    // `left` holds one of its own until every record is asked for: the batch is not complete in between
++    const bi = try r.slotFor(.{ .table = ti, .rows = owned, .ext = &.{}, .buf = buf, .left = 1, .far = .{ .link = l, .asked_ns = nowNs() } });
++    made = true;
++    for (owned) |x| t.map.putAssumeCapacity(x, .{ .pending = bi });
++    r.stats.reads += owned.len;
++    r.stats.bytes += owned.len * row_bytes;
++    try ask(r, bi);
++    return bi;
++}
++
++/// Every record of batch `bi` asked for; while the queues are full, what has landed makes room.
++fn ask(r: *Rows, bi: u32) !void {
++    var sent: usize = 0;
++    var moved = nowNs();
++    while (r.remote == .on) {
++        const b = &r.batches.items[bi];
++        if (sent == b.rows.len) {
++            b.far.?.asked_ns = nowNs();
++            b.left -= 1;
++            _ = shown.remote_rows.fetchAdd(b.rows.len, .monotonic);
++            return;
++        }
++        const now = nowNs(); // read before looking: what is judged late was not there at this time
++        const l = r.remote.on;
++        const p = l.vtable.post(l.ptr, bi, b.table, r.tables[b.table].h.lo, b.buf, b.rows, sent) catch return lose(r, .failed);
++        sent += p.records;
++        b.left += p.owed;
++        if (p.records > 0 or try pump(r)) {
++            moved = now;
++        } else if (now - moved > r.limit_ns) return lose(r, .late);
++    }
++}
++
++/// Takes what has landed, without waiting; false: nothing.
++pub fn pump(r: *Rows) !bool {
++    var tags: [64]u32 = undefined;
++    const l = r.remote.on;
++    const n = l.vtable.poll(l.ptr, &tags) catch {
++        try lose(r, .failed);
++        return true;
++    };
++    for (tags[0..n]) |bi| r.batches.items[bi].left -= 1;
++    return n > 0;
++}
++
++/// Until batch `bi` is there, or the drive reads it (the caller's own wait follows); the drive's batches: nothing.
++pub fn wait(r: *Rows, bi: u32) !void {
++    var looked: u64 = 0;
++    while (r.remote == .on) {
++        const b = &r.batches.items[bi];
++        if (b.left == 0 or b.far == null) return;
++        const now = nowNs(); // before looking, as in `ask`
++        if (try pump(r)) continue;
++        if (now -| b.far.?.asked_ns > r.limit_ns) return lose(r, .late);
++        if (looked == 0) looked = now;
++        if (now - looked > look_ns) {
++            looked = now;
++            const l = r.remote.on;
++            if (!l.vtable.there(l.ptr)) return lose(r, .closed);
++        }
++        std.atomic.spinLoopHint();
++    }
++}
++
++/// `on` to `lost`: the drive reads every batch still on its way, then the queues go. An error here is the drive's.
++pub fn lose(r: *Rows, why: link.Why) !void {
++    const l = r.remote.on;
++    r.remote = .{ .lost = l };
++    note();
++    const t0 = nowNs();
++    var batches: usize = 0;
++    var rows: usize = 0;
++    var bad: ?anyerror = null;
++    var asked = t0; // when the oldest of them was asked for: what the caller waited for in all
++    for (r.batches.items, 0..) |*b, i| if (b.in_use and b.far != null and b.left > 0) {
++        asked = @min(asked, b.far.?.asked_ns);
++        batches += 1;
++        rows += b.rows.len;
++        fromDrive(r, @intCast(i)) catch |e| {
++            bad = e;
++        };
++    };
++    const t1 = nowNs();
++    l.vtable.cut(l.ptr);
++    const t2 = nowNs();
++    if (!quiet) log.err("engram: LOST the rows from the other machine ({s}): {d} batches with {d} rows on their way go to this Spark's drive ({d} us from the drive, which may have been asleep; queues closed in {d} us; {d} us in all since the oldest was asked for); the drive serves every row until the next start", .{ why.text(), batches, rows, (t1 - t0) / 1000, (t2 - t1) / 1000, (t2 - asked) / 1000 });
++    if (bad) |e| return e;
++}
++
++/// The metrics' word for it, once a loss.
++pub fn note() void {
++    shown.state.store(2, .monotonic);
++    _ = shown.lost.fetchAdd(1, .monotonic);
++}
++
++/// The metrics' count of rows the drive read although the setting asks for the other machine.
++pub fn byDrive(rows: usize) void {
++    _ = shown.drive_rows.fetchAdd(rows, .monotonic);
++}
++
++/// Batch `bi` (its rows, its place in the map) read from the drive instead. The link keeps the memory it was to land in.
++fn fromDrive(r: *Rows, bi: u32) !void {
++    const b = &r.batches.items[bi];
++    byDrive(b.rows.len);
++    b.far = null;
++    b.buf = &.{};
++    b.left = 0;
++    b.failed = true; // until its reads are out: a failure here leaves it to `recover`
++    const p = try io.plan(r.gpa, &r.tables[b.table], b.rows);
++    b.ext = p.ext;
++    b.buf = p.buf;
++    b.split_reads = p.split_reads;
++    b.failed = false;
++    io.send(r, bi) catch |e| {
++        r.batches.items[bi].failed = true;
++        return e;
++    };
++}
++
++/// Turns `on` a connected link: first, records of every table are read both ways and must be the same bytes.
++/// `samples`: rows of the tables' manifest. Null: on. Else why not; the link is closed.
++pub fn open(r: *Rows, l: link.Link, limit_ns: u64, samples: []const u64) !?link.Why {
++    std.debug.assert(r.remote == .off);
++    errdefer l.vtable.close(l.ptr);
++    if (r.pool != null) {
++        l.vtable.close(l.ptr);
++        return .no_uring;
++    }
++    r.limit_ns = limit_ns;
++    for (0..r.tables.len) |i| if (try prove(r, l, @intCast(i), samples)) |why| {
++        l.vtable.close(l.ptr);
++        return why;
++    };
++    r.stats = .{};
++    r.remote = .{ .on = l };
++    shown.state.store(1, .monotonic);
++    return null;
++}
++
++const random_rows = 4096;
++
++/// The first and last record of table `ti`, the manifest's in its range and 4,096 others: the drive's and the link's.
++fn prove(r: *Rows, l: link.Link, ti: u32, samples: []const u64) !?link.Why {
++    const h = r.tables[ti].h;
++    if (h.hi == h.lo) return null;
++    var ids: std.ArrayList(i64) = .empty;
++    defer ids.deinit(r.gpa);
++    try ids.appendSlice(r.gpa, &.{ @intCast(h.lo), @intCast(h.hi - 1) });
++    for (samples) |x| if (x >= h.lo and x < h.hi) try ids.append(r.gpa, @intCast(x));
++    var prng = std.Random.DefaultPrng.init(h.layer *% 1223 +% h.lo);
++    for (0..random_rows) |_| try ids.append(r.gpa, @intCast(h.lo + prng.random().uintLessThan(u64, h.hi - h.lo)));
++    std.mem.sort(i64, ids.items, {}, std.sort.asc(i64));
++    var n: usize = 0;
++    for (ids.items) |x| if (n == 0 or ids.items[n - 1] != x) {
++        ids.items[n] = x;
++        n += 1;
++    };
++    const rows = try r.gpa.alloc(u64, n);
++    defer r.gpa.free(rows);
++    for (rows, ids.items[0..n]) |*x, i| x.* = @intCast(i);
++    const drive = try r.gpa.alloc(u8, n * row_bytes);
++    defer r.gpa.free(drive);
++    const out = try r.gpa.alloc(u16, n * format.values);
++    defer r.gpa.free(out);
++    try r.rowsWithRecords(ti, ids.items[0..n], out, drive);
++
++    // given back only when every read has landed; on any other way out the caller closes the link
++    const buf = l.vtable.take(l.ptr, n * row_bytes) catch return .memory;
++    var sent: usize = 0;
++    var owed: usize = 0;
++    var moved_ns = nowNs();
++    while (sent < n or owed > 0) {
++        const now = nowNs();
++        if (sent < n) {
++            const p = l.vtable.post(l.ptr, 0, ti, h.lo, buf, rows, sent) catch return .failed;
++            sent += p.records;
++            owed += p.owed;
++            if (p.records > 0) moved_ns = now;
++        }
++        var tags: [64]u32 = undefined;
++        const got = l.vtable.poll(l.ptr, &tags) catch return .failed;
++        owed -= got;
++        if (got > 0) moved_ns = now else if (now -| moved_ns > r.limit_ns) return .late;
++    }
++    defer l.vtable.give(l.ptr, buf);
++    if (!std.mem.eql(u8, buf[0 .. n * row_bytes], drive)) return .identity;
++    return null;
++}
++
++/// With the reader: the link's queues and memory go, after the last batch that lay in it.
++pub fn close(r: *Rows) void {
++    switch (r.remote) {
++        .off => {},
++        .on => |l| {
++            if (!quiet) log.info("engram: rows from the other machine to the end: {d} asked for", .{shown.remote_rows.load(.monotonic)});
++            l.vtable.close(l.ptr);
++        },
++        .lost => |x| if (x) |l| l.vtable.close(l.ptr),
++    }
++    r.remote = .off;
++}
+diff --git a/zig/src/families/deepseek_v41/engram_remote_open.zig b/zig/src/families/deepseek_v41/engram_remote_open.zig
+new file mode 100644
+index 0000000000..cbb07642e7
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_remote_open.zig
+@@ -0,0 +1,74 @@
++//! TF_DSV41_ENGRAM_REMOTE at the opening of the Engram tables: this rank's tables by the hashes in their manifest, the
++//! service asked for exactly those, and the reader switched over when records read both ways are the same.
++const std = @import("std");
++const quiet = @import("builtin").is_test;
++const link = @import("engram_link.zig");
++const remote = @import("engram_remote.zig");
++const card = @import("engram_remote_verbs.zig");
++const manifest = @import("engram_manifest.zig");
++const format = @import("engram_rows.zig");
++const Rows = format.Rows;
++const log = std.log.scoped(.dsv41);
++
++/// The setting unset: nothing. Else `r`'s rows come from the service from here on, or `r` stays with the drive and says
++/// so (`lost`); with TF_DSV41_ENGRAM_REMOTE_REQUIRE=1 that is an error.
++pub fn fromSetting(gpa: std.mem.Allocator, io: std.Io, r: *Rows, dir: []const u8, rank: u32, world: u32) !void {
++    const s = (try link.settings(rank, world)) orelse return;
++    const path = try std.fs.path.join(gpa, &.{ dir, manifest.filename });
++    defer gpa.free(path);
++    const text: ?[]u8 = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch null;
++    defer if (text) |x| gpa.free(x);
++    return connect(gpa, r, s, rank, world, text);
++}
++
++pub fn connect(gpa: std.mem.Allocator, r: *Rows, s: link.Settings, rank: u32, world: u32, text: ?[]const u8) !void {
++    const why = (try tryOpen(gpa, r, s, rank, world, text)) orelse return;
++    r.remote = .{ .lost = null };
++    remote.note();
++    if (!quiet) log.err("engram: LOST the rows from the other machine at the start ({s}:{d}: {s}): this Spark's drive serves every row until the next start", .{ s.host, s.port, why.text() });
++    if (s.require) return error.EngramRemoteRequired;
++}
++
++fn tryOpen(gpa: std.mem.Allocator, r: *Rows, s: link.Settings, rank: u32, world: u32, text: ?[]const u8) !?link.Why {
++    if (r.tables.len > link.max_tables) return error.BadEngramRemote;
++    const m = manifest.Manifest.parse(gpa, text orelse return .no_manifest) catch return .no_manifest;
++    defer m.deinit();
++    var want: [link.max_tables]link.Table = undefined;
++    for (r.tables, want[0..r.tables.len]) |t, *w| w.* = wanted(&m, t.h, rank, world) orelse return .no_manifest;
++    return switch (try card.open(gpa, s, rank, world, want[0..r.tables.len])) {
++        .no => |why| why,
++        .link => |l| try remote.open(r, l, s.limit_ns, m.samples),
++    };
++}
++
++/// The manifest's entry for the shard with header `h`: the file this rank opened, its rows and its length.
++fn wanted(m: *const manifest.Manifest, h: format.Header, rank: u32, world: u32) ?link.Table {
++    for (m.tables) |t| {
++        const of = manifest.shardOf(t.file) orelse continue;
++        if (of.layer != h.layer or of.rank != rank or of.world != world) continue;
++        if (t.layer != h.layer or t.lo != h.lo or t.hi != h.hi or t.total != h.total) return null;
++        if (t.size != format.header_bytes + (h.hi - h.lo) * format.row_bytes) return null;
++        return .{ .layer = t.layer, .lo = t.lo, .hi = t.hi, .total = t.total, .size = t.size, .sha = t.sha };
++    }
++    return null;
++}
++
++test "engram remote: the tables asked for are the manifest's own for this rank, else none" {
++    const a = std.testing.allocator;
++    // rank 1's manifest, as it stands on the second Spark
++    const text =
++        \\{"format":"dsv41-engram-manifest","version":1,"row_bytes":264,"values":256,"seed":1,"samples":[0,384006167],"sources":[],"tables":[
++        \\{"layer":1,"file":"engram-l1-r1of2.bin","lo":192001740,"hi":384006168,"total":384006168,"size":50689173088,"sha256":"f8442bda379eea209ae1583f6786105f7fb0b1a3f785cbd641a6af92d677a130"},
++        \\{"layer":14,"file":"engram-l14-r1of2.bin","lo":192007016,"hi":384016682,"total":384016682,"size":50690555920,"sha256":"a65777b70f0156a4a246b6497a5e11c2c865de0c87f3309571854f6a0b0bde1a"}]}
++    ;
++    const m = try manifest.Manifest.parse(a, text);
++    defer m.deinit();
++    const h: format.Header = .{ .layer = 14, .lo = 192007016, .hi = 384016682, .total = 384016682, .row_bytes = 264 };
++    const w = wanted(&m, h, 1, 2).?;
++    try std.testing.expectEqual(@as(u64, 50690555920), w.size);
++    try std.testing.expectEqual(@as(u8, 0xa6), w.sha[0]);
++    try std.testing.expectEqual(@as(?link.Table, null), wanted(&m, h, 0, 2)); // the other rank's
++    var x = h;
++    x.hi -= 1; // another cut of the table
++    try std.testing.expectEqual(@as(?link.Table, null), wanted(&m, x, 1, 2));
++}
+diff --git a/zig/src/families/deepseek_v41/engram_remote_probe.zig b/zig/src/families/deepseek_v41/engram_remote_probe.zig
+new file mode 100644
+index 0000000000..a97632602e
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_remote_probe.zig
+@@ -0,0 +1,250 @@
++//! `tf-dsv41-engram-remote`: this rank's Engram rows from the service and from the drive, by the engine's own reader:
++//! the same bytes, how long a round's few rows and a prompt piece's thousands take, and what happens when it goes away.
++const std = @import("std");
++const er = @import("engram_rows.zig");
++const link = @import("engram_link.zig");
++const opener = @import("engram_remote_open.zig");
++const Rows = @import("engram_rows_linux.zig").Rows;
++const nowNs = @import("engram_io.zig").nowNs;
++
++const usage =
++    \\usage: tf-dsv41-engram-remote ADDR:PORT TABLES_DIR RANK [--release DIR] [--watch SECONDS] [--pieces N] [--rounds N]
++    \\TABLES_DIR holds engram-manifest.json and, without --release, this rank's packed tables. --release DIR reads the
++    \\drive's side in place from the release's shards. --watch: rounds of rows for SECONDS, each compared with the
++    \\drive's, through whatever happens to the service meanwhile.
++    \\       tf-dsv41-engram-remote make DIR ROWS             two small tables and their manifest, for a test
++    \\       tf-dsv41-engram-remote serve DIR ADDR PORT [spoil|mute [MS]|loading]   a test's service over DIR's packed tables
++    \\
++;
++
++const Side = struct { name: []const u8, r: *Rows };
++
++fn unique(rnd: std.Random, h: er.Header, out: []i64) void {
++    for (out) |*x| x.* = @intCast(h.lo + rnd.uintLessThan(u64, h.hi - h.lo));
++}
++
++fn us(ns: u64) f64 {
++    return @as(f64, @floatFromInt(ns)) / 1000.0;
++}
++
++const Times = struct {
++    list: std.ArrayList(u64) = .empty,
++    fn add(t: *Times, a: std.mem.Allocator, ns: u64) !void {
++        try t.list.append(a, ns);
++    }
++    /// median, 99th of a hundred, longest, in us
++    fn read(t: *Times) [3]f64 {
++        std.mem.sort(u64, t.list.items, {}, std.sort.asc(u64));
++        const n = t.list.items.len;
++        return .{ us(t.list.items[n / 2]), us(t.list.items[n * 99 / 100]), us(t.list.items[n - 1]) };
++    }
++};
++
++pub fn main(init: std.process.Init) !u8 {
++    const a = init.gpa;
++    const args = try init.minimal.args.toSlice(init.arena.allocator());
++    if (args.len == 4 and std.mem.eql(u8, args[1], "make")) return make(init, args[2], try std.fmt.parseInt(u64, args[3], 10));
++    if (args.len >= 5 and std.mem.eql(u8, args[1], "serve")) {
++        try @import("engram_remote_serve.zig").run(init.arena.allocator(), init.io, args[2], args[3], try std.fmt.parseInt(u16, args[4], 10), if (args.len >= 6) std.meta.stringToEnum(@import("engram_remote_serve.zig").Fault, args[5]) orelse return error.Usage else .none, if (args.len == 7) try std.fmt.parseInt(u64, args[6], 10) else 3000);
++        return 0;
++    }
++    if (args.len < 4) {
++        std.debug.print("{s}", .{usage});
++        return 2;
++    }
++    const rank = try std.fmt.parseInt(u32, args[3], 10);
++    var release: ?[]const u8 = null;
++    var watch: u64 = 0;
++    var pieces: usize = 40;
++    var rounds: usize = 2000;
++    var i: usize = 4;
++    while (i + 1 < args.len) : (i += 2) {
++        if (std.mem.eql(u8, args[i], "--release")) release = args[i + 1] else if (std.mem.eql(u8, args[i], "--watch")) watch = try std.fmt.parseInt(u64, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--pieces")) pieces = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--rounds")) rounds = try std.fmt.parseInt(usize, args[i + 1], 10) else return error.Usage;
++    }
++    var s = try link.address(args[1], rank, 2);
++    s.require = watch == 0;
++    const path = try std.fs.path.join(init.arena.allocator(), &.{ args[2], "engram-manifest.json" });
++    const text = try std.Io.Dir.cwd().readFileAlloc(init.io, path, init.arena.allocator(), .limited(1 << 20));
++
++    const drive = try open(init, release, args[2], rank);
++    defer drive.close();
++    const far = try open(init, release, args[2], rank);
++    defer far.close();
++    const t0 = nowNs();
++    try opener.connect(a, far, s, rank, 2, text);
++    std.debug.print("open: {s}, {d:.1} ms with the handshake and 2 x 4,148 records compared\n", .{ @tagName(far.remote), us(nowNs() - t0) / 1000 });
++
++    var prng = std.Random.DefaultPrng.init(nowNs());
++    const rnd = prng.random();
++    if (watch > 0) return watching(a, rnd, drive, far, watch);
++    const sides = [_]Side{ .{ .name = "remote", .r = far }, .{ .name = "drive", .r = drive } };
++    std.debug.print("\na round: rows of both tables asked for, then waited for and turned into staging values (us)\n{s:>9} {s:>7} {s:>9} {s:>9} {s:>9}\n", .{ "tokens", "from", "median", "99 of 100", "longest" });
++    for ([_]usize{ 1, 3, 5, 10, 21, 64 }) |tokens| {
++        const idx = try a.alloc(i64, 2 * tokens * 12);
++        defer a.free(idx);
++        const out = try a.alloc(u16, tokens * 12 * er.values);
++        defer a.free(out);
++        for (sides) |side| {
++            var times: Times = .{};
++            defer times.list.deinit(a);
++            for (0..rounds) |_| {
++                for (0..2) |li| unique(rnd, side.r.tables[li].h, idx[li * tokens * 12 ..][0 .. tokens * 12]);
++                const x = nowNs();
++                for (0..2) |li| try side.r.issue(li, idx[li * tokens * 12 ..][0 .. tokens * 12]);
++                for (0..2) |li| try side.r.rows(li, idx[li * tokens * 12 ..][0 .. tokens * 12], er.values, out);
++                try times.add(a, nowNs() - x);
++            }
++            const m = times.read();
++            std.debug.print("{d:>9} {s:>7} {d:>9.1} {d:>9.1} {d:>9.1}\n", .{ tokens, side.name, m[0], m[1], m[2] });
++        }
++    }
++
++    const n = 2048 * 12;
++    std.debug.print("\na piece of 2,048 tokens, both tables (ms): asked = the asking thread is held; there = the last row has landed\n{s:>7} {s:>9} {s:>9} {s:>9} {s:>9}\n", .{ "from", "asked", "there", "99 of 100", "staged" });
++    const idx = try a.alloc(i64, 2 * n);
++    defer a.free(idx);
++    const out = try a.alloc(u16, n * er.values);
++    defer a.free(out);
++    for (sides) |side| {
++        var asked: Times = .{};
++        defer asked.list.deinit(a);
++        var landed: Times = .{};
++        defer landed.list.deinit(a);
++        var staged: Times = .{};
++        defer staged.list.deinit(a);
++        for (0..pieces) |_| {
++            for (0..2) |li| unique(rnd, side.r.tables[li].h, idx[li * n ..][0..n]);
++            const x = nowNs();
++            for (0..2) |li| try side.r.issue(li, idx[li * n ..][0..n]);
++            const y = nowNs();
++            for (side.r.batches.items, 0..) |b, bi| if (b.in_use) try side.r.drain(@intCast(bi));
++            const z = nowNs();
++            for (0..2) |li| try side.r.rows(li, idx[li * n ..][0..n], er.values, out);
++            const w = nowNs();
++            try asked.add(a, y - x);
++            try landed.add(a, z - x);
++            try staged.add(a, w - z);
++        }
++        const l = landed.read();
++        std.debug.print("{s:>7} {d:>9.2} {d:>9.2} {d:>9.2} {d:>9.2}\n", .{ side.name, asked.read()[0] / 1000, l[0] / 1000, l[1] / 1000, staged.read()[0] / 1000 });
++    }
++
++    var same: usize = 0;
++    for (0..pieces / 4 + 1) |k| {
++        for (0..2) |li| unique(rnd, drive.tables[li].h, idx[li * n ..][0..n]);
++        for (0..2) |li| same += try compare(a, drive, far, li, idx[li * n ..][0..if (k == 0) n else n]);
++    }
++    std.debug.print("\n{d} records read both ways: every byte the same. rows from {s} at the end\n", .{ same, @tagName(far.remote) });
++    if (far.remote != .on) return 1;
++    std.debug.print("ALL PASSED\n", .{});
++    return 0;
++}
++
++fn open(init: std.process.Init, release: ?[]const u8, dir: []const u8, rank: u32) !*Rows {
++    const layers = [_]u32{ 1, 14 };
++    const rel = release orelse return Rows.open(init.gpa, dir, rank, 2, &layers, 65536);
++    const et = @import("engram_tables.zig");
++    const cfg: @import("config.zig").Config = .{};
++    var spans: [2]et.Span = undefined;
++    for (layers, &spans) |l, *sp| sp.* = try et.rankRows(&cfg, l, rank, 2);
++    var p = try @import("pack.zig").Pack.open(init.gpa, init.io, rel);
++    defer p.deinit();
++    return er.openInplace(init.gpa, &p, &layers, &spans, 65536);
++}
++
++/// The records and the staging values of `idx` from both; the count, or the first row that differs.
++fn compare(a: std.mem.Allocator, drive: *Rows, far: *Rows, li: usize, idx: []const i64) !usize {
++    const rec = try a.alloc(u8, 2 * idx.len * er.row_bytes);
++    defer a.free(rec);
++    const out = try a.alloc(u16, 2 * idx.len * er.values);
++    defer a.free(out);
++    const half = idx.len * er.row_bytes;
++    try far.rowsWithRecords(li, idx, out[0 .. idx.len * er.values], rec[0..half]);
++    try drive.rowsWithRecords(li, idx, out[idx.len * er.values ..], rec[half..]);
++    for (idx, 0..) |row, k| if (!std.mem.eql(u8, rec[k * er.row_bytes ..][0..er.row_bytes], rec[half + k * er.row_bytes ..][0..er.row_bytes])) {
++        std.debug.print("DIFFERS: table {d} row {d}\n", .{ li, row });
++        return error.EngramRowsDiffer;
++    };
++    if (!std.mem.eql(u16, out[0 .. idx.len * er.values], out[idx.len * er.values ..])) return error.EngramRowsDiffer;
++    return idx.len;
++}
++
++/// Rounds and pieces in turn for `seconds`; the longest call before, in and after the one that met the loss.
++fn watching(a: std.mem.Allocator, rnd: std.Random, drive: *Rows, far: *Rows, seconds: u64) !u8 {
++    const until = nowNs() + seconds * std.time.ns_per_s;
++    const n = 2048 * 12;
++    const ahead = try a.alloc(i64, 2 * n);
++    defer a.free(ahead);
++    var few: [2][60]i64 = undefined;
++    var records: usize = 0;
++    var was = far.remote == .on;
++    var worst = [_]u64{ 0, 0 };
++    var k: usize = 0;
++    while (nowNs() < until) : (k += 1) {
++        // twenty pieces one after another, the queues never empty for long: a loss here meets thousands of rows on their
++        // way; whatever it met is then compared
++        if (was) for (0..20) |_| {
++            for (0..2) |li| unique(rnd, far.tables[li].h, ahead[li * n ..][0..n]);
++            const x = nowNs();
++            for (0..2) |li| try far.issue(li, ahead[li * n ..][0..n]);
++            for (far.batches.items, 0..) |b, bi| if (b.in_use) try far.drain(@intCast(bi));
++            const y = nowNs();
++            if (far.remote != .on) {
++                for (0..2) |li| records += try compare(a, drive, far, li, ahead[li * n ..][0..n]);
++                std.debug.print("LOST in the middle of two pieces: asked and there in {d:.1} ms, longest before {d:.1} ms; both pieces compared\n", .{ us(y - x) / 1000, us(worst[0]) / 1000 });
++                was = false;
++                break;
++            }
++            worst[0] = @max(worst[0], y - x);
++            for (far.batches.items) |*b| b.read = true;
++            far.settle(null);
++        };
++        // a piece of both tables on its way, a round's rows in between, then the piece
++        for (0..2) |li| unique(rnd, far.tables[li].h, ahead[li * n ..][0..n]);
++        const x = nowNs();
++        for (0..2) |li| try far.issue(li, ahead[li * n ..][0..n]);
++        for (0..2) |li| {
++            unique(rnd, far.tables[li].h, &few[li]);
++            var tmp: [60 * er.values]u16 = undefined;
++            try far.rows(li, &few[li], er.values, &tmp);
++        }
++        const y = nowNs();
++        worst[@intFromBool(!was)] = @max(worst[@intFromBool(!was)], y - x);
++        if (was and far.remote != .on) {
++            std.debug.print("LOST after {d} records: the call that met it took {d:.1} ms; longest before {d:.2} ms\n", .{ records, us(y - x) / 1000, us(worst[0]) / 1000 });
++            was = false;
++        }
++        for (0..2) |li| records += try compare(a, drive, far, li, ahead[li * n ..][0..n]);
++        for (0..2) |li| records += try compare(a, drive, far, li, &few[li]);
++        if (was and far.remote != .on) {
++            std.debug.print("LOST after {d} records, while a piece was waited for\n", .{records});
++            was = false;
++        }
++    }
++    std.debug.print("{d} records compared, all the same; rows from {s} at the end; longest call from the drive {d:.1} ms\nALL PASSED\n", .{ records, @tagName(far.remote), us(worst[1]) / 1000 });
++    return 0;
++}
++
++/// Two tables of `rows` records of seeded random bytes as rank 0 of 2 would hold them, and their manifest.
++fn make(init: std.process.Init, dir: []const u8, rows: u64) !u8 {
++    const a = init.arena.allocator();
++    const manifest = @import("engram_manifest.zig");
++    var tables: [2]manifest.Table = undefined;
++    for ([_]u32{ 1, 14 }, &tables) |layer, *t| {
++        const lo: u64 = 1000 * @as(u64, layer);
++        const b = try a.alloc(u8, @intCast(er.header_bytes + rows * er.row_bytes));
++        @memset(b, 0);
++        for ([_]u64{ er.magic, layer, lo, lo + rows, lo + rows, er.row_bytes }, 0..) |v, i| std.mem.writeInt(u64, b[8 * i ..][0..8], v, .little);
++        var prng = std.Random.DefaultPrng.init(layer);
++        prng.random().bytes(b[er.header_bytes..]);
++        const name = try std.fmt.allocPrint(a, "engram-l{d}-r0of2.bin", .{layer});
++        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, name }), .data = b });
++        t.* = .{ .layer = layer, .file = name, .lo = lo, .hi = lo + rows, .total = lo + rows, .size = b.len, .sha = undefined };
++        std.crypto.hash.sha2.Sha256.hash(b, &t.sha, .{});
++    }
++    const arena = try a.create(std.heap.ArenaAllocator);
++    arena.* = .init(a);
++    const m: manifest.Manifest = .{ .root = a, .arena = arena, .samples = &.{ 1000, 1500, 14001 }, .tables = &tables };
++    try m.write(a, init.io, dir);
++    return 0;
++}
+diff --git a/zig/src/families/deepseek_v41/engram_remote_serve.zig b/zig/src/families/deepseek_v41/engram_remote_serve.zig
+new file mode 100644
+index 0000000000..c6cb6fa644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_remote_serve.zig
+@@ -0,0 +1,88 @@
++//! A small service to engram_link.zig's handshake for tests: the packed tables of a folder in memory, one address, one
++//! client after another. The service that runs is the one in memory-service/; this one shows the reader against real cards.
++const std = @import("std");
++const tp = @import("tp");
++const abi = tp.verbs_abi;
++const sock = tp.sock;
++const link = @import("engram_link.zig");
++const er = @import("engram_rows.zig");
++const manifest = @import("engram_manifest.zig");
++
++/// spoil: one byte of table 2's last record changed. mute: `after_ms` after a client came its queues are gone and its line stays,
++/// as when the cable is out. loading: the answer of a service that is not ready.
++pub const Fault = enum { none, spoil, mute, loading };
++
++/// Serves `dir`'s tables at `host:port` until the process ends.
++pub fn run(a: std.mem.Allocator, io: std.Io, dir: []const u8, host: []const u8, port: u16, fault: Fault, after_ms: u64) !void {
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ dir, manifest.filename }), a, .limited(1 << 20));
++    const m = try manifest.Manifest.parse(a, text);
++    var v = try tp.Verbs.open(null);
++    var ports: [16]tp.roce_verbs.Port = undefined;
++    const card = for (ports[0..tp.roce_verbs.scanPorts(&v, &ports)]) |p| {
++        var nb: [32]u8 = undefined;
++        const ip = p.ipv4 orelse continue;
++        if (std.mem.eql(u8, host, try std.fmt.bufPrint(&nb, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }))) break p;
++    } else return error.NoHca;
++    const ctx = try v.openDevice(card.spec.name[0..card.spec.name_len]);
++    const pd = v.api.ibv_alloc_pd(ctx) orelse return error.VerbsFailed;
++    const cq = v.api.ibv_create_cq(ctx, 16, null, null, 0) orelse return error.VerbsFailed;
++    const gid = try v.gid(ctx, 1, card.spec.gid.?);
++    const attr = try v.port(ctx, 1);
++    var held: [link.max_tables]link.Held = @splat(.{});
++    for (m.tables, 0..) |t, i| {
++        const mem = try std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ dir, t.file }), a, .limited(1 << 40), .fromByteUnits(4096), null);
++        if (fault == .spoil and i == 1) mem[mem.len - 1] ^= 1;
++        const mr = v.api.ibv_reg_mr(pd, mem.ptr, mem.len, abi.access_remote_read) orelse return error.VerbsFailed;
++        held[i] = .{ .addr = @intFromPtr(mem.ptr), .len = mem.len, .rkey = mr.rkey };
++    }
++    const ls = try sock.listen(host, port);
++    std.debug.print("serving {d} tables at {s}:{d}\n", .{ m.tables.len, host, port });
++    while (true) {
++        const fd = try sock.accept(ls, sock.nowNs() + 3600 * std.time.ns_per_s);
++        var h: link.Hello = undefined;
++        sock.recvExact(fd, std.mem.asBytes(&h), sock.nowNs() + 2 * std.time.ns_per_s) catch {
++            sock.close(fd);
++            continue;
++        };
++        var w: link.Welcome = .{ .queues = h.queues, .reads = h.reads, .gid = gid.raw, .mtu = @min(h.mtu, @as(u32, @intCast(attr.active_mtu))) };
++        if (fault == .loading) w.status = .loading;
++        for (0..h.tables) |i| {
++            const want = h.get(i);
++            const at = for (m.tables, 0..) |t, k| {
++                if (std.meta.eql(want, link.Table{ .layer = t.layer, .lo = t.lo, .hi = t.hi, .total = t.total, .size = t.size, .sha = t.sha })) break k;
++            } else {
++                w.status = .identity;
++                _ = try std.fmt.bufPrint(&w.text, "layer {d} is not one I hold", .{want.layer});
++                break;
++            };
++            w.table[i] = held[at];
++        }
++        var qps: [link.max_queues]*abi.Qp = undefined;
++        var made: usize = 0;
++        if (w.status == .ready) for (h.queue[0..h.queues], w.queue[0..h.queues]) |theirs, *mine| {
++            const k = abi.mask;
++            var init: abi.QpInitAttr = .{ .send_cq = cq, .recv_cq = cq, .cap = .{ .max_send_wr = 1, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 0 }, .qp_type = abi.qpt_rc };
++            const q = v.api.ibv_create_qp(pd, &init) orelse return error.VerbsFailed;
++            qps[made] = q;
++            made += 1;
++            var x: abi.QpAttr = .{ .qp_state = abi.qps_init, .port_num = 1, .qp_access_flags = abi.access_remote_read };
++            if (v.api.ibv_modify_qp(q, &x, k.state | k.pkey_index | k.port | k.access_flags) != 0) return error.VerbsFailed;
++            x = .{ .qp_state = abi.qps_rtr, .path_mtu = @intCast(w.mtu), .dest_qp_num = theirs.qpn, .rq_psn = theirs.psn, .min_rnr_timer = 12, .max_dest_rd_atomic = @intCast(h.reads) };
++            x.ah_attr = .{ .grh = .{ .dgid = .{ .raw = h.gid }, .sgid_index = card.spec.gid.?, .hop_limit = 64 }, .is_global = 1, .port_num = 1 };
++            if (v.api.ibv_modify_qp(q, &x, k.state | k.av | k.path_mtu | k.dest_qpn | k.rq_psn | k.max_dest_rd_atomic | k.min_rnr_timer) != 0) return error.VerbsFailed;
++            mine.* = .{ .qpn = q.qp_num, .psn = 77 };
++        };
++        sock.sendAll(fd, std.mem.asBytes(&w)) catch {};
++        std.debug.print("rank {d}: {t}\n", .{ h.rank, w.status });
++        // until the client's end of the line
++        var b: [1]u8 = undefined;
++        if (fault == .mute) {
++            sock.sleepNs(after_ms * std.time.ns_per_ms);
++            for (qps[0..made]) |q| _ = v.api.ibv_destroy_qp(q);
++            made = 0;
++        }
++        sock.recvExact(fd, &b, null) catch {};
++        for (qps[0..made]) |q| _ = v.api.ibv_destroy_qp(q);
++        sock.close(fd);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/engram_remote_test.zig b/zig/src/families/deepseek_v41/engram_remote_test.zig
+new file mode 100644
+index 0000000000..cd19930f9e
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_remote_test.zig
+@@ -0,0 +1,377 @@
++//! engram_remote.zig over the real row reader and real shard files, the other machine a fake in this process: exact
++//! rows in every order of completion, and each way of losing it (gone, frozen, failing, lying) ends in the same rows.
++const std = @import("std");
++const t = std.testing;
++const er = @import("engram_rows.zig");
++const link = @import("engram_link.zig");
++const remote = @import("engram_remote.zig");
++const Rows = @import("engram_rows_linux.zig").Rows;
++const shown = @import("sys").engram_source;
++const nowNs = @import("engram_io.zig").nowNs;
++
++const lo = 1000;
++const count = 30000;
++
++fn byteOf(layer: u64, row: u64, j: u64) u8 {
++    const h = (row * 2654435761 + j * 40503 + layer * 7919) % (1 << 32);
++    return if (j < 256) @truncate(h >> 7) else @intCast(100 + (h >> 9) % 40);
++}
++
++fn image(a: std.mem.Allocator, layer: u64) ![]u8 {
++    const b = try a.alloc(u8, er.header_bytes + count * er.row_bytes);
++    @memset(b, 0);
++    for ([_]u64{ er.magic, layer, lo, lo + count, lo + count + 5, er.row_bytes }, 0..) |v, i| std.mem.writeInt(u64, b[8 * i ..][0..8], v, .little);
++    for (0..count) |k| for (0..er.row_bytes) |j| {
++        b[er.header_bytes + k * er.row_bytes + j] = byteOf(layer, lo + k, j);
++    };
++    return b;
++}
++
++/// The other machine: two tables in memory, four queues that each answer in order but not in step with each other.
++const Fake = struct {
++    a: std.mem.Allocator,
++    tables: [2][]u8,
++    bufs: std.ArrayList(Buf) = .empty,
++    work: std.ArrayList(Read) = .empty,
++    prng: std.Random.DefaultPrng = .init(9),
++    alive: bool = true,
++    room: usize = 1 << 20,
++    /// reads that fail / never land / land on polls still allowed (null: all)
++    fail: bool = false,
++    frozen: bool = false,
++    lands: ?usize = null,
++    no_memory: bool = false,
++    /// asking fails once everything asked before has landed
++    stops: bool = false,
++    /// the next so many looks find nothing, and the thread is then off its core for 30 ms
++    naps: u32 = 0,
++    cuts: u32 = 0,
++    closed: bool = false,
++    taken_after_cut: u32 = 0,
++
++    const Buf = struct { mem: []align(4096) u8, used: bool };
++    const Read = struct { tag: u32, queue: u8, at: []u8, from: []const u8, last: bool };
++
++    fn of(p: *anyopaque) *Fake {
++        return @ptrCast(@alignCast(p));
++    }
++    fn take(p: *anyopaque, n: usize) anyerror![]align(4096) u8 {
++        const f = of(p);
++        if (f.cuts > 0) f.taken_after_cut += 1;
++        if (f.no_memory) return error.OutOfMemory;
++        for (f.bufs.items) |*b| if (!b.used and b.mem.len >= n) {
++            b.used = true;
++            @memset(b.mem, 0xEE); // what a record not waited for would show
++            return b.mem;
++        };
++        const m = try f.a.alignedAlloc(u8, .fromByteUnits(4096), std.mem.alignForward(usize, n, 4096));
++        @memset(m, 0xEE);
++        try f.bufs.append(f.a, .{ .mem = m, .used = true });
++        return m;
++    }
++    fn give(p: *anyopaque, buf: []align(4096) u8) void {
++        const f = of(p);
++        for (f.bufs.items) |*b| if (b.mem.ptr == buf.ptr) {
++            // a buffer with a read still on its way may only come back once the queues are cut
++            for (f.work.items) |w| std.debug.assert(f.cuts > 0 or @intFromPtr(w.at.ptr) < @intFromPtr(b.mem.ptr) or @intFromPtr(w.at.ptr) >= @intFromPtr(b.mem.ptr) + b.mem.len);
++            b.used = false;
++            return;
++        };
++        unreachable;
++    }
++    fn post(p: *anyopaque, tag: u32, ti: u32, first: u64, buf: []align(4096) u8, rows: []const u64, from: usize) link.Failure!link.Posted {
++        const f = of(p);
++        std.debug.assert(f.cuts == 0);
++        if (f.stops and from > 0 and f.work.items.len == 0) return error.EngramRemoteFailed;
++        const n = @min(rows.len - from, f.room -| f.work.items.len, 700);
++        var last: [4]?usize = @splat(null);
++        for (rows[from..][0..n], from..) |row, k| {
++            const q: u8 = @intCast(k / 7 % 4);
++            const src = f.tables[ti][er.header_bytes + (row - first) * er.row_bytes ..][0..er.row_bytes];
++            last[q] = f.work.items.len;
++            f.work.append(f.a, .{ .tag = tag, .queue = q, .at = buf[k * er.row_bytes ..][0..er.row_bytes], .from = src, .last = false }) catch return error.EngramRemoteFailed;
++        }
++        var owed: u32 = 0;
++        for (last) |x| if (x) |i| {
++            f.work.items[i].last = true;
++            owed += 1;
++        };
++        return .{ .records = n, .owed = owed };
++    }
++    fn poll(p: *anyopaque, tags: []u32) link.Failure!usize {
++        const f = of(p);
++        std.debug.assert(f.cuts == 0); // never looked at after the loss
++        if (f.fail) return error.EngramRemoteFailed;
++        if (f.frozen) return 0;
++        if (f.naps > 0) {
++            f.naps -= 1;
++            _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 30_000_000 }, null);
++            return 0;
++        }
++        // queues move on by random stretches, until one of them has finished a batch's part: nothing taken means that
++        // nothing had finished
++        var got: usize = 0;
++        while (got == 0 and f.work.items.len > 0 and f.lands != 0) got = f.stretch(tags);
++        return got;
++    }
++    fn stretch(f: *Fake, tags: []u32) usize {
++        const q: u8 = @intCast(f.prng.random().uintLessThan(u32, 4));
++        var left = 1 + f.prng.random().uintLessThan(usize, 300);
++        if (f.lands) |x| left = @min(left, x);
++        var got: usize = 0;
++        var i: usize = 0;
++        while (i < f.work.items.len and left > 0 and got < tags.len) {
++            const w = f.work.items[i];
++            if (w.queue != q) {
++                i += 1;
++                continue;
++            }
++            @memcpy(w.at, w.from);
++            if (w.last) {
++                tags[got] = w.tag;
++                got += 1;
++            }
++            _ = f.work.orderedRemove(i);
++            left -= 1;
++            if (f.lands) |*x| x.* -= 1;
++        }
++        return got;
++    }
++    fn there(p: *anyopaque) bool {
++        return of(p).alive;
++    }
++    /// The card's last word: what was on its way may have landed anywhere up to now, right or torn.
++    fn cut(p: *anyopaque) void {
++        const f = of(p);
++        for (f.work.items) |w| @memset(w.at, 0xDD);
++        f.work.clearRetainingCapacity();
++        f.cuts += 1;
++    }
++    fn close(p: *anyopaque) void {
++        const f = of(p);
++        f.closed = true;
++        if (f.cuts == 0) cut(p);
++        for (f.bufs.items) |b| {
++            f.a.free(b.mem);
++        }
++        f.bufs.deinit(f.a);
++        f.work.deinit(f.a);
++    }
++    fn as(f: *Fake) link.Link {
++        return .{ .ptr = f, .vtable = &.{ .take = take, .give = give, .post = post, .poll = poll, .there = there, .cut = cut, .close = close } };
++    }
++};
++
++fn anyHolds(r: *const Rows, p: [*]u8) bool {
++    for (r.batches.items) |b| if (b.in_use and b.far != null and b.buf.ptr == p) return true;
++    return false;
++}
++
++const Rig = struct {
++    a: std.mem.Allocator,
++    tmp: std.testing.TmpDir,
++    images: [2][]u8,
++    fake: *Fake,
++    r: *Rows,
++
++    fn open(a: std.mem.Allocator) !Rig {
++        var g: Rig = undefined;
++        g.a = a;
++        g.tmp = std.testing.tmpDir(.{});
++        errdefer g.tmp.cleanup();
++        const io = t.io;
++        g.images = .{ try image(a, 1), try image(a, 14) };
++        for ([_]u32{ 1, 14 }, g.images) |l, b| {
++            var nb: [32]u8 = undefined;
++            try g.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&nb, "engram-l{d}-r0of2.bin", .{l}), .data = b });
++        }
++        const dir = try g.tmp.dir.realPathFileAlloc(io, ".", a);
++        defer a.free(dir);
++        g.r = try Rows.open(a, dir, 0, 2, &.{ 1, 14 }, 4096);
++        g.fake = try a.create(Fake);
++        g.fake.* = .{ .a = a, .tables = g.images };
++        return g;
++    }
++
++    fn on(g: *Rig) !?link.Why {
++        return remote.open(g.r, g.fake.as(), 20 * std.time.ns_per_ms, &.{ lo + 3, lo + 77, 5 });
++    }
++
++    fn close(g: *Rig) void {
++        g.r.close();
++        g.a.destroy(g.fake);
++        for (g.images) |b| g.a.free(b);
++        g.tmp.cleanup();
++    }
++
++    fn pick(g: *Rig, rnd: std.Random, n: usize) ![]i64 {
++        const idx = try g.a.alloc(i64, n);
++        for (idx) |*x| x.* = @intCast(lo + rnd.uintLessThan(u64, count));
++        return idx;
++    }
++
++    /// Table `li`'s rows through the reader, every byte against the arithmetic above.
++    fn expect(g: *Rig, li: usize, idx: []const i64) !void {
++        const out = try g.a.alloc(u16, idx.len * er.values);
++        defer g.a.free(out);
++        const rec = try g.a.alloc(u8, idx.len * er.row_bytes);
++        defer g.a.free(rec);
++        try g.r.rowsWithRecords(li, idx, out, rec);
++        const layer: u64 = if (li == 0) 1 else 14;
++        for (idx, 0..) |row, k| for (0..er.row_bytes) |j| if (rec[k * er.row_bytes + j] != byteOf(layer, @intCast(row), j)) {
++            std.debug.print("table {d} row {d} byte {d}: {x}\n", .{ li, row, j, rec[k * er.row_bytes + j] });
++            return error.WrongRow;
++        };
++    }
++};
++
++test "engram remote: rows asked over the link equal the table, whatever order the queues finish in" {
++    var g = try Rig.open(t.allocator);
++    defer g.close();
++    try t.expectEqual(@as(?link.Why, null), try g.on());
++    var prng = std.Random.DefaultPrng.init(1);
++    const rnd = prng.random();
++    g.fake.room = 1500; // the queues fill: a batch is asked in parts
++    for (0..60) |round| {
++        const n = if (round % 5 == 0) 6000 + rnd.uintLessThan(usize, 3000) else 1 + rnd.uintLessThan(usize, 200);
++        const next = try g.pick(rnd, n);
++        defer t.allocator.free(next);
++        // both tables asked ahead, others read in between, then these
++        for (0..2) |li| try g.r.issue(li, next);
++        const now = try g.pick(rnd, 40);
++        defer t.allocator.free(now);
++        for (0..2) |li| try g.expect(li, now);
++        for (0..2) |li| try g.expect(li, next);
++    }
++    try t.expect(g.r.remote == .on);
++    try t.expectEqual(@as(u32, 0), g.fake.cuts);
++    for (g.fake.bufs.items) |b| try t.expect(!b.used or g.fake.work.items.len > 0 or anyHolds(g.r, b.mem.ptr)); // none leaked
++}
++
++test "engram remote: lost with a piece on its way and another table's batch pending, the same call returns the rows" {
++    for ([_]link.Why{ .closed, .failed, .late, .memory }) |how| for ([_]?usize{ 0, 1, 2500, 9000 }) |lands| {
++        var g = try Rig.open(t.allocator);
++        defer g.close();
++        try t.expectEqual(@as(?link.Why, null), try g.on());
++        const lost0 = shown.lost.load(.monotonic);
++        var prng = std.Random.DefaultPrng.init(2);
++        const rnd = prng.random();
++        const small = try g.pick(rnd, 100);
++        defer t.allocator.free(small);
++        try g.expect(0, small);
++        // 12,000 rows of table 1 and 5,000 of table 14 on their way, some landed, some batches complete
++        const big = try g.pick(rnd, 12000);
++        defer t.allocator.free(big);
++        const other = try g.pick(rnd, 5000);
++        defer t.allocator.free(other);
++        g.fake.lands = lands;
++        try g.r.issue(1, small);
++        try g.r.issue(0, big);
++        try g.r.issue(1, other);
++        switch (how) {
++            .closed => g.fake.alive = false,
++            .failed => g.fake.fail = true,
++            .late => g.fake.frozen = true,
++            else => g.fake.no_memory = true,
++        }
++        const t0 = nowNs();
++        if (how == .memory) {
++            g.fake.lands = null;
++            const more = try g.pick(rnd, 9000);
++            defer t.allocator.free(more);
++            try g.expect(0, more);
++        }
++        try g.expect(0, big);
++        try g.expect(1, other);
++        try g.expect(1, small);
++        try g.expect(0, small);
++        try t.expect(g.r.remote == .lost);
++        try t.expectEqual(lost0 + 1, shown.lost.load(.monotonic));
++        try t.expectEqual(@as(u32, 1), g.fake.cuts);
++        if (how == .late) try t.expect(nowNs() - t0 >= 19 * std.time.ns_per_ms);
++        // it never goes back, and the link's memory is not asked for again
++        g.fake.alive = true;
++        g.fake.frozen = false;
++        g.fake.fail = false;
++        for (0..5) |_| {
++            const more = try g.pick(rnd, 3000);
++            defer t.allocator.free(more);
++            for (0..2) |li| try g.r.issue(li, more);
++            for (0..2) |li| try g.expect(li, more);
++        }
++        try t.expectEqual(@as(u32, 0), g.fake.taken_after_cut);
++    };
++}
++
++test "engram remote: lost half asked for, with all that was asked landed, the drive still reads the batch" {
++    var g = try Rig.open(t.allocator);
++    defer g.close();
++    try t.expectEqual(@as(?link.Why, null), try g.on());
++    g.fake.room = 1;
++    g.fake.stops = true;
++    var prng = std.Random.DefaultPrng.init(6);
++    const idx = try g.pick(prng.random(), 200);
++    defer t.allocator.free(idx);
++    try g.expect(1, idx);
++    try t.expect(g.r.remote == .lost);
++}
++
++test "engram remote: gone between two windows, the next read sees it before it asks" {
++    var g = try Rig.open(t.allocator);
++    defer g.close();
++    try t.expectEqual(@as(?link.Why, null), try g.on());
++    g.fake.alive = false;
++    var prng = std.Random.DefaultPrng.init(3);
++    const idx = try g.pick(prng.random(), 500);
++    defer t.allocator.free(idx);
++    try g.expect(0, idx);
++    try t.expect(g.r.remote == .lost);
++    try t.expectEqual(@as(usize, 0), g.fake.work.items.len);
++}
++
++test "engram remote: a thread that looks 100 ms late finds its rows and loses nothing" {
++    var g = try Rig.open(t.allocator);
++    defer g.close();
++    try t.expectEqual(@as(?link.Why, null), try g.on());
++    var prng = std.Random.DefaultPrng.init(4);
++    const idx = try g.pick(prng.random(), 300);
++    defer t.allocator.free(idx);
++    try g.r.issue(0, idx);
++    _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100_000_000 }, null);
++    try g.expect(0, idx);
++    try t.expect(g.r.remote == .on);
++}
++
++test "engram remote: off its core for longer than the limit right after a look, a thread finds its rows at the next one" {
++    var g = try Rig.open(t.allocator);
++    defer g.close();
++    g.fake.naps = 1; // while the opening compares
++    try t.expectEqual(@as(?link.Why, null), try g.on());
++    var prng = std.Random.DefaultPrng.init(5);
++    for ([_]enum { rows, drain, ask }{ .rows, .drain, .ask }) |where| {
++        const idx = try g.pick(prng.random(), 300);
++        defer t.allocator.free(idx);
++        g.fake.room = if (where == .ask) 64 else 1 << 20;
++        if (where == .ask) g.fake.naps = 2; // the first look is the one before anything is asked
++        try g.r.issue(0, idx);
++        if (where != .ask) g.fake.naps = 1;
++        if (where == .drain) for (g.r.batches.items, 0..) |b, bi| if (b.in_use) try g.r.drain(@intCast(bi));
++        try g.expect(0, idx);
++        try t.expectEqual(@as(u32, 0), g.fake.naps);
++        try t.expect(g.r.remote == .on);
++    }
++}
++
++test "engram remote: a table with one wrong byte is not used" {
++    // the first record, the last, one of the manifest's
++    for ([_]u64{ 0, count - 1, 77 }) |row| {
++        var g = try Rig.open(t.allocator);
++        defer g.close();
++        const theirs = try t.allocator.dupe(u8, g.images[1]);
++        defer t.allocator.free(theirs);
++        theirs[er.header_bytes + row * er.row_bytes + 263] ^= 1;
++        g.fake.tables[1] = theirs;
++        try t.expectEqual(link.Why.identity, (try g.on()).?);
++        try t.expect(g.fake.closed and g.r.remote == .off);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/engram_remote_verbs.zig b/zig/src/families/deepseek_v41/engram_remote_verbs.zig
+new file mode 100644
+index 0000000000..2bd8e769c1
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_remote_verbs.zig
+@@ -0,0 +1,286 @@
++//! TF_DSV41_ENGRAM_REMOTE's network card side: the handshake with the service on the other machine (engram_link.zig) and
++//! one-sided RDMA reads of single records from its memory. No program over there runs for a row.
++//!
++//! Sixteen queues: eight for the small batches of a written word, eight for a prompt piece's thousands of records, so a
++//! round's few rows never wait behind a piece that is being read ahead. A queue has at most 16 reads on the wire; what is
++//! posted beyond that the card sends as answers come in, without this program.
++const std = @import("std");
++const quiet = @import("builtin").is_test;
++const tp = @import("tp");
++const abi = tp.verbs_abi;
++const sock = tp.sock;
++const link = @import("engram_link.zig");
++const format = @import("engram_rows.zig");
++const c = std.c;
++const page = format.page;
++const row_bytes = format.row_bytes;
++const log = std.log.scoped(.dsv41);
++
++const queues = link.max_queues;
++const small_queues = 8;
++/// A batch of more records than this is a prompt piece's (a round's widest window is 128 tokens, 1,536 records).
++const small_rows = 1536;
++/// Records posted at a time; the last of them reports.
++const stretch = 64;
++const depth = 4096; // records a queue holds: two tables of a piece and the piece read ahead fit
++const cq_depth = 8192;
++const reads_in_flight = 16;
++/// 4.096 us << 10: an answer that is lost is asked for again after 4 ms (up to four times that), inside the 50 ms limit.
++const ack_timeout = 10;
++const start_ns = 2 * std.time.ns_per_s;
++const wr_rdma_read = 4;
++
++const Buf = struct { mem: []align(page) u8, mr: *abi.Mr, used: bool };
++
++pub const Remote = struct {
++    gpa: std.mem.Allocator,
++    v: tp.Verbs,
++    fd: sock.Fd,
++    ctx: *abi.Context,
++    pd: *abi.Pd,
++    cq: *abi.Cq,
++    qp: [queues]?*abi.Qp = @splat(null),
++    held: [link.max_tables]link.Held,
++    /// records a queue still has room for, and completions not yet taken
++    room: [queues]u32 = @splat(depth),
++    owed: u32 = 0,
++    next: [2]u32 = .{ 0, 0 },
++    bufs: std.ArrayList(Buf) = .empty,
++    last_status: c_int = 0,
++
++    fn of(p: *anyopaque) *Remote {
++        return @ptrCast(@alignCast(p));
++    }
++
++    pub fn asLink(m: *Remote) link.Link {
++        return .{ .ptr = m, .vtable = &.{ .take = take, .give = give, .post = post, .poll = poll, .there = there, .cut = cut, .close = close } };
++    }
++
++    fn take(p: *anyopaque, n: usize) anyerror![]align(page) u8 {
++        const m = of(p);
++        var best: ?*Buf = null;
++        for (m.bufs.items) |*b| if (!b.used and b.mem.len >= n and (best == null or b.mem.len < best.?.mem.len)) {
++            best = b;
++        };
++        const b = best orelse try m.grow(n);
++        b.used = true;
++        return b.mem;
++    }
++
++    /// One more registered buffer of the next power of two from 64 KiB.
++    fn grow(m: *Remote, n: usize) !*Buf {
++        const size = try std.math.ceilPowerOfTwo(usize, @max(n, 64 << 10));
++        const mem = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(page), size);
++        errdefer std.heap.page_allocator.free(mem);
++        @memset(mem, 0);
++        try m.bufs.ensureUnusedCapacity(m.gpa, 1);
++        const mr = m.v.api.ibv_reg_mr(m.pd, mem.ptr, mem.len, abi.access_local_write) orelse return error.VerbsFailed;
++        m.bufs.appendAssumeCapacity(.{ .mem = mem, .mr = mr, .used = false });
++        return &m.bufs.items[m.bufs.items.len - 1];
++    }
++
++    fn give(p: *anyopaque, buf: []align(page) u8) void {
++        for (of(p).bufs.items) |*b| if (b.mem.ptr == buf.ptr) {
++            b.used = false;
++            return;
++        };
++        unreachable;
++    }
++
++    fn post(p: *anyopaque, tag: u32, ti: u32, lo: u64, buf: []align(page) u8, rows: []const u64, from: usize) link.Failure!link.Posted {
++        const m = of(p);
++        const lkey = for (m.bufs.items) |b| {
++            if (b.mem.ptr == buf.ptr) break b.mr.lkey;
++        } else unreachable;
++        const bulk = rows.len > small_rows;
++        const first: u32 = if (bulk) small_queues else 0;
++        const count: u32 = if (bulk) queues - small_queues else small_queues;
++        // a small batch is spread so that every queue has as few on it as can be
++        const part: usize = if (bulk) stretch else std.math.clamp(std.math.divCeil(usize, rows.len, count) catch unreachable, 1, stretch);
++        const base = m.held[ti].addr + format.header_bytes;
++        const rkey = m.held[ti].rkey;
++        var wr: [stretch]abi.SendWr = undefined;
++        var sge: [stretch]abi.Sge = undefined;
++        var at = from;
++        var owed: u32 = 0;
++        var full: u32 = 0;
++        while (at < rows.len and full < count and m.owed < cq_depth - 1) {
++            const q = first + m.next[@intFromBool(bulk)];
++            m.next[@intFromBool(bulk)] = (m.next[@intFromBool(bulk)] + 1) % count;
++            const n = @min(part, rows.len - at);
++            if (m.room[q] < n) {
++                full += 1;
++                continue;
++            }
++            full = 0;
++            for (rows[at..][0..n], at.., 0..) |row, k, i| {
++                sge[i] = .{ .addr = @intFromPtr(buf.ptr) + k * row_bytes, .length = row_bytes, .lkey = lkey };
++                wr[i] = .{
++                    .wr_id = 0,
++                    .next = if (i + 1 < n) &wr[i + 1] else null,
++                    .sg_list = @ptrCast(&sge[i]),
++                    .num_sge = 1,
++                    .opcode = wr_rdma_read,
++                    .send_flags = if (i + 1 == n) abi.send_signaled else 0,
++                    .remote_addr = base + (row - lo) * row_bytes,
++                    .rkey = rkey,
++                };
++            }
++            wr[n - 1].wr_id = @as(u64, tag) << 32 | q << 16 | @as(u32, @intCast(n));
++            var bad: ?*abi.SendWr = null;
++            if (m.ctx.ops.post_send(m.qp[q].?, &wr[0], &bad) != 0) return error.EngramRemoteFailed;
++            m.room[q] -= @intCast(n);
++            m.owed += 1;
++            owed += 1;
++            at += n;
++        }
++        return .{ .records = at - from, .owed = owed };
++    }
++
++    fn poll(p: *anyopaque, tags: []u32) link.Failure!usize {
++        const m = of(p);
++        if (m.owed == 0) return 0;
++        var wc: [64]abi.Wc = undefined;
++        const n = m.ctx.ops.poll_cq(m.cq, @intCast(@min(tags.len, wc.len)), &wc);
++        if (n < 0) return error.EngramRemoteFailed;
++        for (wc[0..@intCast(n)], tags[0..@intCast(n)]) |w, *tag| {
++            if (w.status != abi.wc_success) {
++                m.last_status = w.status;
++                if (!quiet) log.err("engram: a read from the other machine failed: {s} (status {d}, vendor {d})", .{ m.v.statusText(w.status), w.status, w.vendor_err });
++                return error.EngramRemoteFailed;
++            }
++            tag.* = @intCast(w.wr_id >> 32);
++            m.room[@as(u16, @truncate(w.wr_id >> 16))] += @as(u16, @truncate(w.wr_id));
++            m.owed -= 1;
++        }
++        return @intCast(n);
++    }
++
++    /// The service sends nothing after its one answer: a byte, an end or an error is the end of the line.
++    fn there(p: *anyopaque) bool {
++        var b: [1]u8 = undefined;
++        const n = c.recv(of(p).fd, &b, 1, std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT);
++        return n < 0 and (std.posix.errno(n) == .AGAIN or std.posix.errno(n) == .INTR);
++    }
++
++    fn cut(p: *anyopaque) void {
++        const m = of(p);
++        for (&m.qp) |*q| if (q.*) |x| {
++            _ = m.v.api.ibv_destroy_qp(x);
++            q.* = null;
++        };
++        if (m.fd >= 0) sock.close(m.fd);
++        m.fd = -1;
++    }
++
++    fn close(p: *anyopaque) void {
++        const m = of(p);
++        cut(p); // before the memory goes
++        for (m.bufs.items) |b| {
++            _ = m.v.api.ibv_dereg_mr(b.mr);
++            std.heap.page_allocator.free(b.mem);
++        }
++        m.bufs.deinit(m.gpa);
++        _ = m.v.api.ibv_destroy_cq(m.cq);
++        _ = m.v.api.ibv_dealloc_pd(m.pd);
++        _ = m.v.api.ibv_close_device(m.ctx);
++        m.v.close();
++        m.gpa.destroy(m);
++    }
++
++    fn modify(m: *Remote, q: *abi.Qp, a: abi.QpAttr, bits: c_int) !void {
++        var x = a;
++        if (m.v.api.ibv_modify_qp(q, &x, bits) != 0) return error.VerbsFailed;
++    }
++};
++
++pub const Opened = union(enum) { link: link.Link, no: link.Why };
++
++/// Connects to the service at `s` for this rank's `tables`. Not there, still loading, other tables, no card: `no`.
++pub fn open(gpa: std.mem.Allocator, s: link.Settings, rank: u32, world: u32, tables: []const link.Table) !Opened {
++    if (tables.len == 0 or tables.len > link.max_tables) return error.BadEngramRemote;
++    const until = sock.nowNs() + start_ns; // the connect, the question and the answer together
++    const fd = sock.connect(s.host, s.port, until) catch return .{ .no = .absent };
++    var keep_fd = false;
++    defer if (!keep_fd) sock.close(fd);
++
++    var v = tp.Verbs.open(null) catch return .{ .no = .device };
++    var keep = false;
++    defer if (!keep) v.close();
++    const port = cardOf(&v, fd) orelse return .{ .no = .device };
++    const ctx = v.openDevice(port.spec.name[0..port.spec.name_len]) catch return .{ .no = .device };
++    defer if (!keep) {
++        _ = v.api.ibv_close_device(ctx);
++    };
++    const attr = v.port(ctx, 1) catch return .{ .no = .device };
++    const gid = v.gid(ctx, 1, port.spec.gid.?) catch return .{ .no = .device };
++    const pd = v.api.ibv_alloc_pd(ctx) orelse return .{ .no = .device };
++    defer if (!keep) {
++        _ = v.api.ibv_dealloc_pd(pd);
++    };
++    const cq = v.api.ibv_create_cq(ctx, cq_depth, null, null, 0) orelse return .{ .no = .device };
++    defer if (!keep) {
++        _ = v.api.ibv_destroy_cq(cq);
++    };
++    const m = try gpa.create(Remote);
++    defer if (!keep) gpa.destroy(m);
++    m.* = .{ .gpa = gpa, .v = v, .fd = fd, .ctx = ctx, .pd = pd, .cq = cq, .held = @splat(.{}) };
++    defer if (!keep) for (m.qp) |q| if (q) |x| {
++        _ = v.api.ibv_destroy_qp(x);
++    };
++
++    var hello: link.Hello = .{ .rank = rank, .world = world, .tables = @intCast(tables.len), .queues = queues, .reads = reads_in_flight, .gid = gid.raw, .mtu = @intCast(attr.active_mtu) };
++    hello.set(tables);
++    const k = abi.mask;
++    for (&m.qp, &hello.queue) |*slot, *q| {
++        var init: abi.QpInitAttr = .{ .send_cq = cq, .recv_cq = cq, .cap = .{ .max_send_wr = depth, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 0 }, .qp_type = abi.qpt_rc };
++        const x = v.api.ibv_create_qp(pd, &init) orelse return .{ .no = .device };
++        slot.* = x;
++        q.* = .{ .qpn = x.qp_num, .psn = (x.qp_num *% 2654435761) & 0xffffff };
++        m.modify(x, .{ .qp_state = abi.qps_init, .port_num = 1, .qp_access_flags = abi.access_local_write }, k.state | k.pkey_index | k.port | k.access_flags) catch return .{ .no = .device };
++    }
++    sock.sendBefore(fd, std.mem.asBytes(&hello), until) catch return .{ .no = .absent };
++    var w: link.Welcome = undefined;
++    sock.recvExact(fd, std.mem.asBytes(&w), until) catch return .{ .no = .absent };
++    if (w.check(&hello)) |why| {
++        if (!quiet) log.err("engram: the service at {s}:{d} says no ({s}): \"{s}\"", .{ s.host, s.port, why.text(), w.reason() });
++        return .{ .no = why };
++    }
++    for (m.qp, w.queue, hello.queue) |q, theirs, mine| {
++        var a: abi.QpAttr = .{ .qp_state = abi.qps_rtr, .path_mtu = @intCast(w.mtu), .dest_qp_num = theirs.qpn, .rq_psn = theirs.psn, .min_rnr_timer = 12, .max_dest_rd_atomic = 1 };
++        a.ah_attr = .{ .grh = .{ .dgid = .{ .raw = w.gid }, .sgid_index = port.spec.gid.?, .hop_limit = 64 }, .is_global = 1, .port_num = 1 };
++        m.modify(q.?, a, k.state | k.av | k.path_mtu | k.dest_qpn | k.rq_psn | k.max_dest_rd_atomic | k.min_rnr_timer) catch return .{ .no = .device };
++        a = .{ .qp_state = abi.qps_rts, .sq_psn = mine.psn, .timeout = ack_timeout, .retry_cnt = 7, .rnr_retry = 7, .max_rd_atomic = @intCast(w.reads) };
++        m.modify(q.?, a, k.state | k.sq_psn | k.timeout | k.retry_cnt | k.rnr_retry | k.max_qp_rd_atomic) catch return .{ .no = .device };
++    }
++    m.held = w.table;
++    // a round's sizes and a piece's, two tables each, now and read ahead: registered here, not in the first round
++    for ([_]usize{ 64 << 10, 512 << 10, 8 << 20 }) |size| for (0..4) |_| {
++        _ = m.grow(size) catch {
++            for (m.bufs.items) |b| {
++                _ = v.api.ibv_dereg_mr(b.mr);
++                std.heap.page_allocator.free(b.mem);
++            }
++            m.bufs.deinit(gpa);
++            return .{ .no = .memory };
++        };
++    };
++    keep = true;
++    keep_fd = true;
++    if (!quiet) log.info("engram: rows from {s}:{d} over {s} ({d} queues, {d} reads each on the wire, packets of {d}, retransmit after {d} us, a batch late after {d} ms): {s}", .{
++        s.host,                                 s.port,                          port.spec.name[0..port.spec.name_len], queues, w.reads, @as(u32, 128) << @intCast(w.mtu),
++        (@as(u64, 4096) << ack_timeout) / 1000, s.limit_ns / std.time.ns_per_ms, w.reason(),
++    });
++    return .{ .link = m.asLink() };
++}
++
++/// The card whose RoCE v2 address is this end of `fd`: the link the service is on, and never another.
++fn cardOf(v: *const tp.Verbs, fd: sock.Fd) ?tp.roce_verbs.Port {
++    var addr: std.posix.sockaddr.in = undefined;
++    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
++    if (c.getsockname(fd, @ptrCast(&addr), &len) != 0) return null;
++    const mine = std.mem.toBytes(addr.addr);
++    var ports: [16]tp.roce_verbs.Port = undefined;
++    for (ports[0..tp.roce_verbs.scanPorts(v, &ports)]) |p| if (p.active and p.ipv4 != null and std.mem.eql(u8, &p.ipv4.?, &mine)) return p;
++    return null;
++}
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index f99c6ecc6e..1704e17d59 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -13,6 +13,7 @@ const merge_gap = format.merge_gap;
+ const page = format.page;
+ const fillTable = format.fillTable;
+ const engram_io = @import("engram_io.zig");
++const link = @import("engram_link.zig");
+ const Batch = engram_io.Batch;
+ const Table = engram_io.Table;
+ const Pool = engram_io.Pool;
+@@ -45,6 +46,9 @@ pub const Rows = struct {
+     want: std.ArrayList(u32) = .empty,
+     last_io_ns: std.atomic.Value(u64) = .init(0),
+     ka: ?*engram_io.Keepalive = null,
++    /// TF_DSV41_ENGRAM_REMOTE: the rows from another machine's memory while `on` (engram_remote.zig)
++    remote: link.State = .off,
++    limit_ns: u64 = 0,
+ 
+     /// Opens rank `rank` of `world`'s shard of every Engram layer in `layer_ids` under `dir`, `cap` records a layer.
+     pub fn open(gpa: std.mem.Allocator, dir: []const u8, rank: u32, world: u32, layer_ids: []const u32, cap: u32) !*Rows {
+@@ -162,6 +166,7 @@ pub const Rows = struct {
+             b.read = true;
+         };
+         r.settle(null);
++        @import("engram_remote.zig").close(r); // every batch that lay in its memory is gone
+         r.stopPool();
+         if (r.ring) |*g| g.deinit();
+         if (r.aio) |*a| a.deinit();
+@@ -182,6 +187,7 @@ pub const Rows = struct {
+ 
+     fn keepaliveFn(p: *anyopaque, now_ns: u64) void {
+         const r: *Rows = @ptrCast(@alignCast(p));
++        if (r.remote == .on) return; // the drive may sleep: nothing is read from it
+         if (r.ka) |ka| ka.touch(now_ns);
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 77c1071e74..174cc6e6f3 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 135, 79, 45, 59 }, counts);
++    try t.expectEqual([4]usize{ 136, 80, 45, 60 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -228,6 +228,10 @@ test "DeepSeek strict env: prepared-only is opt-in and its selector accepts a co
+     try t.expect(!try e.value(bool, "TF_DSV41_PREPARED_ONLY", "0", false));
+     try check("TF_DSV41_PREPARED_ONLY", "1", true);
+     try check("TF_DSV41_PREPARED_ONLY", "2", false);
++    try check("TF_DSV41_ENGRAM_REMOTE_LIMIT_MS", "50", true);
++    try check("TF_DSV41_ENGRAM_REMOTE_LIMIT_MS", "0", false);
++    try check("TF_DSV41_ENGRAM_REMOTE_LIMIT_MS", "1001", false);
++    try check("TF_DSV41_ENGRAM_REMOTE_REQUIRE", "2", false);
+     try check("TF_DSV41_ADMIT_READERS", "16", true);
+     try check("TF_DSV41_ADMIT_READERS", "3", false);
+     try check("TF_DSV41_PREPARED_READERS", "8", true);
+diff --git a/zig/src/families/deepseek_v41/forward_engram.zig b/zig/src/families/deepseek_v41/forward_engram.zig
+index c42bd6b175..2ff5d2265f 100644
+--- a/zig/src/families/deepseek_v41/forward_engram.zig
++++ b/zig/src/families/deepseek_v41/forward_engram.zig
+@@ -85,6 +85,7 @@ pub fn engramSource(f: *Forward, h: *const eh.Host) !?eh.Source {
+         if (try @import("sys").environment.path("TF_DSV41_ENGRAM_DIR", @import("sys").environment.Process.get(.{}, "TF_DSV41_ENGRAM_DIR"))) |dir| {
+             const cap = try @import("env_validate.zig").engramCache(@import("sys").environment.rawText("TF_DSV41_ENGRAM_CACHE"));
+             f.engram_rows = if (inplace) try openReleaseRows(f, h.layer_ids, dir, cap) else try er.Rows.open(f.gpa, dir, f.comm.rank(), f.comm.world(), h.layer_ids, cap);
++            if (@import("builtin").os.tag == .linux) try @import("engram_remote_open.zig").fromSetting(f.gpa, std.Io.Threaded.global_single_threaded.io(), f.engram_rows.?, dir, f.comm.rank(), f.comm.world());
+             std.log.scoped(.dsv41).info("engram: rows from {s}{s} (io_uring {s}, {d} records a layer cached)", .{ dir, if (inplace) " in place" else "", if (@hasField(er.Rows, "ring") and f.engram_rows.?.ring != null) "on" else "off", cap });
+         } else if (inplace) return error.EngramInplaceNeedsDirectory else if (!quiet) std.log.scoped(.dsv41).warn("engram: TF_DSV41_ENGRAM_DIR unset: synthetic index rows (the forward gate's), not the model's table", .{});
+         f.engram_opened = true;
+diff --git a/zig/src/families/deepseek_v41/shared_test.zig b/zig/src/families/deepseek_v41/shared_test.zig
+index 20e03c0269..d1b4d1fa2e 100644
+--- a/zig/src/families/deepseek_v41/shared_test.zig
++++ b/zig/src/families/deepseek_v41/shared_test.zig
+@@ -8,6 +8,8 @@ test {
+     if (@import("builtin").os.tag == .macos) _ = @import("engram_rows_darwin_test.zig");
+     if (@import("builtin").os.tag == .linux) {
+         _ = @import("engram_dio_test.zig");
++        _ = @import("engram_link.zig");
++        _ = @import("engram_remote_test.zig");
+         _ = @import("engram_inplace_test.zig");
+     }
+     if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) _ = @import("engram_pack_test.zig");
+diff --git a/zig/src/platform/engram_source.zig b/zig/src/platform/engram_source.zig
+new file mode 100644
+index 0000000000..058b8e61d8
+--- /dev/null
++++ b/zig/src/platform/engram_source.zig
+@@ -0,0 +1,28 @@
++//! Where DeepSeek's Engram rows come from in this process, for /metrics: written by the row reader, read by the server.
++const std = @import("std");
++
++/// 0: the drive, as without TF_DSV41_ENGRAM_REMOTE. 1: another machine's memory. 2: that machine was lost, the drive.
++pub var state: std.atomic.Value(u32) = .init(0);
++pub var lost: std.atomic.Value(u64) = .init(0);
++/// Rows asked from each side while the setting is on.
++pub var remote_rows: std.atomic.Value(u64) = .init(0);
++pub var drive_rows: std.atomic.Value(u64) = .init(0);
++
++/// The families, only while the setting is on.
++pub fn render(w: *std.Io.Writer) !void {
++    const s = state.load(.monotonic);
++    if (s == 0) return;
++    try w.print(
++        \\# HELP tensorfold:engram_remote_state Engram rows of this rank: 1 from the other machine's memory, 2 that machine was lost and the drive serves them.
++        \\# TYPE tensorfold:engram_remote_state gauge
++        \\tensorfold:engram_remote_state {d}
++        \\# HELP tensorfold:engram_remote_lost_total Times the other machine was lost, a start without it included.
++        \\# TYPE tensorfold:engram_remote_lost_total counter
++        \\tensorfold:engram_remote_lost_total {d}
++        \\# HELP tensorfold:engram_rows_read_total Engram rows of this rank read, by source, while TF_DSV41_ENGRAM_REMOTE is set.
++        \\# TYPE tensorfold:engram_rows_read_total counter
++        \\tensorfold:engram_rows_read_total{{source="remote"}} {d}
++        \\tensorfold:engram_rows_read_total{{source="drive"}} {d}
++        \\
++    , .{ s, lost.load(.monotonic), remote_rows.load(.monotonic), drive_rows.load(.monotonic) });
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index b2657945f0..56cc7e5927 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -162,6 +162,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ENGRAM_VERIFY", .scope = .metal, .kind = .word, .words = &.{ "sample", "full" }, .forms = "sample or full (full also checks every byte of the Engram tables at boot)" },
+     .{ .name = "TF_DSV41_ENGRAM_CACHE", .scope = .dsv41, .kind = .u32, .forms = "a whole Engram record count a layer from 0 to 4294967295 (default 4194304)" },
+     .{ .name = "TF_DSV41_ENGRAM_KEEPALIVE_MS", .scope = .dsv41, .kind = .u32, .max = 5000, .forms = "active-inference NVMe APST keepalive interval in ms (default 25; 0 disables)" },
++    .{ .name = "TF_DSV41_ENGRAM_REMOTE", .scope = .dsv41, .kind = .path, .trim = " \t", .forms = "blank (off), this rank's address:port, or one a rank in rank order with commas" },
++    .{ .name = "TF_DSV41_ENGRAM_REMOTE_REQUIRE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1: no start without the service)" },
++    .{ .name = "TF_DSV41_ENGRAM_REMOTE_LIMIT_MS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 1000, .forms = "milliseconds from 1 to 1000 (default 50)" },
+     .{ .name = "TF_DSV41_ENGRAM_CPU", .scope = .dsv41, .kind = .word, .trim = " \t", .words = &.{ "auto", "off" }, .forms = "auto or off (auto: the Engram worker on a fast core of its own, the NVMe keep-alive on a slow one; default off)" },
+     .{ .name = "TF_DSV41_ENGRAM_SPIN_US", .scope = .dsv41, .kind = .u32, .max = 20000, .forms = "microseconds from 0 to 20000 the Engram worker watches for the next job after reading ahead (default 0)" },
+     .{ .name = "TF_DSV41_MARKOV_GPU", .scope = .metal, .kind = .flag, .forms = "0 or 1 (0 draws DSpark drafts on the host from each row's 64 best logits; default 1)" },
+diff --git a/zig/src/platform/sys.zig b/zig/src/platform/sys.zig
+index 22d7b6d8c0..2ac4de4175 100644
+--- a/zig/src/platform/sys.zig
++++ b/zig/src/platform/sys.zig
+@@ -19,6 +19,7 @@ pub const folder_lock = @import("folder_lock.zig");
+ pub const credential = @import("credential.zig");
+ /// The rank group's key and the proof every rank connection makes before its first protocol byte.
+ pub const rank_auth = @import("rank_auth.zig");
++pub const engram_source = @import("engram_source.zig");
+ 
+ /// std.posix, or its sockets, signals and limits over Winsock and console events.
+ pub const posix = if (windows) @import("win_posix.zig") else std.posix;
+diff --git a/zig/src/server/status_routes.zig b/zig/src/server/status_routes.zig
+index ca381505e3..1c7cadd9fc 100644
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -211,6 +211,7 @@ fn scrape(srv: *Server, out: *std.Io.Writer.Allocating, snap: api.load_ledger.Sn
+     @import("load_metrics.zig").render(&out.writer, snap, .{ .model = name, .backend = srv.config.identity.backend, .version = srv.config.identity.version }) catch return false;
+     if (srv.config.admission.enabled()) @import("metrics.zig").renderAdmission(&out.writer, srv.admission.snapshot(srv.io)) catch return false;
+     if (srv.switch_state) |sw| model_switch.renderMetric(&out.writer, sw) catch return false;
++    @import("sys").engram_source.render(&out.writer) catch return false;
+     @import("load_metrics.zig").renderConnections(&out.writer, srv.open_connections.load(.acquire)) catch return false;
+     return true;
+ }

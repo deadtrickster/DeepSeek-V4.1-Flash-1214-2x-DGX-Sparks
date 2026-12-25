@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:57:40 -0500
+Subject: [PATCH 239/247] dsv41 0239: short prompts put a long one off for at
+ most four reading turns in a row
+
+Mends ENDING_FIRST: a stream of short requests could have held a long prompt for good.
+---
+ docs/environment.md                           |  2 +-
+ zig/src/families/deepseek_v41/kv/sched.zig    | 30 ++++++++++++-------
+ .../deepseek_v41/kv/sched_crash_test.zig      | 28 ++++++++---------
+ 3 files changed, 35 insertions(+), 25 deletions(-)
+
+diff --git a/docs/environment.md b/docs/environment.md
+index aeb05f55ea..31a9f86b93 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -684,7 +684,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_MHC_SITE_ROWS` | a whole count 0 or 256..4096, a multiple of 16 (default 0) |
+ | `TF_DSV41_PF_GROUP` | a whole count 0 or 2..4 (default 0): while one prompt is read and nothing else runs, this many pieces of 2,048 rows go through a layer together: attention, KV store, index and mHC a piece at a time as before, the routed experts once for all, so their weights leave memory once. The same bits with the same expert kernels. Takes about 1.3 GiB while such a prompt is read (4 pieces; 1.0 with `TF_DSV41_PF_MOE_FP8=1`); if that would leave less than `TF_DSV41_PF_WS_FLOOR_GIB` on a rank, the pieces run one at a time. Needs `TF_DSV41_PREFILL=replay` and `TF_DSV41_GM_V2=1`; not with `TF_DSV41_PF_4K`, `TF_DSV41_PF_TBO` or `TF_DSV41_PF_OVERLAP` |
+ | `TF_DSV41_PF_GROUP_SIDE` | 0 or 1 (default 0). 1: a group's exchanges travel on the side stream while another piece of the group computes; the same calls on the same bytes in another order, about 20 MiB more while such a prompt is read. Needs `TF_DSV41_PF_GROUP`, `TF_DSV41_BRANCHES=1` and two ranks |
+-| `TF_DSV41_ENDING_FIRST` | 0 or 1 (default 0). 1: while a waiting prompt can end its reading within a round, no longer one gets rows beside it, so a short request's first word does not wait for up to two pieces of a long prompt. The same rows are read, in another order. At most 4 reading turns in a row: the next one gives the oldest prompt half its rows, so short requests without end cannot hold a long prompt back. Refused with TF_DSV41_PREFILL_OLDEST_PCT |
++| `TF_DSV41_ENDING_FIRST` | 0 or 1 (default 0). 1: while a waiting prompt can end its reading within a round, no longer one gets rows beside it, so a short request's first word does not wait for up to two pieces of a long prompt. The same rows are read, in another order. The oldest waiting prompt goes at most 4 reading turns in a row without a row, whatever comes beside it: the next one gives it half. Refused with TF_DSV41_PREFILL_OLDEST_PCT |
+ | `TF_DSV41_PF_GROUP_COMPANY` | a whole count of rows (default 0: off), with TF_DSV41_PF_GROUP: after another request was in beside a prompt that is read, the prompt goes on in groups of half the size for so many rows, and the queue is looked at when the card is through with each. A request that comes then waits for half a group. A prompt that never had company is read as without it |
+ | `TF_DSV41_PF_TBO_GM_SMS` | a whole count 0 or 8..48 (default 0) |
+ | `TF_DSV41_STREAM_RB` | a whole count 0 / 1 / 2 / 4 (default 0) |
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index 999f71bb5a..7073ccf6ba 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -360,7 +360,8 @@ pub const Round = struct {
+     }
+ };
+ 
+-/// Reading turns in a row in which TF_DSV41_ENDING_FIRST may keep the rows from an older, longer prompt; the next one gives it half.
++/// With TF_DSV41_ENDING_FIRST: reading turns in a row the oldest waiting prompt may go without a row, whatever comes beside it;
++/// the next one gives it half.
+ pub const most_put_off: u32 = 4;
+ 
+ pub const Planner = struct {
+@@ -371,7 +372,7 @@ pub const Planner = struct {
+     rows_now: ?u64 = null, // the rows of the last prefill round (adaptive rows)
+     counts: Counts = .{},
+     mem_since: std.AutoHashMapUnmanaged(usize, f64) = .empty, // a request the floor holds back: since when (seconds)
+-    put_off: u32 = 0, // reading turns in a row in which TF_DSV41_ENDING_FIRST kept a longer prompt waiting (most_put_off)
++    put_off: u32 = 0, // reading turns in a row in which the oldest waiting prompt got no row (most_put_off)
+ 
+     pub fn init(gpa: std.mem.Allocator, s: Settings) Planner {
+         return .{ .gpa = gpa, .s = s, .fair = .{ .share = s.share } };
+@@ -538,8 +539,8 @@ pub const Planner = struct {
+         // both would go to the long prompt, and the short one's first word would wait for it. The rows put off are read after it.
+         // The rules above say how many rows the round has, this one whose they are.
+         var first_only = p.s.ending_first and allow and waiting.items.len > 1 and waiting.items[0].n - 1 - waiting.items[0].done <= budget;
+-        // the bound: after `most_put_off` such rounds in a row the oldest prompt gets half a round
+-        const due = first_only and p.put_off >= most_put_off;
++        // the bound: after `most_put_off` turns without a row the oldest prompt gets half a round, whoever took the others
++        const due = p.s.ending_first and allow and p.put_off >= most_put_off;
+         const pct = if (due) 50 else p.s.oldest_pct;
+         if (pct != 0 and waiting.items.len > 1 and budget != 0) {
+             var first = waiting.items[0];
+@@ -554,14 +555,17 @@ pub const Planner = struct {
+                 if (due) first_only = false; // else the oldest is the one that ends now: nobody older waits
+             }
+         }
+-        var held = false;
++        const senior: ?usize = if (waiting.items.len == 0) null else blk: {
++            var o = waiting.items[0];
++            for (waiting.items[1..]) |x| if (x.submitted < o.submitted) {
++                o = x;
++            };
++            break :blk o.key;
++        };
+         for (waiting.items) |x| {
+             const left = x.n - 1 - x.done;
+             if (budget == 0) break;
+-            if (first_only and left > budget) {
+-                held = true;
+-                continue;
+-            }
++            if (first_only and left > budget) continue;
+             if (decoding and p.fair.rounds == 0) continue;
+             if (left > p.s.short and !allow) continue;
+             if (x == oldest) reserved = 0;
+@@ -579,7 +583,13 @@ pub const Planner = struct {
+             x.done = end;
+             if (save) x.save_at = null;
+         }
+-        if (allow) p.put_off = if (held) p.put_off + 1 else 0; // a round without a turn to read neither counts nor clears
++        // Only its own rows clear the count. A round without a turn to read, or without a row for anybody, neither counts nor clears.
++        if (senior) |key| {
++            const got = for (out.items) |x| {
++                if (x.key == key) break true;
++            } else false;
++            if (got) p.put_off = 0 else if (allow and out.items.len > 0) p.put_off += 1;
++        } else p.put_off = 0;
+         if (p.seqs.items.len > 1) for (waiting.items) |x| {
+             x.company = p.s.company_rows;
+         };
+diff --git a/zig/src/families/deepseek_v41/kv/sched_crash_test.zig b/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
+index 0c4eec3c3d..08d6113edc 100644
+--- a/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
++++ b/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
+@@ -264,12 +264,13 @@ test "TF_DSV41_ENDING_FIRST: two short requests share a round; beside a writer i
+     }
+ }
+ 
+-test "TF_DSV41_ENDING_FIRST: short requests without end put a long prompt off for at most 4 reading turns in a row" {
++test "TF_DSV41_ENDING_FIRST: whatever comes beside it, without end and of any length, a long prompt waits at most 4 reading turns in a row" {
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+     defer arena.deinit();
+-    // four slots, one the long prompt's: in the others a step of 573 new tokens (two rounds each) follows the last at once.
+-    // with a chat that writes a round reads 1,024 rows, and half of them is 512
+-    for ([_]bool{ false, true }) |writer| {
++    // each request is followed at once by the next: new rows on 20,272 kept ones (573 measured; 1,500 is over a writer's round,
++    // 2,500 and 5,000 over any; 2,049 fills one to the last row). With a chat that writes a round reads 1,024 rows.
++    for ([_]u64{ 573, 1500, 2049, 2500, 5000 }) |new| for ([_]usize{ 1, 2, 3 }) |beside| for ([_]bool{ false, true }) |writer| {
++        if (writer and beside == 3) continue; // four slots
+         var p = sched.Planner.init(arena.allocator(), .{ .rows = 2048, .alone_rows = 8192, .decode_rows = 1024, .ending_first = true });
+         if (writer) {
+             var chat = seqOf(9000, 100, 99, 0);
+@@ -277,18 +278,18 @@ test "TF_DSV41_ENDING_FIRST: short requests without end put a long prompt off fo
+             try p.seqs.append(p.gpa, chat);
+         }
+         try p.seqs.append(p.gpa, seqOf(1, 97_345, 0, 1));
+-        const slots: usize = 4;
++        const slots = beside + 1 + @intFromBool(writer);
+         const half: u64 = if (writer) 512 else 1024;
+         var key: usize = 100;
+         var at: u64 = 0;
+         var off: u32 = 0;
+-        var most: u32 = 0;
+         var turns: u32 = 0;
+         while (at < 97_344) : (turns += 1) {
+-            try std.testing.expect(turns < 5 * (97_344 / half + 1)); // it ends, whatever comes
++            errdefer std.debug.print("new {d}, beside {d}, writer {}: turn {d}, row {d}, {d} turns without a row\n", .{ new, beside, writer, turns, at, off });
++            try std.testing.expect(turns < 5 * (97_344 / half + 1)); // it ends
+             while (p.seqs.items.len < slots) : (key += 1) {
+-                var step = seqOf(key, 20_845, 20_272, @floatFromInt(key));
+-                step.save_at = sched.snapshotPoint(20_845);
++                var step = seqOf(key, 20_272 + new, 20_272, @floatFromInt(key));
++                step.save_at = sched.snapshotPoint(20_272 + new);
+                 try p.seqs.append(p.gpa, step);
+             }
+             const r = try planOnce(&p);
+@@ -298,14 +299,13 @@ test "TF_DSV41_ENDING_FIRST: short requests without end put a long prompt off fo
+                 got += x.end - x.start;
+                 at = x.end;
+             };
++            if (off == sched.most_put_off and at < 97_344) try std.testing.expect(got >= half);
+             off = if (got == 0) off + 1 else 0;
+-            most = @max(most, off);
+-            if (off == 0 and at < 97_344) try std.testing.expect(got >= half);
+-            for (r.finals) |k| if (k != 1) p.ended(k); // one word, and the next step comes
++            try std.testing.expect(off <= sched.most_put_off);
++            for (r.finals) |k| if (k != 1) p.ended(k); // one word, and the next comes
+             p.after(0, 0.2); // a turn to read in every round
+         }
+-        try std.testing.expectEqual(@as(u32, 4), most);
+-    }
++    };
+ }
+ 
+ test "TF_DSV41_PF_GROUP_COMPANY: groups of half the size for so many rows after another request was in, whole ones for a prompt that never had one" {

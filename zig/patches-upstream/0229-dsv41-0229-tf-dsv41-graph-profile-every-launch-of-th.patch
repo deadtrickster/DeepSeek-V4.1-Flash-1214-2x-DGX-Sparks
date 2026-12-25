@@ -1,0 +1,567 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:15:31 -0500
+Subject: [PATCH 229/247] dsv41 0229: TF_DSV41_GRAPH_PROFILE, every launch of
+ the served writing graphs timed inside them
+
+A tool. It slows the rounds while on. Off: not one launch or graph node changes.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/src/families/deepseek_v41/batch.zig       |   2 +
+ zig/src/families/deepseek_v41/cuda_model.zig  |   6 +
+ .../deepseek_v41/device_host_test.zig         |   1 +
+ .../deepseek_v41/dspark_slots_device.zig      |   6 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/graph_prof.zig  | 301 ++++++++++++++++++
+ zig/src/families/deepseek_v41/profile.zig     |   2 +-
+ zig/src/families/deepseek_v41/run.zig         |  27 ++
+ .../families/deepseek_v41/serve_engine.zig    |  17 +
+ zig/src/platform/environment_deepseek.zig     |   1 +
+ 12 files changed, 365 insertions(+), 2 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/graph_prof.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index ce7ced2cd3..dc8af221f0 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -456,6 +456,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_GRAPH_FLOOR_GIB` | tool, test | other |
+ | `TF_DSV41_GRAPH_LOG` | tool, test | logs |
+ | `TF_DSV41_GRAPH_MARKS` | tool, test | other |
++| `TF_DSV41_GRAPH_PROFILE` | tool, test | writes |
+ | `TF_DSV41_GRAPH_ROWS_MAX` | tool, test | other |
+ | `TF_DSV41_GREEDY_GPU` | tool, test | other |
+ | `TF_DSV41_HYBRID_CONTAINS` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 8e984cf135..166940cec0 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -580,6 +580,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ACCEPT_LOG` | a path without control characters |
+ | `TF_DSV41_PHASES_OUT` | a path without control characters |
+ | `TF_DSV41_PREPARED` | a path without control characters |
++| `TF_DSV41_GRAPH_PROFILE` | a path without control characters |
+ | `TF_DSV41_PROFILE` | a path without control characters |
+ | `TF_DSV41_TRACE_TOKENS` | a path without control characters |
+ | `TF_DSV41_CALIB_DIR` | a path without control characters; checked at startup on Metal; unchecked on CUDA |
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index c2b08e4861..f6990b18d8 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -326,7 +326,9 @@ pub const Batch = struct {
+                 b.span = sp;
+                 const pk: graphs.Key = .{ .rows = key.rows, .ctx = key.ctx, .part = if (at == null) 0 else @intCast(pi + 1) };
+                 const t0 = ph.nowNs();
++                if (r.gprof) |p| try p.open((@as(u64, pk.part + 1) << 48) | (@as(u64, pk.rows) << 32) | pk.ctx, "{d:0>2}r{s}", .{ pk.rows, if (pk.part == 2) " tail" else "" });
+                 const out = try g.cache.run(pk, r.stream, fp, .{ .ctx = b, .run = body });
++                if (r.gprof) |p| try p.close(r.stream);
+                 pt.mark(if (pi == 0) .launch_head else .launch_tail);
+                 switch (out) {
+                     .captured => {
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index d92bfe157c..303b7b3628 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -341,6 +341,8 @@ pub const Model = struct {
+         m.runner = .{ .gpa = gpa, .d = &m.driver, .stream = m.stream, .kernels = &m.kernels, .triton = &m.aot, .weights = &m.weights };
+         // TF_DSV41_PROFILE=<file>: the served engine's eager windows and prefill segments timed, JSON written at close
+         m.runner.prof = if (try @import("profile.zig").Profile.fromEnv(gpa, &m.driver)) |p| p.timer() else null;
++        // TF_DSV41_GRAPH_PROFILE=<file>: the served graphs' launches timed inside them, JSON written at close
++        m.runner.gprof = try @import("graph_prof.zig").GraphProf.fromEnv(gpa, &m.driver);
+         const topp = try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null);
+         // Optional DSpark block width override (TF_DSV41_DSPARK_WIDTH: 1..cfg.dspark_block, 0 = checkpoint default)
+         if (try @import("sys").environment.read(?u32, "TF_DSV41_DSPARK_WIDTH", null)) |dw| {
+@@ -557,6 +559,10 @@ pub const Model = struct {
+             m.runner.prof = null;
+             p.close(m.io);
+         }
++        if (m.runner.gprof) |p| {
++            m.runner.gprof = null;
++            p.finish(m.io);
++        }
+         if (m.slot_pass) |x| x.deinit();
+         if (m.rows) |b| b.deinit();
+         if (m.slot_set) |ss| ss.deinit();
+diff --git a/zig/src/families/deepseek_v41/device_host_test.zig b/zig/src/families/deepseek_v41/device_host_test.zig
+index 86b31dba92..3c8b14ccba 100644
+--- a/zig/src/families/deepseek_v41/device_host_test.zig
++++ b/zig/src/families/deepseek_v41/device_host_test.zig
+@@ -16,6 +16,7 @@ test {
+     _ = @import("rows_test.zig");
+     _ = @import("program_test.zig");
+     _ = @import("marks.zig");
++    _ = @import("graph_prof.zig");
+     _ = @import("calib_digest.zig");
+     _ = @import("slot_drafts_test.zig");
+     _ = @import("slot_drafts_chain_test.zig");
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 8ccca80c91..b6c647f1ad 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -293,7 +293,9 @@ pub fn tryLaunch(x: *SlotPass) !void {
+             d.stats.full_passes += 1;
+             if (fshape.compact) d.stats.full_compact_passes += 1;
+         }
++        if (r.gprof) |p| try p.open(passKey(key_alg, n, eff_ej, gk, at), "draft{d:0>2}r", .{x.cur_k * x.cur_width});
+         try d.issueReplay(passKey(key_alg, n, eff_ej, gk, at), dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
++        if (r.gprof) |p| try p.close(r.stream);
+         try d.settle(); // counted here on every rank (rank 0's collect does not count it again)
+     }
+     try d.mark();
+@@ -668,7 +670,9 @@ pub fn devGroup(x: *SlotPass, ms: []const rows.Member, at: usize, width: u32) !v
+     const extra = [_]u64{ if (x.send) |b| b.ptr else 0, if (x.send) |b| b.len else 0 };
+     x.cur_k = ms.len;
+     const key = passKey(0, n, n, ms.len, at);
++    if (r.gprof) |p| try p.open(key, "draft{d:0>2}r", .{x.cur_k * x.cur_width});
+     try d.issue(key, dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
++    if (r.gprof) |p| try p.close(r.stream);
+     if (x.capture_first and d.active == .graphs and d.cache.has(key)) x.markSeen(key);
+ }
+ 
+@@ -705,7 +709,9 @@ pub fn devGroupFull(x: *SlotPass, ms: []const rows.Member, fparams: []const @imp
+     const key = passKey(key_alg, n, ej, ms.len, at);
+     d.stats.full_passes += 1;
+     if (compact) d.stats.full_compact_passes += 1;
++    if (r.gprof) |p| try p.open(key, "draft{d:0>2}r", .{x.cur_k * x.cur_width});
+     try d.issue(key, dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
++    if (r.gprof) |p| try p.close(r.stream);
+     if (x.capture_first and d.active == .graphs and d.cache.has(key)) x.markSeen(key);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 3a59662fbd..2c87b99954 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 149, 83, 45, 60 }, counts);
++    try t.expectEqual([4]usize{ 149, 83, 45, 61 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/graph_prof.zig b/zig/src/families/deepseek_v41/graph_prof.zig
+new file mode 100644
+index 0000000000..79c523bfa4
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/graph_prof.zig
+@@ -0,0 +1,301 @@
++//! TF_DSV41_GRAPH_PROFILE=<file>: every launch of the served decode graphs timed inside them, one line a kernel.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const calls = @import("block_calls.zig");
++const profile = @import("profile.zig");
++const marks = @import("marks.zig");
++
++/// graphs that may hold events (a key past it runs unrecorded and is counted)
++pub const max_tapes = 96;
++
++/// What one recorded event ends or begins, in issue order.
++pub const Kind = enum {
++    /// the main stream reaches this call (its span ends at the next main cut)
++    main,
++    /// the same, and the call first waits for what the side stream still runs (Call.join)
++    join,
++    /// ... for what the deferred stream still runs (Call.defer_join)
++    join_late,
++    /// ... for both
++    join_both,
++    /// a side-stream call has ended
++    side,
++    /// a deferred-stream call (mHC coefficients) has ended
++    late,
++    /// an L2 prefetch launch: issued from main, its own time is not known
++    prefetch,
++    /// the graph's last recorded point
++    end,
++
++    fn joinsSide(k: Kind) bool {
++        return k == .join or k == .join_both;
++    }
++
++    fn joinsLate(k: Kind) bool {
++        return k == .join_late or k == .join_both;
++    }
++};
++
++pub const Record = struct { kind: Kind, name: []const u8, ev: cuda.Event };
++
++/// One graph's events, recorded at its capture and read after each replay.
++pub const Tape = struct {
++    tag: u64,
++    label: []const u8,
++    records: std.ArrayList(Record) = .empty,
++    used: usize = 0,
++    closing: cuda.Event,
++    pending: bool = false,
++};
++
++pub const Total = struct { calls: u64 = 0, ms: f64 = 0 };
++
++pub const GraphProf = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    path: []const u8,
++    tapes: std.ArrayList(*Tape) = .empty,
++    open_tape: ?*Tape = null,
++    fresh: bool = false,
++    /// label -> graphs read; "label name" -> time
++    windows: std.StringArrayHashMapUnmanaged(Total) = .empty,
++    totals: std.StringArrayHashMapUnmanaged(Total) = .empty,
++    dropped: u64 = 0,
++
++    pub fn fromEnv(gpa: std.mem.Allocator, d: *const cuda.Driver) !?*GraphProf {
++        const p = @import("sys").environment.Process.get(.{}, "TF_DSV41_GRAPH_PROFILE") orelse return null;
++        const x = try gpa.create(GraphProf);
++        x.* = .{ .gpa = gpa, .d = d, .path = p };
++        return x;
++    }
++
++    /// Before a graph's launch: its tape (made at the first one), its last replay read first.
++    pub fn open(p: *GraphProf, tag: u64, comptime f: []const u8, args: anytype) !void {
++        p.open_tape = null;
++        p.fresh = true;
++        for (p.tapes.items) |t| if (t.tag == tag) {
++            if (t.pending) try p.read(t);
++            p.open_tape = t;
++            return;
++        };
++        if (p.tapes.items.len >= max_tapes) {
++            p.dropped += 1;
++            return;
++        }
++        const t = try p.gpa.create(Tape);
++        errdefer p.gpa.destroy(t);
++        t.* = .{ .tag = tag, .label = try std.fmt.allocPrint(p.gpa, f, args), .closing = try cuda.Event.init(p.d, true) };
++        errdefer p.gpa.free(t.label);
++        try p.tapes.append(p.gpa, t);
++        p.open_tape = t;
++    }
++
++    /// After it: the end's event. A replay leaves times to read; a run of the body (a capture, or eager) does not count.
++    pub fn close(p: *GraphProf, s: cuda.Stream) !void {
++        const t = p.open_tape orelse return;
++        p.open_tape = null;
++        try t.closing.record(s);
++        t.pending = p.fresh and t.used > 0;
++    }
++
++    /// The body of an open graph runs (a capture, or eagerly): its records start anew.
++    pub fn begin(p: *GraphProf) void {
++        const t = p.open_tape orelse return;
++        if (p.fresh) t.used = 0;
++        p.fresh = false;
++    }
++
++    pub fn record(p: *GraphProf, s: cuda.Stream, kind: Kind, c: ?*const calls.Call) !void {
++        const t = p.open_tape orelse return;
++        var kb: [256]u8 = undefined;
++        const name = if (c) |x| try profile.keyOf(&kb, x, null) else "after the calls";
++        if (t.used == t.records.items.len) try t.records.append(p.gpa, .{ .kind = kind, .name = "", .ev = try cuda.Event.init(p.d, true) });
++        const r = &t.records.items[t.used];
++        if (!std.mem.eql(u8, r.name, name)) {
++            const own = try p.gpa.dupe(u8, name);
++            p.gpa.free(r.name);
++            r.name = own;
++        }
++        r.kind = kind;
++        try marks.Marks.record(r.ev, s);
++        t.used += 1;
++    }
++
++    fn read(p: *GraphProf, t: *Tape) !void {
++        t.pending = false;
++        try t.closing.synchronize();
++        const rs = t.records.items[0..t.used];
++        const at = try p.gpa.alloc(f64, rs.len + 1);
++        defer p.gpa.free(at);
++        for (rs, at[0..rs.len]) |r, *x| x.* = try rs[0].ev.elapsedMs(r.ev);
++        at[rs.len] = try rs[0].ev.elapsedMs(t.closing);
++        const spans = try p.gpa.alloc(Span, 2 * rs.len);
++        defer p.gpa.free(spans);
++        const kinds = try p.gpa.alloc(Kind, rs.len);
++        defer p.gpa.free(kinds);
++        for (rs, kinds) |r, *k| k.* = r.kind;
++        for (spansOf(kinds, at, spans)) |x| try p.add(&p.totals, t.label, switch (x.what) {
++            .own => rs[x.i].name,
++            .waited => "(main waits for the side or deferred stream)",
++        }, x.ms);
++        try p.add(&p.windows, t.label, "", at[rs.len]);
++    }
++
++    fn add(p: *GraphProf, map: *std.StringArrayHashMapUnmanaged(Total), label: []const u8, name: []const u8, ms: f64) !void {
++        var kb: [320]u8 = undefined;
++        const key = if (name.len == 0) label else try std.fmt.bufPrint(&kb, "{s} {s}", .{ label, name });
++        const g = try map.getOrPut(p.gpa, key);
++        if (!g.found_existing) {
++            errdefer map.swapRemoveAt(g.index); // the key still borrows the stack text until dupe succeeds
++            g.key_ptr.* = try p.gpa.dupe(u8, key);
++            g.value_ptr.* = .{};
++        }
++        g.value_ptr.calls += 1;
++        g.value_ptr.ms += ms;
++    }
++
++    fn write(p: *const GraphProf, w: *std.Io.Writer) !void {
++        try w.print("{{\"graphs\": {d}, \"dropped\": {d}, \"windows\": {{", .{ p.tapes.items.len, p.dropped });
++        for (p.windows.keys(), p.windows.values(), 0..) |k, v, i| try w.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (i == 0) "" else ", ", k, v.calls, v.ms });
++        try w.writeAll("}, \"calls\": {");
++        for (p.totals.keys(), p.totals.values(), 0..) |k, v, i| try w.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (i == 0) "" else ", ", k, v.calls, v.ms });
++        try w.writeAll("}}\n");
++    }
++
++    /// Reads what the last replays left, writes the file and frees everything.
++    pub fn finish(p: *GraphProf, io: std.Io) void {
++        for (p.tapes.items) |t| if (t.pending) p.read(t) catch |e| std.log.err("graph profile: a last window is not in it ({t})", .{e});
++        var w: std.Io.Writer.Allocating = .init(p.gpa);
++        defer w.deinit();
++        p.write(&w.writer) catch |e| std.log.err("graph profile: {s} is incomplete ({t})", .{ p.path, e });
++        if (std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p.path, .data = w.written() })) |_| {
++            std.log.info("graph profile: {s} written ({d} graphs, {d} left out)", .{ p.path, p.tapes.items.len, p.dropped });
++        } else |e| std.log.err("graph profile: {s} not written ({t})", .{ p.path, e });
++        for (p.tapes.items) |t| {
++            for (t.records.items) |*r| {
++                r.ev.deinit();
++                p.gpa.free(r.name);
++            }
++            t.records.deinit(p.gpa);
++            t.closing.deinit();
++            p.gpa.free(t.label);
++            p.gpa.destroy(t);
++        }
++        p.tapes.deinit(p.gpa);
++        for ([_]*std.StringArrayHashMapUnmanaged(Total){ &p.windows, &p.totals }) |m| {
++            for (m.keys()) |k| p.gpa.free(k);
++            m.deinit(p.gpa);
++        }
++        p.gpa.destroy(p);
++    }
++};
++
++pub const Span = struct { i: usize, what: enum { own, waited }, ms: f64 };
++
++/// The spans of one replay. `at[i]`: when event i was passed; `at[len]`: the graph's end. A main call lasts to the next
++/// main cut, less what it waited for the streams it joins; a side call lasts from its stream's last end, or its fork.
++pub fn spansOf(kinds: []const Kind, at: []const f64, out: []Span) []Span {
++    std.debug.assert(at.len == kinds.len + 1 and out.len >= 2 * kinds.len);
++    var n: usize = 0;
++    // each stream's last end: a join waits for its own stream only
++    var side_end: f64 = 0;
++    var late_end: f64 = 0;
++    for (kinds, 0..) |k, i| switch (k) {
++        .main, .join, .join_late, .join_both, .prefetch, .end => {
++            var to = at[kinds.len];
++            for (i + 1..kinds.len) |j| if (kinds[j] != .side and kinds[j] != .late) {
++                to = at[j];
++                break;
++            };
++            const free = @max(if (k.joinsSide()) side_end else 0, if (k.joinsLate()) late_end else 0);
++            const wait = std.math.clamp(free - at[i], 0, @max(0, to - at[i]));
++            if (wait > 0) {
++                out[n] = .{ .i = i, .what = .waited, .ms = wait };
++                n += 1;
++            }
++            out[n] = .{ .i = i, .what = .own, .ms = @max(0, to - at[i] - wait) };
++            n += 1;
++        },
++        .side, .late => {
++            // the fork: main's place when it was issued = the next main cut (nothing of main lies between them)
++            var from: f64 = 0;
++            for (i + 1..kinds.len) |j| if (kinds[j] != .side and kinds[j] != .late) {
++                from = at[j];
++                break;
++            };
++            var j = i;
++            while (j > 0) {
++                j -= 1;
++                if (if (k == .side) kinds[j].joinsSide() else kinds[j].joinsLate()) break;
++                if (kinds[j] == k) {
++                    from = @max(from, at[j]);
++                    break;
++                }
++            }
++            out[n] = .{ .i = i, .what = .own, .ms = @max(0, at[i] - from) };
++            n += 1;
++            const last = if (k == .side) &side_end else &late_end;
++            last.* = @max(last.*, at[i]);
++        },
++    };
++    return out[0..n];
++}
++
++test "graph profile: main spans add up to the graph, a join's wait and the side calls stand apart" {
++    // main a at 0, side s1 ends 5, main b at 2, side s2 ends 9, join c at 6 waits to 9 and ends at 12, tail to 13
++    const k = [_]Kind{ .main, .side, .main, .side, .join, .end };
++    const at = [_]f64{ 0, 5, 2, 9, 6, 12, 13 };
++    var buf: [12]Span = undefined;
++    const s = spansOf(&k, &at, &buf);
++    try std.testing.expectEqual(@as(usize, 7), s.len);
++    const want = [_]f64{ 2, 3, 4, 3, 3, 3, 1 }; // a; s1 from its fork at 2; b; s2 from 6 (its fork); wait 6-9; c 9-12; tail
++    for (want, s) |x, y| try std.testing.expectApproxEqAbs(x, y.ms, 1e-9);
++    try std.testing.expectEqual(.waited, s[4].what);
++    var main: f64 = 0;
++    for (s) |x| if (k[x.i] != .side) {
++        main += x.ms;
++    };
++    try std.testing.expectApproxEqAbs(@as(f64, 13), main, 1e-9);
++}
++
++/// What the joining call of `[main, side ends 5, late ends 9, k at 6, end at 12]` waited.
++fn waitOf(k: Kind) f64 {
++    var buf: [10]Span = undefined;
++    for (spansOf(&.{ .main, .side, .late, k, .end }, &.{ 0, 5, 9, 6, 12, 13 }, &buf)) |s| if (s.what == .waited) return s.ms;
++    return 0;
++}
++
++test "graph profile: a join waits for its own stream, not for the other one" {
++    try std.testing.expectEqual(@as(f64, 0), waitOf(.join)); // the side stream was done at 5
++    try std.testing.expectEqual(@as(f64, 3), waitOf(.join_late)); // 6 to 9
++    try std.testing.expectEqual(@as(f64, 3), waitOf(.join_both));
++    try std.testing.expectEqual(@as(f64, 0), waitOf(.main));
++}
++
++test "graph profile: a branch's join does not end the deferred stream's queue" {
++    // late a ends 9; main joins the branch at 6; late b, issued behind it (next main cut 7), starts when a ends and ends 11
++    var buf: [10]Span = undefined;
++    const s = spansOf(&.{ .main, .late, .join, .late, .end }, &.{ 0, 9, 6, 11, 7, 12 }, &buf);
++    try std.testing.expectEqual(@as(usize, 3), s[3].i);
++    try std.testing.expectEqual(@as(f64, 2), s[3].ms); // 9 to 11, not 7 to 11
++}
++
++test "graph profile: the file is one JSON object, labels before names" {
++    const gpa = std.testing.allocator;
++    var p: GraphProf = .{ .gpa = gpa, .d = undefined, .path = "" };
++    defer for ([_]*std.StringArrayHashMapUnmanaged(Total){ &p.windows, &p.totals }) |m| {
++        for (m.keys()) |x| gpa.free(x);
++        m.deinit(gpa);
++    };
++    try p.add(&p.windows, "05r", "", 35);
++    for (0..3) |_| try p.add(&p.totals, "05r", "tf_dsv41_dense3_v1.linear attn.wq_b.lanes", 0.0625);
++    var w: std.Io.Writer.Allocating = .init(gpa);
++    defer w.deinit();
++    try p.write(&w.writer);
++    const j = try std.json.parseFromSlice(std.json.Value, gpa, w.written(), .{});
++    defer j.deinit();
++    const c = j.value.object.get("calls").?.object.get("05r tf_dsv41_dense3_v1.linear attn.wq_b.lanes").?.object;
++    try std.testing.expectEqual(@as(i64, 3), c.get("calls").?.integer);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.1875), c.get("ms").?.float, 1e-9);
++}
+diff --git a/zig/src/families/deepseek_v41/profile.zig b/zig/src/families/deepseek_v41/profile.zig
+index ccb133383d..1f188b0808 100644
+--- a/zig/src/families/deepseek_v41/profile.zig
++++ b/zig/src/families/deepseek_v41/profile.zig
+@@ -228,7 +228,7 @@ fn siteOf(args: []const calls.Arg) ?[]const u8 {
+ }
+ 
+ /// A call's line in the report: "<rows>r <kernel> <weight site>", so one kernel's sites and row counts stay apart.
+-fn keyOf(buf: []u8, c: *const calls.Call, rows: ?i64) ![]const u8 {
++pub fn keyOf(buf: []u8, c: *const calls.Call, rows: ?i64) ![]const u8 {
+     var w: std.Io.Writer = .fixed(buf);
+     if (rows) |r| try w.print("{d:0>2}r ", .{@as(u64, @intCast(r))});
+     try w.writeAll(c.name);
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 0f9e0f0f1e..d367753756 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -9,6 +9,7 @@ const load = @import("cuda_weights.zig");
+ const tc = @import("triton_call.zig");
+ const rp = dk.replay;
+ const mk = @import("marks.zig");
++const gp = @import("graph_prof.zig");
+ 
+ /// A call timer behind the runner (profile.zig's Profile.timer); its methods forward to the timer's own.
+ pub const Timer = struct {
+@@ -75,6 +76,8 @@ pub const Runner = struct {
+     taps_mark: ?TapsMark = null,
+     /// TF_DSV41_GRAPH_MARKS: the row windows' timing marks (marks.zig); null: off
+     marks: ?*mk.Marks = null,
++    /// TF_DSV41_GRAPH_PROFILE: every launch of the decode and draft graphs timed inside them (graph_prof.zig); null: off
++    gprof: ?*gp.GraphProf = null,
+     /// the index `cs[0]` holds in the window's own program (a split window's second graph continues it)
+     mark_base: u32 = 0,
+     /// Runner.guard: the programs (programKey) whose every Triton call the AOT set resolved
+@@ -353,13 +356,37 @@ pub const Runner = struct {
+         if ((try syncEach())) return r.windowChecked(cs);
+         errdefer r.dropForks(); // a failed window (or capture) leaves no fork for the next one to join
+         const mark = r.markAt(cs);
++        if (r.gprof) |p| p.begin();
+         for (cs, 0..) |*c, i| {
+             try r.markDue(@intCast(i));
++            if (r.gprof != null) try r.profBefore(c);
+             try r.issue(c);
++            if (r.gprof != null) try r.profAfter(c);
+             if (i == mark) try r.recordMark(c);
+         }
+         try r.join();
+         try r.markDue(@intCast(cs.len));
++        if (r.gprof) |p| try p.record(r.stream, .end, null);
++    }
++
++    /// TF_DSV41_GRAPH_PROFILE: the stream a call's own launches go to (`issue`'s choice), and its kind.
++    fn profOf(r: *const Runner, c: *const calls.Call) struct { cuda.Stream, gp.Kind } {
++        if (c.side) if (r.br) |b| return .{ b.stream, .side };
++        if (c.defer_side) if (r.dfr) |d| return .{ d.stream, .late };
++        const side = c.join and r.br != null;
++        const late = c.defer_join and r.dfr != null;
++        if (side or late) return .{ r.stream, if (side and late) .join_both else if (side) .join else .join_late };
++        return .{ r.stream, if (std.mem.startsWith(u8, c.name, "tf_dsv41_l2p")) .prefetch else .main };
++    }
++
++    fn profBefore(r: *Runner, c: *const calls.Call) !void {
++        const s, const kind = r.profOf(c);
++        if (kind != .side and kind != .late) try r.gprof.?.record(s, kind, c);
++    }
++
++    fn profAfter(r: *Runner, c: *const calls.Call) !void {
++        const s, const kind = r.profOf(c);
++        if (kind == .side or kind == .late) try r.gprof.?.record(s, kind, c);
+     }
+ 
+     /// Issues `cs` on `stream` instead of the runner's (a drafter program beside a row window); nothing joins.
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 96d92ebfbc..e4c48bf4fc 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -332,6 +332,8 @@ pub const Served = struct {
+             if (env.Process.get(.{}, k)) |v| h.update(std.mem.trim(u8, v, " \t\r\n"));
+             h.update("\x00");
+         }
++        // its timing events lengthen every round: a profiled start's prices keep a name of their own (off: the name as before)
++        if (env.Process.get(.{}, "TF_DSV41_GRAPH_PROFILE") != null) h.update("graph-profile\x00");
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+@@ -663,3 +665,18 @@ test "token recorder: a refused submission releases its prompt and live entry" {
+     try std.testing.expectEqual(@as(usize, 2), f.calls);
+     try std.testing.expectEqual(@as(usize, 0), r.live.count());
+ }
++
++test "calibration name: a start with the graph profile stores its prices under a name of its own" {
++    const env = @import("sys").env;
++    const key = "TF_DSV41_GRAPH_PROFILE";
++    _ = env.unsetenv(key);
++    defer _ = env.unsetenv(key);
++    const plain = Served.calibConfigId("/models/v41");
++    _ = env.setenv(key, "/cache/graphs.json", 1);
++    const profiled = Served.calibConfigId("/models/v41");
++    try std.testing.expect(profiled != plain);
++    _ = env.setenv(key, "/tmp/other.json", 1); // the file's place is no setting of the rounds
++    try std.testing.expectEqual(profiled, Served.calibConfigId("/models/v41"));
++    _ = env.unsetenv(key);
++    try std.testing.expectEqual(plain, Served.calibConfigId("/models/v41"));
++}
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 35fdc2e951..d9c79a3ebb 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -19,6 +19,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_ACCEPT_LOG", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+             .{ .name = "TF_DSV41_PHASES_OUT", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+             .{ .name = "TF_DSV41_PREPARED", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
++            .{ .name = "TF_DSV41_GRAPH_PROFILE", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+             .{ .name = "TF_DSV41_PROFILE", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+             .{ .name = "TF_DSV41_TRACE_TOKENS", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+             .{ .name = "TF_DSV41_CALIB_DIR", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding stored cost tables" },

@@ -1,0 +1,422 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:46:47 -0500
+Subject: [PATCH 262/263] dsv41 0262: TF_DSV41_PF_WS_KEEP is compared between
+ the ranks at the start
+
+And tests of groups of six and eight, short prompts together and the kept workspace on one engine.
+---
+ .../deepseek_v41/pfgroup_forward_test.zig     | 191 ++++++++++++++++--
+ .../families/deepseek_v41/pfgroup_test.zig    |   6 +-
+ zig/src/families/deepseek_v41/rank_shared.zig |   4 +
+ .../families/deepseek_v41/short_join_test.zig |  26 ++-
+ 4 files changed, 199 insertions(+), 28 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/pfgroup_forward_test.zig b/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
+index 6aa89ac8b9..dcac990ec3 100644
+--- a/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
++++ b/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
+@@ -32,6 +32,11 @@ fn copyRecorded(dst: cuda.abi.DevicePtr, src: cuda.abi.DevicePtr, n: usize, _: c
+     return 0;
+ }
+ 
++fn votesRead(dst: ?*anyopaque, src: cuda.abi.DevicePtr, n: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++    @memcpy(@as([*]u8, @ptrCast(dst.?))[0..n], mock.memory[src / 256][src % 256 ..][0..n]);
++    return 0;
++}
++
+ /// A forward on the stand-in driver, and what it was seen to do.
+ const Bench = struct {
+     arena: std.heap.ArenaAllocator,
+@@ -57,6 +62,10 @@ const Bench = struct {
+     seen: usize = 0,
+     /// fail at this call
+     fail_at: usize = std.math.maxInt(usize),
++    rank: u32 = 0,
++    /// the other rank's vote where the ranks agree (graphs.Agreement), and how often they were asked
++    other: i32 = 1,
++    asked: usize = 0,
+ 
+     fn init(b: *Bench, fp8: bool) !void {
+         return b.initWith(fp8, 4, false);
+@@ -64,7 +73,13 @@ const Bench = struct {
+ 
+     /// `pictures`: the forward's plan is made for picture prompts, as on the Sparks.
+     fn initWith(b: *Bench, fp8: bool, members: u32, pictures: bool) !void {
+-        b.* = .{ .arena = .init(testing.allocator), .d = mock.init() };
++        var o = emitter.served;
++        o.pf_moe_bf16_y = fp8;
++        return b.initAs(fp8, members, pictures, o, emitter.widths);
++    }
++
++    fn initAs(b: *Bench, fp8: bool, members: u32, pictures: bool, o: block.Options, weights: *const fn (std.mem.Allocator) anyerror!block.Widths) !void {
++        b.* = .{ .arena = .init(testing.allocator), .d = mock.init(), .rank = o.rank };
+         errdefer b.arena.deinit();
+         const a = b.arena.allocator();
+         const own_rows = try a.alloc(i64, members);
+@@ -73,18 +88,19 @@ const Bench = struct {
+         b.rows = own_rows;
+         b.total = (members - 1) * 2048 + short;
+         b.d.api.cuMemcpyDtoDAsync_v2 = copyRecorded;
++        b.d.api.cuMemcpyDtoHAsync_v2 = votesRead;
+         copied = 0;
+         b.set.variants = &.{};
+         b.comm.rank = rankOf;
+         b.comm.world = worldOf;
+-        b.widths = try emitter.widths(a);
++        b.comm.all_gather = gather;
++        b.comm.check = sound;
++        b.widths = try weights(a);
+         b.host.max_ngram = keep + 1;
+         for (&b.prompt, 0..) |*x, i| x.* = @intCast(i);
+         b.runner = .{ .gpa = a, .d = &b.d, .stream = .{ .d = &b.d, .handle = null }, .kernels = &b.kernels, .triton = &b.set, .weights = undefined };
+         b.runner.params = .empty;
+         b.runner.prof = .{ .ptr = b, .vtable = &watch };
+-        var o = emitter.served;
+-        o.pf_moe_bf16_y = fp8;
+         b.f = .init(a, &b.cfg, &b.widths, o, &b.runner, .{ .ptr = b, .vtable = &b.comm });
+         b.f.engram = &b.host;
+         b.f.images = pictures;
+@@ -101,6 +117,7 @@ const Bench = struct {
+ 
+     fn deinit(b: *Bench) void {
+         hooks.install(b.before_hooks);
++        if (b.st.agreement) |*x| x.deinit();
+         if (b.st.k4ws.buf) |*x| x.free();
+         b.arena.deinit();
+     }
+@@ -132,9 +149,18 @@ const Bench = struct {
+     }
+ 
+     const watch: run.Timer.VTable = .{ .begin = nothing, .beginPrefill = nothing, .prefillRows = rowsDone, .before = before, .after = streamed, .end = streamed, .close = closed };
+-    fn rankOf(_: *anyopaque) u32 {
+-        return 0;
++    fn rankOf(ptr: *anyopaque) u32 {
++        return @as(*Bench, @ptrCast(@alignCast(ptr))).rank;
+     }
++    /// This rank's vote comes from its own buffer, the other's from the bench.
++    fn gather(ptr: *anyopaque, send: tp.collective.DevicePtr, recv: tp.collective.DevicePtr, n: usize, _: tp.collective.DType, _: tp.collective.Stream) tp.collective.Error!void {
++        const b: *Bench = @ptrCast(@alignCast(ptr));
++        std.debug.assert(n == 1);
++        b.asked += 1;
++        const own = std.mem.readInt(i32, mock.memory[send / 256][send % 256 ..][0..4], .little);
++        for (0..2) |r| std.mem.writeInt(i32, mock.memory[recv / 256][recv % 256 + 4 * r ..][0..4], if (r == b.rank) own else b.other, .little);
++    }
++    fn sound(_: *anyopaque) tp.collective.Error!void {}
+     fn worldOf(_: *anyopaque) u32 {
+         return 2;
+     }
+@@ -147,6 +173,12 @@ const Bench = struct {
+         const b: *Bench = @ptrCast(@alignCast(ptr));
+         if (b.seen == b.fail_at) return error.StepFailed;
+         b.seen += 1;
++        // a joined run's or a decoder pass's calls: every buffer is as large as it was planned
++        if (b.st.flight == null) {
++            for (c.args) |x| try b.room(c, x.arg);
++            @constCast(c).* = .{ .triton = false, .glue = true, .name = "glue.tbo_join", .args = &.{} };
++            return;
++        }
+         // what the member's glue reads of the host: its rows, its place, the tokens before them
+         const m = &(b.st.flight orelse return error.NoGroupInFlight).members[c.member];
+         const from: usize = @intCast(m.pending.?.start);
+@@ -320,14 +352,14 @@ test "TF_DSV41_PF_GROUP: a client that leaves an otherwise idle server: the plan
+     try testing.expectEqual(@as(usize, 0), mock.double_free + mock.early_free);
+ }
+ 
+-/// Two chats' slots on one forward, as slots.zig keeps them.
+-const Two = struct {
++/// Three chats' slots on one forward, as slots.zig keeps them.
++const Chats = struct {
+     f: *fwd.Forward,
+     cur: u32 = 0,
+-    held: [2]@FieldType(fwd.Forward, "slot") = .{ .{}, .{} },
++    held: [3]@FieldType(fwd.Forward, "slot") = .{ .{}, .{}, .{} },
+ 
+     fn view(ctx: *anyopaque, slot: u32) anyerror!void {
+-        const x: *Two = @ptrCast(@alignCast(ctx));
++        const x: *Chats = @ptrCast(@alignCast(ctx));
+         x.held[x.cur] = x.f.slot;
+         x.f.slot = x.held[slot];
+         x.cur = slot;
+@@ -341,15 +373,15 @@ test "TF_DSV41_SHORT_JOIN in the forward: a joined read or replay stopped before
+     defer b.deinit();
+     b.f.opts.short_join = 8;
+     b.f.slot = .{}; // two new chats, not the bench's prompt half-way in
+-    var two: Two = .{ .f = &b.f };
+-    b.f.pf_switch = .{ .ctx = &two, .run = Two.view };
++    var two: Chats = .{ .f = &b.f };
++    b.f.pf_switch = .{ .ctx = &two, .run = Chats.view };
+     const segs = [_]pf.MultiSeg{ .{ .slot = 0, .start = 0, .ids = b.prompt[0..150] }, .{ .slot = 1, .start = 0, .ids = b.prompt[200..340] } };
+     b.fail_at = 0; // stopped at the program's first call, nothing launched: where a refusal for a missing kernel lands
+     try verify(b, &segs, .encoder);
+     for (0..2) |_| try testing.expectError(error.StepFailed, pf.promptMulti(&b.f, &segs)); // the second time too: not BadWindow
+     var ends: [2]pf.MultiSeg = undefined;
+     for (segs, &ends, 0..) |sg, *e, s| {
+-        try Two.view(&two, @intCast(s));
++        try Chats.view(&two, @intCast(s));
+         try testing.expect(b.f.slot.pending == null and b.f.slot.pos == 0);
+         // the prompt is in, its last rows wait for their replay
+         b.f.slot.pos = sg.ids.len;
+@@ -361,7 +393,7 @@ test "TF_DSV41_SHORT_JOIN in the forward: a joined read or replay stopped before
+     try verify(b, &ends, .decoder);
+     for (0..2) |_| try testing.expectError(error.StepFailed, pf.finishMulti(&b.f, &.{ 0, 1 }, &out));
+     for (segs, 0..) |sg, s| {
+-        try Two.view(&two, @intCast(s));
++        try Chats.view(&two, @intCast(s));
+         try testing.expect(b.f.slot.pending == null and b.f.slot.pos == sg.ids.len);
+     }
+     try testing.expect(b.f.multi == null);
+@@ -381,3 +413,134 @@ fn verify(b: *Bench, segs: []const pf.MultiSeg, comptime part: @EnumLiteral()) !
+     if (b.runner.params == null) b.runner.params = .empty;
+     try b.runner.verified.put(b.runner.gpa, run.programKey(if (part == .encoder) try @import("turns.zig").own(&b.st.turns, a, cs) else cs, &b.runner.params.?), {});
+ }
++
++/// The install form with everything of round three: the reading switches, eight pieces a group, short prompts together.
++fn everything(rank: u32) block.Options {
++    var o = emitter.routed(emitter.engramHalves(rank, true, true));
++    o.pfd = &emitter.fused_dense;
++    o.pfd_join = true;
++    o.pf_moe_bf16_y = true;
++    o.gm_gu2 = true;
++    o.gm_fp8_wide = 4096;
++    o.attn_pf_cuda = true;
++    o.attn_rms2_cuda = true;
++    o.attn_pf_x8 = true;
++    o.short_join = 8;
++    return o;
++}
++
++/// The decoder pass of the prompt in f.slot, alone, as `finish` runs it.
++fn finishAlone(b: *Bench) !void {
++    const tl = @import("ced.zig").tailOf(b.f.slot.pos);
++    var ea = std.heap.ArenaAllocator.init(testing.allocator);
++    defer ea.deinit();
++    const a = ea.allocator();
++    const cs = try @import("block_prefill.zig").emitReplay(a, &b.cfg, &b.widths, b.f.opts, try pf.decoderLayers(&b.f, try b.f.backbone(a)), tl.m, @intCast(tl.r0), .decoder);
++    try b.runner.verified.put(b.runner.gpa, run.programKey(cs, &b.runner.params.?), {});
++    return pf.finish(&b.f);
++}
++
++test "TF_DSV41_PF_GROUP=8 with TF_DSV41_SHORT_JOIN and TF_DSV41_PF_WS_KEEP: two short chats read and replayed together between a long prompt's groups; the workspace goes from one to the other, on both ranks alike" {
++    const env = @import("sys").env;
++    _ = env.setenv("TF_DSV41_PF_WS_KEEP", "1", 1);
++    defer _ = env.unsetenv("TF_DSV41_PF_WS_KEEP");
++    // what each rank did at every step: allocations, reuses, given back, asked the other
++    var story: [2][8][4]u64 = undefined;
++    for (&story, 0..) |*told, rank| {
++        const b = try testing.allocator.create(Bench);
++        defer testing.allocator.destroy(b);
++        try b.initAs(true, group.max_members, true, everything(@intCast(rank)), emitter.plusTen);
++        defer b.deinit();
++        errdefer std.debug.print("rank {d}: {any}\n", .{ rank, b.st.k4ws });
++        // the forward's own roles have an address each, as the plan's arena gives them
++        for (b.planned.sizes.keys(), 0..) |r, i| if (b.runner.addressOf(r) == null) try b.runner.external(r, (1 << 41) + (@as(u64, i) << 32));
++        const ws = &b.st.k4ws;
++        var step: usize = 0;
++        const note = struct {
++            fn f(x: *Bench, to: *[8][4]u64, at: *usize) void {
++                to[at.*] = .{ x.st.k4ws.allocs, x.st.k4ws.reuses, x.st.k4ws.releases, x.asked };
++                at.* += 1;
++            }
++        }.f;
++        var chats: Chats = .{ .f = &b.f };
++        b.f.pf_switch = .{ .ctx = &chats, .run = Chats.view };
++        const segs = [_]pf.MultiSeg{ .{ .slot = 1, .start = 0, .ids = b.prompt[0..150] }, .{ .slot = 2, .start = 0, .ids = b.prompt[200..340] } };
++
++        // chat 0's prompt: its first eight pieces take the workspace
++        try b.read();
++        const held = ws.buf orelse return error.NoWorkspace;
++        try testing.expectEqual(ws.taken(), b.f.slot.workspace);
++        note(b, told, &step);
++
++        // chats 1 and 2, read together: no part of the workspace is theirs, and chat 0 stands where it stood
++        try verify(b, &segs, .encoder);
++        try pf.promptMulti(&b.f, &segs);
++        try testing.expect(ws.ready and !ws.kept);
++        for (segs) |sg| {
++            try Chats.view(&chats, sg.slot);
++            try testing.expectEqual(@as(u64, sg.ids.len), b.f.slot.pos);
++            try testing.expect(b.f.slot.pending == null and b.f.slot.workspace == 0);
++        }
++        note(b, told, &step);
++
++        // their tails together: a prompt's end, so the workspace is put by, once for both and by both ranks' word
++        var ends: [2]pf.MultiSeg = undefined;
++        for (segs, &ends) |sg, *e| {
++            const tl = @import("ced.zig").tailOf(sg.ids.len);
++            e.* = .{ .slot = sg.slot, .start = tl.r0, .ids = sg.ids[tl.r0..] };
++        }
++        var out: [2]pf.Replayed = undefined;
++        try verify(b, &ends, .decoder);
++        try pf.finishMulti(&b.f, &.{ 1, 2 }, &out);
++        try testing.expect(ws.kept and !ws.ready and mock.live[held.ptr / 256]);
++        try testing.expectEqual(@as(usize, 1), b.asked);
++        note(b, told, &step);
++
++        // chat 1 leaves: nothing of the workspace is its own
++        try Chats.view(&chats, 1);
++        try b.f.release();
++        try testing.expect(ws.kept and mock.live[held.ptr / 256]);
++
++        // chat 0 goes on where it stood, in the same buffer under a new number; chat 2 leaving then does not take it
++        try Chats.view(&chats, 0);
++        try testing.expectEqual(@as(u64, begins + b.total), b.f.slot.pos);
++        try b.read();
++        try testing.expectEqual(held.ptr, ws.buf.?.ptr);
++        try testing.expect(ws.ready and !ws.kept);
++        try testing.expectEqual(ws.taken(), b.f.slot.workspace);
++        note(b, told, &step);
++        try Chats.view(&chats, 2);
++        try b.f.release();
++        try testing.expect(ws.ready and mock.live[held.ptr / 256]);
++
++        // two more short chats end while the other rank has no room to keep it: both give it back
++        for (segs) |sg| {
++            try Chats.view(&chats, sg.slot);
++            try testing.expectEqual(@as(u64, 0), b.f.slot.pos);
++        }
++        try pf.promptMulti(&b.f, &segs);
++        b.other = 0;
++        try pf.finishMulti(&b.f, &.{ 1, 2 }, &out);
++        try testing.expect(ws.buf == null and !mock.live[held.ptr / 256]);
++        note(b, told, &step);
++
++        // chat 0's next group takes a new one; its own end keeps it
++        b.other = 1;
++        try Chats.view(&chats, 0);
++        b.at(begins); // the bench's prompt holds two groups; the third stands where the first did
++        try b.read();
++        try testing.expectEqual(@as(u64, 2), ws.allocs);
++        try testing.expectEqual(ws.taken(), b.f.slot.workspace);
++        note(b, told, &step);
++        try finishAlone(b);
++        try testing.expect(ws.kept);
++        note(b, told, &step);
++        // leaving after its end takes nothing from the next one
++        try b.f.release();
++        try testing.expect(ws.kept and mock.live[ws.buf.?.ptr / 256]);
++        note(b, told, &step);
++        try testing.expectEqual(told.len, step);
++        try testing.expectEqual(@as(usize, 0), mock.double_free);
++    }
++    try testing.expectEqualDeep(story[0], story[1]);
++}
+diff --git a/zig/src/families/deepseek_v41/pfgroup_test.zig b/zig/src/families/deepseek_v41/pfgroup_test.zig
+index 5de578dcc5..0a4bfd6a23 100644
+--- a/zig/src/families/deepseek_v41/pfgroup_test.zig
++++ b/zig/src/families/deepseek_v41/pfgroup_test.zig
+@@ -627,7 +627,7 @@ test "TF_DSV41_PF_GROUP: programs with one thing wrong are told from the segment
+     }
+ }
+ 
+-const fused_dense: @import("knob_types.zig").PfDense = .{};
++pub const fused_dense: @import("knob_types.zig").PfDense = .{};
+ 
+ /// The served pack's projections: 5 bits each but the index's own.
+ fn fiveBits(w: *block.Widths) !void {
+@@ -1010,7 +1010,7 @@ pub fn routed(o: block.Options) block.Options {
+ }
+ 
+ /// As the Sparks read: the wkv projection by halves, and with `side` the Engram layers' exchanges on the side stream too.
+-fn engramHalves(rank: u32, split: bool, side: bool) block.Options {
++pub fn engramHalves(rank: u32, split: bool, side: bool) block.Options {
+     var x = if (split) halves(beside, rank, true, true) else beside;
+     x.world = 2;
+     x.rank = rank;
+@@ -1423,7 +1423,7 @@ test "TF_DSV41_PF_GROUP with ROUTER_OWN and DENSE_JOIN, and Engram's exchanges h
+ }
+ 
+ /// Plus-Ten's projections (arms PT1, RAP): 4 bits in layers 0 to 18, 5 in layer 19's attention; the rest at 5 here.
+-fn plusTen(a: std.mem.Allocator) !block.Widths {
++pub fn plusTen(a: std.mem.Allocator) !block.Widths {
+     var w = try widths(a);
+     try fiveBits(&w);
+     var four: usize = 0;
+diff --git a/zig/src/families/deepseek_v41/rank_shared.zig b/zig/src/families/deepseek_v41/rank_shared.zig
+index 92c65b24c7..a73ca3b267 100644
+--- a/zig/src/families/deepseek_v41/rank_shared.zig
++++ b/zig/src/families/deepseek_v41/rank_shared.zig
+@@ -14,6 +14,8 @@ pub const names = [_]Name{
+     .{ .name = "TF_DSV41_PF_GROUP" },
+     .{ .name = "TF_DSV41_PF_GROUP_SIDE" },
+     .{ .name = "TF_DSV41_PF_GROUP_SIDE_ENGRAM" },
++    // a prompt's end asks the other rank whether both keep the workspace: with it on one rank alone that one waits for ever
++    .{ .name = "TF_DSV41_PF_WS_KEEP" },
+     .{ .name = "TF_DSV41_MHC_PF_SPLIT" },
+     .{ .name = "TF_DSV41_MHC_PF_FUSED" },
+     .{ .name = "TF_DSV41_PF_ATTN_OWN" },
+@@ -73,6 +75,8 @@ const wanted = [_]struct { [:0]const u8, []const u8 }{
+     .{ "TF_DSV41_PF_GROUP", "4" },
+     .{ "TF_DSV41_PF_GROUP_SIDE", "1" },
+     .{ "TF_DSV41_PF_GROUP_SIDE_ENGRAM", "1" },
++    .{ "TF_DSV41_PF_WS_KEEP", "1" },
++    .{ "TF_DSV41_SHORT_JOIN", "1" },
+     .{ "TF_DSV41_MHC_PF_SPLIT", "1" },
+     .{ "TF_DSV41_MHC_PF_FUSED", "1" },
+     .{ "TF_DSV41_PF_ATTN_OWN", "1" },
+diff --git a/zig/src/families/deepseek_v41/short_join_test.zig b/zig/src/families/deepseek_v41/short_join_test.zig
+index 30dbd09aba..d29e981d9f 100644
+--- a/zig/src/families/deepseek_v41/short_join_test.zig
++++ b/zig/src/families/deepseek_v41/short_join_test.zig
+@@ -284,9 +284,9 @@ test "TF_DSV41_SHORT_JOIN: pieces of two classes, too short, too long, too many
+     try testing.expectError(error.Unsupported, bp.emitMulti(a, &cfg, &w, served(0), enc, nine[0..5], .encoder));
+ }
+ 
+-/// The live server's buffer plan (forward_prefill.planPrograms): replay mode, groups of four, pictures and their bias on; `turned`: layer turns.
+-fn planned(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, turned: bool) !buffers.Plan {
+-    var state: fp.State = .{ .mode = .replay, .group = 4, .group_fp8 = true, .scores = true };
++/// The live server's buffer plan (forward_prefill.planPrograms): replay mode, groups of `members`, pictures and their bias on; `turned`: layer turns.
++fn planned(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, turned: bool, members: u32) !buffers.Plan {
++    var state: fp.State = .{ .mode = .replay, .group = members, .group_fp8 = true, .scores = true };
+     if (turned) state.turns.slice_ns = 250 * std.time.ns_per_ms;
+     var f = @import("forward.zig").Forward.init(a, cfg, w, o, undefined, undefined);
+     f.layers = &all;
+@@ -316,9 +316,9 @@ test "TF_DSV41_SHORT_JOIN: with pictures and layer turns on, every run's buffers
+         const o = served(rank);
+         var off = o;
+         off.short_join = 0;
+-        const plan = try planned(keep.allocator(), &cfg, &w, o, true);
++        const plan = try planned(keep.allocator(), &cfg, &w, o, true, 4);
+         // the plan without the switch holds the runs of TF_DSV41_PIECE_RUNS / _REPLAY_RUNS in their place, which are larger
+-        const today = try planned(keep.allocator(), &cfg, &w, off, true);
++        const today = try planned(keep.allocator(), &cfg, &w, off, true, 4);
+         errdefer std.debug.print("plan: {d} MiB without the switch, {d} with it\n", .{ bytes(&today) >> 20, bytes(&plan) >> 20 });
+         try testing.expect(bytes(&plan) <= bytes(&today));
+         var missed: usize = 0;
+@@ -371,10 +371,13 @@ test "TF_DSV41_SHORT_JOIN: the plan holds every program that is no run too: grou
+     const seg: i64 = 2048;
+     const enc = try layersOf(&cfg, .encoder);
+     const dec = try layersOf(&cfg, .decoder);
+-    for ([_]struct { rank: u32, turned: bool, trace: bool }{
++    for ([_]struct { rank: u32, turned: bool, trace: bool, members: u32 = 4 }{
+         .{ .rank = 0, .turned = true, .trace = false },
+         .{ .rank = 1, .turned = true, .trace = false },
+         .{ .rank = 0, .turned = false, .trace = false },
++        .{ .rank = 0, .turned = true, .trace = false, .members = group.max_members }, // TF_DSV41_PF_GROUP=8
++        .{ .rank = 1, .turned = true, .trace = false, .members = group.max_members },
++        .{ .rank = 1, .turned = false, .trace = false, .members = 6 },
+         .{ .rank = 1, .turned = true, .trace = true }, // TF_DSV41_LAYER_HASH without _UPPER: a layer's streams at a group's rows
+     }) |v| {
+         var arena = std.heap.ArenaAllocator.init(testing.allocator);
+@@ -383,15 +386,16 @@ test "TF_DSV41_SHORT_JOIN: the plan holds every program that is no run too: grou
+         const w = try widths(a);
+         var o = served(v.rank);
+         o.trace = v.trace;
+-        errdefer std.debug.print("rank {d}, layer turns {}, checksums {}\n", .{ v.rank, v.turned, v.trace });
+-        const plan = try planned(a, &cfg, &w, o, v.turned);
++        errdefer std.debug.print("rank {d}, layer turns {}, checksums {}, groups of {d}\n", .{ v.rank, v.turned, v.trace, v.members });
++        const plan = try planned(a, &cfg, &w, o, v.turned, v.members);
+         const st: turns.State = .{ .slice_ns = if (v.turned) 1 else 0 };
+         var ws: buffers.Plan = .{ .a = a };
+-        for ([_]i64{ 0, limit - 4 * seg - 2 }) |start| try ws.add(try group.emitGroup(a, &cfg, &w, o, true, enc, &.{ seg, seg, seg, seg }, start));
+-        for ([_]i64{ 256, 1024, 1500, seg }) |last| for (1..4) |k| {
++        const full: [group.max_members]i64 = @splat(seg);
++        for ([_]i64{ 0, limit - @as(i64, v.members) * seg - 2 }) |start| try ws.add(try group.emitGroup(a, &cfg, &w, o, true, enc, full[0..v.members], start));
++        for ([_]i64{ 256, 1024, 1500, seg }) |last| for (1..v.members) |k| {
+             var ta = std.heap.ArenaAllocator.init(testing.allocator);
+             defer ta.deinit();
+-            var rows: [4]i64 = @splat(seg);
++            var rows = full;
+             rows[k] = last;
+             try holds(&plan, &ws, "a group with a last piece", last, try group.emitGroup(ta.allocator(), &cfg, &w, o, true, enc, rows[0 .. k + 1], 16384));
+         };

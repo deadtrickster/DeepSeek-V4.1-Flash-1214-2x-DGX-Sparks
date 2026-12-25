@@ -1,0 +1,1112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:54:45 -0500
+Subject: [PATCH 257/263] dsv41 0257: a prompt's dense products of 4-bit
+ weights are read in 8 bits, as those of 5 and 6
+
+For packs whose attention and shared experts have 4 bits, as Plus-Ten's. **No switch of its own:** it follows TF_DSV41_PF_DENSE_FP8 and _PF_DENSE_JOIN, and rounds as
+those do. A pack without 4-bit projections launches what it did. MEASURED on a GB10: 585 comparisons against a software reference, 0 different.
+---
+ docs/environment.md                           |  4 +-
+ zig/kernels/cuda/exl3_block/pfdense_fp8.cuh   |  4 +-
+ .../cuda/exl3_block/pfdense_fp8_dec.cuh       | 53 ++++++++---
+ zig/kernels/cuda/exl3_block/pfdense_k8.cu     | 21 ++++
+ zig/src/core/contract/dsv41_1214_records.zig  |  5 +
+ .../deepseek_v41/attn_x8_wiring_test.zig      | 35 ++++---
+ .../families/deepseek_v41/block_prefill.zig   |  9 +-
+ zig/src/families/deepseek_v41/catalog.zig     |  2 +-
+ .../deepseek_v41/catalog_geometry.zig         |  4 +-
+ zig/src/families/deepseek_v41/kernels.zig     |  9 +-
+ .../families/deepseek_v41/kernels_attn_pf.zig |  2 +-
+ zig/src/families/deepseek_v41/kernels_ops.zig | 41 +++-----
+ .../deepseek_v41/kernels_pfd_join.zig         | 81 ++++++++++------
+ .../deepseek_v41/kernels_replay_ops.zig       |  2 +-
+ .../families/deepseek_v41/kernels_shapes.zig  |  9 ++
+ .../deepseek_v41/launch_bounds_test.zig       | 95 ++++++++++++++++++-
+ .../families/deepseek_v41/pfgroup_test.zig    | 75 +++++++++++++--
+ .../deepseek_v41/serve_knobs_test.zig         | 67 +++++++++++--
+ 18 files changed, 403 insertions(+), 115 deletions(-)
+
+diff --git a/docs/environment.md b/docs/environment.md
+index c441895e9d..0d59324800 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -684,7 +684,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_DENSE` | off or 0 or no or false or fused (case-insensitive) |
+ | `TF_DSV41_GM_V2` | 0 or 1 or split |
+ | `TF_DSV41_PF_DENSE_PLAIN` | 0, 1 or 2 (default 0). A prompt's dense products in the lower 20 layers multiply plain 8-bit copies of the weights, rotations already in, made from the 5-bit ones at each start (nothing is written to a drive): 1 copies the three largest products of a layer (1.09 GiB a Spark), 2 all seven (1.60 GiB). Pieces of 128 rows and more; writing keeps the 5-bit weights. Takes the place of the 8-bit EXL3 products, so it needs `TF_DSV41_PF_DENSE=fused` and `TF_DSV41_PF_DENSE_FP8` on, and replies change |
+-| `TF_DSV41_PF_DENSE_JOIN` | 0 or 1 (default 0). 1: a prompt's 8-bit dense projections (pieces of 1,024 rows and more) rotate two products of the same rows in one launch, take SwiGLU inside w2's rotation and multiply with larger tiles where a Spark was measured faster: the same bytes. Needs `TF_DSV41_PF_DENSE=fused` and `TF_DSV41_PF_DENSE_FP8` on |
++| `TF_DSV41_PF_DENSE_JOIN` | 0 or 1 (default 0). 1: a prompt's 8-bit dense projections (weights of 4 and 5 bits, pieces of 1,024 rows and more) rotate two products of the same rows in one launch, take SwiGLU inside w2's rotation and multiply with larger tiles where a Spark was measured faster: the same bytes. Needs `TF_DSV41_PF_DENSE=fused` and `TF_DSV41_PF_DENSE_FP8` on |
+ | `TF_DSV41_PF_DENSE_CFG` | configuration id 0-7, optionally followed by group 1-1024 (default 8) |
+ | `TF_DSV41_PF_OVERLAP` | a whole count 0..8 (default 0) |
+ | `TF_DSV41_MHC_SITE_ROWS` | a whole count 0 or 256..4096, a multiple of 16 (default 0) |
+@@ -710,7 +710,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ATTN_ROPE` | 0 or 1 |
+ | `TF_DSV41_ATTN_RMS2_CUDA` | 0 or 1 (1: the two norms before a prompt's attention on attn_rms2.cuh, the same bytes as Triton's `_rms2`; default 0) |
+ | `TF_DSV41_ATTN_PF_CUDA` | 0 or 1 (1: a prompt's attention on attn_pf.cuh, the same bytes as Triton's `_fused`; default 0) |
+-| `TF_DSV41_ATTN_PF_X8` | 0 or 1 (1: that attention leaves its output rotated and in 8 bits for the four wo_a products, the same bytes; needs TF_DSV41_ATTN_PF_CUDA=1, TF_DSV41_PF_DENSE=fused and TF_DSV41_PF_DENSE_FP8 on; default 0) |
++| `TF_DSV41_ATTN_PF_X8` | 0 or 1 (1: that attention leaves its output rotated and in 8 bits for the four wo_a products (weights of 4, 5 or 6 bits), the same bytes; needs TF_DSV41_ATTN_PF_CUDA=1, TF_DSV41_PF_DENSE=fused and TF_DSV41_PF_DENSE_FP8 on; default 0) |
+ | `TF_DSV41_MHC_TAIL` | 0 or 1 |
+ | `TF_DSV41_MOE_BF16` | 0 or 1 |
+ | `TF_DSV41_PRUNE_KIT` | 0 or 1 |
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+index 5e5c6ad525..60640738e0 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+@@ -29,7 +29,7 @@ struct Lay {
+     static constexpr int STAGE = A_BYTES + W_BYTES;
+     static constexpr int RING = NST * STAGE;
+     static constexpr int BBUF = KT16 * 8 * 32 * 8;    // decoded e4m3 B fragments of a stage: 256 B a tile
+-    static constexpr int SMEM = RING + 2 * BBUF;      // 128: 43,008 / 45,056 B; 256/NST3: 80,896 / 83,968 B
++    static constexpr int SMEM = RING + 2 * BBUF;      // K2 8, 10, 12: 40,960, 43,008, 45,056 B; 256 rows: 77,824, 80,896, 83,968 B
+     static constexpr int W_CHUNKS = KT16 * 8 * K2;     // 16-byte chunks of a stage's words
+     static constexpr int TPW = KT16 * 8 / NW;          // tiles a warp decodes a stage
+     static_assert(A_BYTES % 16 == 0 && STAGE % 16 == 0 && SMEM <= 101376, "16-byte stages fit 99 KiB");
+@@ -277,7 +277,7 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+         const unsigned char* Wn = smem + (s + 1 < S ? cur_off : fill_off) + L::A_BYTES;
+         uint2* Dn = reinterpret_cast<uint2*>(bdec + (b_off ^ (uint32_t)L::BBUF)) + ti_base * 32 + lane;
+         const int f = s + NST - 1;
+-        if constexpr (L::TPW == 2 && NT >= 4 && (K2 == 10 || K2 == 12)) {
++        if constexpr (L::TPW == 2 && NT >= 4 && (K2 == 8 || K2 == 10 || K2 == 12)) {
+             DecStep<K2, LANES> ds;
+ #pragma unroll
+             for (int kq = 0; kq < fp8::KQ; ++kq) {
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh b/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh
+index 77040c1b03..f0ad176950 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh
+@@ -1,5 +1,5 @@
+ // Helpers for pfdense_fp8: E4M3 packing and interleaved 32-bit EXL3 (mul1) unpack steppers.
+-// From jayleaton/deepseek-v41-tensorfold-spark (Copyright 2026 Jay Leaton, Apache-2.0); changed here: widths 10 and 12 only.
++// From jayleaton/deepseek-v41-tensorfold-spark (Copyright 2026 Jay Leaton, Apache-2.0); changed here: widths 8, 10 and 12 only.
+ #pragma once
+ 
+ namespace dsv41_pfd {
+@@ -81,6 +81,10 @@ template <int K2>
+ __device__ __forceinline__ void load_lanes_words(const unsigned char* Wb, const FastLanes<K2>& fl, uint32_t& x0,
+                                                  uint32_t& x1, uint32_t& x2) {
+     const uint4 u = *reinterpret_cast<const uint4*>(Wb + fl.u_off);
++    if constexpr (K2 == 8) {   // a word a tile: a pair is the chunk's first two or last two
++        x0 = fl.off ? u.z : u.x; x1 = fl.off ? u.w : u.y; x2 = 0u;
++        return;
++    }
+     if (fl.off < 2u) {
+         if (fl.off == 0u) { x0 = u.x; x1 = u.y; x2 = u.z; }
+         else { x0 = u.y; x1 = u.z; x2 = u.w; }
+@@ -93,7 +97,11 @@ __device__ __forceinline__ void load_lanes_words(const unsigned char* Wb, const
+ 
+ template <int K2>
+ __device__ __forceinline__ uint32_t lanes_lo(uint32_t hi, uint32_t p0) {
+-    if constexpr (K2 == 10) {
++    if constexpr (K2 == 8) {
++        (void)hi;
++        return e4m3x4(decode2_mul1((p0 >> 12) & 0xffffu, (p0 >> 8) & 0xffffu),
++                      decode2_mul1((p0 >> 4) & 0xffffu, p0 & 0xffffu));
++    } else if constexpr (K2 == 10) {
+         return e4m3x4(decode2_mul1((p0 >> 11) & 0xffffu, (p0 >> 6) & 0xffffu),
+                       decode2_mul1((p0 >> 1) & 0xffffu, (hi >> 12) & 0xffffu));
+     } else {
+@@ -104,7 +112,11 @@ __device__ __forceinline__ uint32_t lanes_lo(uint32_t hi, uint32_t p0) {
+ 
+ template <int K2>
+ __device__ __forceinline__ uint32_t lanes_hi(uint32_t hi, uint32_t lo) {
+-    if constexpr (K2 == 10) {
++    if constexpr (K2 == 8) {
++        (void)hi;
++        return e4m3x4(decode2_mul1((lo >> 12) & 0xffffu, (lo >> 8) & 0xffffu),
++                      decode2_mul1((lo >> 4) & 0xffffu, lo & 0xffffu));
++    } else if constexpr (K2 == 10) {
+         (void)hi;
+         return e4m3x4(decode2_mul1((lo >> 15) & 0xffffu, (lo >> 10) & 0xffffu),
+                       decode2_mul1((lo >> 5) & 0xffffu, lo & 0xffffu));
+@@ -116,7 +128,11 @@ __device__ __forceinline__ uint32_t lanes_hi(uint32_t hi, uint32_t lo) {
+ 
+ template <int K2>
+ __device__ __forceinline__ uint32_t strip_lo(uint32_t hi, uint32_t m2) {
+-    if constexpr (K2 == 10) {
++    if constexpr (K2 == 8) {
++        (void)m2;
++        return e4m3x4(decode2_mul1(hi >> 16, (hi >> 12) & 0xffffu),
++                      decode2_mul1((hi >> 8) & 0xffffu, (hi >> 4) & 0xffffu));
++    } else if constexpr (K2 == 10) {
+         (void)m2;
+         return e4m3x4(decode2_mul1(hi >> 16, (hi >> 11) & 0xffffu),
+                       decode2_mul1((hi >> 6) & 0xffffu, (hi >> 1) & 0xffffu));
+@@ -128,7 +144,11 @@ __device__ __forceinline__ uint32_t strip_lo(uint32_t hi, uint32_t m2) {
+ 
+ template <int K2>
+ __device__ __forceinline__ uint32_t strip_hi(uint32_t m2, uint32_t mid) {
+-    if constexpr (K2 == 10) {
++    if constexpr (K2 == 8) {
++        (void)mid;
++        return e4m3x4(decode2_mul1(m2 >> 16, (m2 >> 12) & 0xffffu),
++                      decode2_mul1((m2 >> 8) & 0xffffu, (m2 >> 4) & 0xffffu));
++    } else if constexpr (K2 == 10) {
+         (void)mid;
+         return e4m3x4(decode2_mul1(m2 >> 16, (m2 >> 11) & 0xffffu),
+                       decode2_mul1((m2 >> 6) & 0xffffu, (m2 >> 1) & 0xffffu));
+@@ -138,29 +158,35 @@ __device__ __forceinline__ uint32_t strip_hi(uint32_t m2, uint32_t mid) {
+     }
+ }
+ 
++// Where a strip's second half begins, in bits past its first state.
++template <int K2>
++constexpr int STRIP_M2 = K2 == 8 ? 16 : K2 == 10 ? 20 : 18;
++
+ // Warp's tile pair ti0, ti0 + 1 of raw stage W as e4m3 B fragments (used in prologue and BM=128).
+ template <int K2, bool LANES>
+ __device__ __forceinline__ void e4m3_pair(const unsigned char* Wb, int ti0, const FastLanes<K2>& fl,
+                                           const FastStrip<K2>& fs, int lane, uint2& f0, uint2& f1) {
+-    static_assert(K2 == 10 || K2 == 12, "the interleaved unpack's widths");
++    static_assert(K2 == 8 || K2 == 10 || K2 == 12, "the interleaved unpack's widths");
+     constexpr int TW = 4 * K2;
+     if constexpr (!LANES) {
+         (void)fl; (void)lane;
+         const uint32_t* t0 = reinterpret_cast<const uint32_t*>(Wb) + ti0 * TW;
+         const uint32_t r0 = t0[fs.w0], r1 = t0[fs.w1], r2 = t0[fs.w2];
+         const uint32_t hi0 = __funnelshift_l(r1, r0, fs.off), mid0 = __funnelshift_l(r2, r1, fs.off);
+-        const uint32_t m20 = __funnelshift_l(mid0, hi0, K2 == 10 ? 20 : 18);
++        const uint32_t m20 = __funnelshift_l(mid0, hi0, STRIP_M2<K2>);
+         f0 = make_uint2(strip_lo<K2>(hi0, m20), strip_hi<K2>(m20, mid0));
+         const uint32_t* t1 = t0 + TW;
+         const uint32_t q0 = t1[fs.w0], q1 = t1[fs.w1], q2 = t1[fs.w2];
+         const uint32_t hi1 = __funnelshift_l(q1, q0, fs.off), mid1 = __funnelshift_l(q2, q1, fs.off);
+-        const uint32_t m21 = __funnelshift_l(mid1, hi1, K2 == 10 ? 20 : 18);
++        const uint32_t m21 = __funnelshift_l(mid1, hi1, STRIP_M2<K2>);
+         f1 = make_uint2(strip_lo<K2>(hi1, m21), strip_hi<K2>(m21, mid1));
+     } else {
+         (void)ti0; (void)fs;
+         uint32_t x0, x1, x2, hi0, lo0, hi1, lo1;
+         load_lanes_words<K2>(Wb, fl, x0, x1, x2);
+-        if constexpr (K2 == 10) {
++        if constexpr (K2 == 8) {
++            hi0 = lo0 = x0; hi1 = lo1 = x1;
++        } else if constexpr (K2 == 10) {
+             const uint32_t sl = fl.bo16 ? 0x4321u : 0x6543u;
+             hi0 = __byte_perm(x1, x0, sl + 0x1111u); lo0 = __byte_perm(x1, x0, sl);
+             hi1 = __byte_perm(x2, x1, sl); lo1 = __byte_perm(x2, x1, sl - 0x1111u);
+@@ -193,7 +219,10 @@ struct DecStep {
+         if constexpr (LANES) {
+             (void)fs;
+             uint32_t hi0, lo0, hi1, lo1;
+-            if constexpr (K2 == 10) {
++            if constexpr (K2 == 8) {
++                (void)fl;
++                hi0 = lo0 = a; hi1 = lo1 = b;
++            } else if constexpr (K2 == 10) {
+                 const uint32_t sl = fl.bo16 ? 0x4321u : 0x6543u;
+                 hi0 = __byte_perm(b, a, sl + 0x1111u); lo0 = __byte_perm(b, a, sl);
+                 hi1 = __byte_perm(c, b, sl); lo1 = __byte_perm(c, b, sl - 0x1111u);
+@@ -207,7 +236,7 @@ struct DecStep {
+         } else {
+             (void)fl; (void)lane;
+             const uint32_t hi = __funnelshift_l(b, a, fs.off), mid = __funnelshift_l(c, b, fs.off);
+-            a = hi; b = __funnelshift_l(mid, hi, K2 == 10 ? 20 : 18); c = mid;
++            a = hi; b = __funnelshift_l(mid, hi, STRIP_M2<K2>); c = mid;
+         }
+     }
+     __device__ __forceinline__ void t0_lo() {
+@@ -232,7 +261,7 @@ struct DecStep {
+         } else {
+             (void)Dn;
+             const uint32_t hi = __funnelshift_l(b, a, fs.off), mid = __funnelshift_l(c, b, fs.off);
+-            a = hi; b = __funnelshift_l(mid, hi, K2 == 10 ? 20 : 18); c = mid;
++            a = hi; b = __funnelshift_l(mid, hi, STRIP_M2<K2>); c = mid;
+         }
+     }
+     __device__ __forceinline__ void t1_c() {
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_k8.cu b/zig/kernels/cuda/exl3_block/pfdense_k8.cu
+index 37756c6607..4324aa7e24 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_k8.cu
++++ b/zig/kernels/cuda/exl3_block/pfdense_k8.cu
+@@ -17,3 +17,24 @@ template __global__ void dsv41_pfd::pfd_dequant_kernel<8, true>(const uint32_t*
+     half* __restrict__, int);
+ 
+ DSV41_PFD_WIDTH(8)
++
++// The 8-bit GEMM at 4 bits. The rotations that feed it do not depend on the width: pfdense_k10.cu's.
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_pfd_fp8_k8(
++    const dsv41_pfd::Args a, const float* __restrict__ xsc) {
++    dsv41_pfd::pfd_fp8_body<8, false>(a, xsc);
++}
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_pfd_fp8_lanes_k8(
++    const dsv41_pfd::Args a, const float* __restrict__ xsc) {
++    dsv41_pfd::pfd_fp8_body<8, true>(a, xsc);
++}
++
++// TF_DSV41_PF_DENSE_JOIN (kernels_pfd_join.zig): the same bytes as tf_exl3_pfd_fp8_lanes_k8, jayleaton's kernels (pfdense_fp8.cuh)
++#include "pfdense_fp8.cuh"
++extern "C" __global__ void __launch_bounds__(256, 2) tf_dsv41_pfd_fp8_128_lanes_k8(
++    const dsv41_pfd::Args a, const float* __restrict__ xsc, int cs_out) {
++    dsv41_pfd::fp8_body<8, true>(a, xsc, cs_out);
++}
++extern "C" __global__ void __launch_bounds__(512, 1) tf_dsv41_pfd_fp8_256_lanes_k8(
++    const dsv41_pfd::Args a, const float* __restrict__ xsc, int cs_out) {
++    dsv41_pfd::fp8_body<8, true, dsv41_pfd::fp8::BM256, dsv41_pfd::fp8::WM256, dsv41_pfd::fp8::WN256, dsv41_pfd::fp8::NST256>(a, xsc, cs_out);
++}
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index f1c892d5c1..e186220d7e 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -66,6 +66,11 @@ const entries = [_]Entry{
+     entry("dsv41_pfdense_k10", "tf_dsv41_pfd_swiglu_rot_quant_e4m3", 256, 10240, 1, false, 34, 128, 256),
+     entry("dsv41_pfdense_k10", "tf_dsv41_pfd_fp8_128_lanes_k10", 256, 43008, 1, true, 125, 0, 256),
+     entry("dsv41_pfdense_k10", "tf_dsv41_pfd_fp8_256_lanes_k10", 512, 80896, 1, true, 126, 0, 512),
++    // the same at 4 bits: read from this tree's image
++    entry("dsv41_pfdense_k8", "tf_exl3_pfd_fp8_k8", 256, 40960, 1, true, 124, 0, 256),
++    entry("dsv41_pfdense_k8", "tf_exl3_pfd_fp8_lanes_k8", 256, 40960, 1, true, 128, 0, 256),
++    entry("dsv41_pfdense_k8", "tf_dsv41_pfd_fp8_128_lanes_k8", 256, 40960, 1, true, 124, 0, 256),
++    entry("dsv41_pfdense_k8", "tf_dsv41_pfd_fp8_256_lanes_k8", 512, 77824, 1, true, 122, 0, 512),
+     entry("dsv41_pfdense_k12", "tf_exl3_pfd_fp8_k12", 256, 45056, 1, true, 128, 0, 256),
+     entry("dsv41_pfdense_k12", "tf_exl3_pfd_fp8_lanes_k12", 256, 45056, 1, true, 126, 0, 256),
+     entry("dsv41_topk_b", "_ZN10dsv41_topk16topk_wide_kernelENS_4ArgsE", 512, 0, 8, false, 64, 3232, 512),
+diff --git a/zig/src/families/deepseek_v41/attn_x8_wiring_test.zig b/zig/src/families/deepseek_v41/attn_x8_wiring_test.zig
+index 545a64c4cc..7a1a38446d 100644
+--- a/zig/src/families/deepseek_v41/attn_x8_wiring_test.zig
++++ b/zig/src/families/deepseek_v41/attn_x8_wiring_test.zig
+@@ -16,12 +16,12 @@ const pages = @divExact(1 << 20, block.Pool.page);
+ const base: block.Options = .{ .world = 2, .rank = 1, .limit = 1 << 20, .rope_rows = (1 << 20) + 2048, .branches = true, .r1 = true, .taps = true, .pfd = &pfd, .attn_pf_cuda = true, .pool = .{ .comp_pages = pages + 1, .ik_pages = pages + 1, .pts = pages } };
+ const layers = [_]u32{ 0, 2, 5, 20 };
+ 
+-/// The served pack: every projection of attention at 5 bits.
+-fn widths(a: std.mem.Allocator) !block.Widths {
++/// Every projection of attention at `k2` / 2 bits: the served pack's 5, or 4 (0224).
++fn widths(a: std.mem.Allocator, k2: u32) !block.Widths {
+     var w = try @import("prefill_heads_test.zig").widths(a);
+     var it = w.dense.iterator();
+     while (it.next()) |d| if (std.mem.indexOf(u8, d.key_ptr.*, ".attn.w") != null) {
+-        d.value_ptr.* = 10;
++        d.value_ptr.* = k2;
+     };
+     return w;
+ }
+@@ -50,9 +50,8 @@ fn compare(off: []const calls.Call, on: []const calls.Call, n: i64) !usize {
+             try t.expectEqualSlices(i64, o.stride, x8.stride);
+             try t.expectEqualSlices(i64, &.{ 4, n }, sc.shape);
+             // rows, then scales, inside the bytes the 16-bit rows take, and to their very end
+-            const all: i64 = @intCast(buffers.extent(o));
+             try t.expect(@as(i64, @intCast(buffers.extent(x8))) <= sc.offset);
+-            try t.expectEqual(all, sc.offset + @as(i64, @intCast(buffers.extent(sc))));
++            try t.expectEqual(buffers.extent(o), buffers.extent(sc));
+             for (&suh, c.args[18..22]) |*s, x| s.* = x.arg;
+             left = 4;
+             moved += 1;
+@@ -81,7 +80,7 @@ test "TF_DSV41_ATTN_PF_X8 on the prefill emitter: the calls it replaces, nothing
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+-    const w = try widths(a);
++    const w = try widths(a, 10);
+     var on = base;
+     on.attn_pf_x8 = true;
+     var plan: buffers.Plan = .{ .a = a };
+@@ -102,9 +101,15 @@ test "TF_DSV41_ATTN_PF_X8 on the prefill emitter: the calls it replaces, nothing
+         try t.expectEqual(@as(usize, if (n >= 128) layers.len else 0), try compare(try bp.emitPrefill(a, &cfg, &w, j, &layers, n, 8192, true), try bp.emitPrefill(a, &cfg, &w, jx, &layers, n, 8192, true), n));
+     }
+     // one group of layer 5 at another width, on a plain copy, or kept as floats: that layer's four stay on the fused calls
+-    var narrow = try widths(a);
+-    try narrow.dense.put(a, "L5.attn.wo_a.2", 8);
++    var narrow = try widths(a, 10);
++    try narrow.dense.put(a, "L5.attn.wo_a.2", 16);
+     try t.expectEqual(@as(usize, 3), try compare(try bp.emitPrefill(a, &cfg, &narrow, base, &layers, 2048, 0, true), try bp.emitPrefill(a, &cfg, &narrow, on, &layers, 2048, 0, true), 2048));
++    // 4-bit projections (0224), alone and one group among 5-bit ones: they move as the 5-bit ones do
++    var one = try widths(a, 10);
++    try one.dense.put(a, "L5.attn.wo_a.2", 8);
++    for ([_]block.Widths{ try widths(a, 8), one }) |f| for ([_]i64{ 2048, 128, 127 }) |n| {
++        try t.expectEqual(@as(usize, if (n >= 128) layers.len else 0), try compare(try bp.emitPrefill(a, &cfg, &f, base, &layers, n, 0, true), try bp.emitPrefill(a, &cfg, &f, on, &layers, n, 0, true), n));
++    };
+     // whole programs that stay call for call: no fused dense, Triton's attention, split KV, one rank (64 heads), row pieces
+     const Case = struct { what: enum { dense, triton, split, alone, pieces } };
+     for (std.enums.values(@FieldType(Case, "what"))) |what| {
+@@ -208,11 +213,11 @@ test "TF_DSV41_ATTN_PF_X8 at the driver: the present attention's arguments, wo_a
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+-    const w = try widths(a);
+     var on = base;
+     on.attn_pf_x8 = true;
+-    for ([_]i64{ 2048, 300, 128 }) |n| for ([_]bool{ false, true }) |join| {
+-        k.ops.pfd_join = if (join) .{ .pair = h(&driver, 20), .swiglu = h(&driver, 21), .tiles = .{ h(&driver, 22), h(&driver, 23) } } else null;
++    for ([_]u32{ 10, 8 }) |k2| for ([_]i64{ 2048, 300, 128 }) |n| for ([_]bool{ false, true }) |join| {
++        const w = try widths(a, k2);
++        k.ops.pfd_join = if (join) .{ .pair = h(&driver, 20), .swiglu = h(&driver, 21), .tiles = .{ .{ h(&driver, 22), h(&driver, 23) }, .{ h(&driver, 24), h(&driver, 25) } } } else null;
+         const off = try bp.emitPrefill(a, &cfg, &w, base, &layers, n, 8192, true);
+         var attentions: usize = 0;
+         var g: usize = 4;
+@@ -244,8 +249,10 @@ test "TF_DSV41_ATTN_PF_X8 at the driver: the present attention's arguments, wo_a
+                 try t.expectEqual(addr(old.args[6].arg.t), Fake.mul.out);
+                 try t.expect(Fake.mul.M == n and Fake.mul.K == 4096 and Fake.mul.N == 1024 and Fake.mul.o_stride == 4096 and Fake.mul.bias == 0);
+                 const big = join and n >= 1024;
+-                try t.expectEqual(@as(usize, if (big) 23 else 11), Fake.f);
+-                try t.expectEqual(@as(c_uint, @intCast(@divFloor(n + if (big) 255 else 127, if (big) 256 else 128) * 8)), Fake.grid[0]);
++                // the lanes kernel and the 256-row tile of this width: pfd.fp8_k2s 8, 10, 12 and pfd_join.k2s 8, 10
++                try t.expectEqual(@as(usize, if (k2 == 8) (if (big) 23 else 11) else (if (big) 25 else 13)), Fake.f);
++                const tile: i64 = if (big) 256 else 128;
++                try t.expectEqual(@as(c_uint, @intCast(@divFloor(n + tile - 1, tile) * 8)), Fake.grid[0]);
+                 g += 1;
+             }
+         }
+@@ -253,7 +260,7 @@ test "TF_DSV41_ATTN_PF_X8 at the driver: the present attention's arguments, wo_a
+         try t.expectEqual(layers.len, attentions);
+     };
+     // no kernel of the set, or rows the multiply cannot take: refused, never another path
+-    const cs = try bp.emitPrefill(a, &cfg, &w, on, &layers, 2048, 8192, true);
++    const cs = try bp.emitPrefill(a, &cfg, &try widths(a, 10), on, &layers, 2048, 8192, true);
+     for (cs) |c| if (is(c, "tf_dsv41_attn_cuda_v1.pf_x8")) {
+         const args = try argsOf(a, c);
+         const before = Fake.seen;
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 82d34b2868..f5dff6088b 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -215,7 +215,7 @@ pub const Seg = struct {
+         const k2: u32 = try e.w.k2(w);
+         const xh = try e.buf("s.pf.xh", .{}, .f16, &.{ m, k });
+         const suh = try e.weight("{s}.suh", .{w}, .f16, &.{k});
+-        const fuse_rot_fp8 = (k2 == 10 or k2 == 12) and m >= 128 and @rem(k, 128) == 0 and k <= 16384 and @rem(n, 128) == 0;
++        const fuse_rot_fp8 = dk.ops.pfd.fp8Slot(k2) != null and m >= 128 and @rem(k, 128) == 0 and k <= 16384 and @rem(n, 128) == 0;
+         if (!fuse_rot_fp8) try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x, suh, xh });
+         const words, const sk, const snb = try s.wordsOf(w, form, k, n, k2);
+         const c = p.pick(@intCast(k), @intCast(n), k2, @intCast(m));
+@@ -287,11 +287,12 @@ pub const Seg = struct {
+         return true;
+     }
+ 
+-    /// One product of a joined call: words, strides, svh, out, lanes, cfg, group, suh.
++    /// One product of a joined call: words (their last extent, 4 K2, tells the width), strides, svh, out, lanes, cfg, group, suh.
+     fn product(s: *Seg, w: []const u8, form: Form, k: i64, n: i64, y: Arg) ![9]Arg {
+         const e = s.e;
+-        const words, const sk, const snb = try s.wordsOf(w, form, k, n, dk.pfd_join.K2);
+-        const c = e.o.pfd.?.pick(@intCast(k), @intCast(n), dk.pfd_join.K2, @intCast(e.n));
++        const k2: u32 = try e.w.k2(w);
++        const words, const sk, const snb = try s.wordsOf(w, form, k, n, k2);
++        const c = e.o.pfd.?.pick(@intCast(k), @intCast(n), k2, @intCast(e.n));
+         return .{
+             words,                    .{ .i = sk },   .{ .i = snb },  try e.weight("{s}.svh", .{w}, .f16, &.{n}), y,
+             .{ .b = form == .lanes }, .{ .i = c[0] }, .{ .i = c[1] }, try e.weight("{s}.suh", .{w}, .f16, &.{k}),
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+index 27569820d9..536ccd5dfd 100644
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -107,7 +107,7 @@ pub fn collectWithLimit(optin: u32) !void {
+     @import("catalog_geometry.zig").operators(try dk.ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], 262144));
+     @import("catalog_geometry.zig").attnPf(try dk.attn_pf.Set.resolve(m[7], 262144), try dk.attn_pf.x8.Set.resolve(m[7], 262144), try m[7].function(dk.attn_rms2.symbol));
+     @import("catalog_geometry.zig").attnWr(try dk.attn_wr.Set.resolve(m[7], 262144), try dk.attn_wr.few.Set.resolve(m[7], 262144));
+-    @import("catalog_geometry.zig").pfdJoin(try dk.pfd_join.Set.resolve(m[13], 262144));
++    @import("catalog_geometry.zig").pfdJoin(try dk.pfd_join.Set.resolve(m[12..14], 262144));
+     const kv = try dk.kv_glue.Functions.resolve(m[27]);
+     entries[@intFromPtr(kv.norm_store.handle.?) - 1].threads = 128;
+     var sampling = try dk.sampling.Functions.load(&driver);
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index e4e4f46e08..89b17a2929 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -60,7 +60,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     if (f.pfd_quant_e4m3) |fun| note(fun, 256, 0, 1);
+     if (f.pfd_rot_quant_e4m3) |fun| note(fun, 256, 16384 * 2, 1);
+     for (f.pfd_fp8, 0..) |row, i| for (row) |value| if (value) |fun| {
+-        note(fun, 256, if (i == 0) 43008 else 45056, 1);
++        note(fun, 256, dk.ops.pfd.fp8Smem(dk.ops.pfd.fp8_k2s[i]), 1);
+     };
+     inline for (.{
+         "ds_cands_part",         "ds_cands_part_anchor", "ds_markov_anchor_scores",
+@@ -141,7 +141,7 @@ pub fn pfdJoin(f: dk.pfd_join.Set) void {
+     const j = dk.pfd_join;
+     note(f.pair, 256, 0, 1);
+     note(f.swiglu, 256, 2 * j.pair_max_k, 1); // a row of f16
+-    for ([_]j.Tile{ .rows128, .rows256 }, f.tiles) |t, fun| note(fun, t.threads(), t.smem(), 1);
++    for (j.k2s, f.tiles) |k2, of| for ([_]j.Tile{ .rows128, .rows256 }, of) |t, fun| note(fun, t.threads(), t.smem(k2), 1);
+ }
+ pub fn lin2(f: dk.dense.Lin2) void {
+     for (f.lanes) |row| for (row, 0..) |fun, i| {
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 9a36f174a9..ca70364c1a 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -154,18 +154,21 @@ pub const Kernels = struct {
+         try k.ops.resolveEngramFp8(m[11], optin);
+         if (try attn_pf.knob(env(attn_pf.name))) k.attn_pf = try attn_pf.Set.resolve(m[7], optin);
+         if (try attn_pf.x8.knob(env(attn_pf.x8.name))) {
+-            if (!ops.PfdFp8Scratch.enabled() or k.ops.pfd_fp8[0][1] == null) {
++            const products = for (k.ops.pfd_fp8) |of| { // wo_a's, at every width `takes` allows
++                if (of[1] == null) break false;
++            } else true;
++            if (!ops.PfdFp8Scratch.enabled() or !products) {
+                 std.log.scoped(.dsv41).err("TF_DSV41_ATTN_PF_X8=1 hands wo_a its input in 8 bits: it needs TF_DSV41_PF_DENSE_FP8 on and its kernels", .{});
+                 return error.BadKnob;
+             }
+             k.attn_pf_x8 = try attn_pf.x8.Set.resolve(m[7], optin);
+         }
+         if (try pfd_join.knob(env(pfd_join.name))) {
+-            if (!ops.PfdFp8Scratch.enabled() or k.ops.pfd_rot_quant_e4m3 == null or k.ops.pfd_fp8[0][0] == null or k.ops.pfd_fp8[0][1] == null) {
++            if (!ops.PfdFp8Scratch.enabled() or k.ops.pfd_rot_quant_e4m3 == null or !pfd_join.served(k.ops.pfd_fp8)) {
+                 std.log.scoped(.dsv41).err("TF_DSV41_PF_DENSE_JOIN=1 joins the 8-bit dense projections: it needs TF_DSV41_PF_DENSE_FP8 on and its kernels", .{});
+                 return error.BadKnob;
+             }
+-            k.ops.pfd_join = try pfd_join.Set.resolve(m[13], optin);
++            k.ops.pfd_join = try pfd_join.Set.resolve(m[12..14], optin);
+         }
+         if (try attn_rms2.knob(env(attn_rms2.name))) k.attn_rms2 = try m[7].function(attn_rms2.symbol);
+         if (try attn_wr.knob(env(attn_wr.name))) k.ops.attn_wr = try attn_wr.Set.resolve(m[7], optin);
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_pf.zig b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+index 01fd5a760e..e1f0dbcdc7 100644
+--- a/zig/src/families/deepseek_v41/kernels_attn_pf.zig
++++ b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+@@ -122,7 +122,7 @@ pub const x8 = struct {
+ 
+     /// The products the 8-bit rows can go to: wo_a's shape, at the widths the 8-bit multiply is built for.
+     pub fn takes(rows: i64, H: i64, n_groups: i64, k2: u32) bool {
+-        return rows >= min_rows and H == groups * heads and n_groups == groups and (k2 == 10 or k2 == 12);
++        return rows >= min_rows and H == groups * heads and n_groups == groups and ops.pfd.fp8Slot(k2) != null;
+     }
+ 
+     pub const Set = struct {
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index f81c0ed146..cbddb33fd7 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -66,10 +66,10 @@ pub const Functions = struct {
+     pfd_dequant: [pfd.k2s.len][2]?cuda.Function,
+     /// TF_DSV41_PF_DENSE_JOIN: joined rotations and larger tiles, the same bytes; null: off (kernels.zig)
+     pfd_join: ?@import("kernels_pfd_join.zig").Set = null,
+-    /// Native sm_121 FP8 Tensor Core (QMMA.16832) pfdense for K2=10,12 mul1; null in older fatbins
++    /// Native sm_121 FP8 Tensor Core (QMMA.16832) pfdense for K2=8,10,12 mul1; null in older fatbins
+     pfd_quant_e4m3: ?cuda.Function = null,
+     pfd_rot_quant_e4m3: ?cuda.Function = null,
+-    pfd_fp8: [2][2]?cuda.Function = .{ .{ null, null }, .{ null, null } }, // [0=K2 10, 1=K2 12][lanes]
++    pfd_fp8: [pfd.fp8_k2s.len][2]?cuda.Function = @splat(.{ null, null }), // [pfd.fp8Slot(k2)][lanes]
+     gate_copy: cuda.Function,
+     paced: cuda.Function,
+     segments: [2]cuda.Function, // bulk false / true
+@@ -185,19 +185,10 @@ pub const Functions = struct {
+         };
+         f.pfd_quant_e4m3 = pf[1].function("tf_exl3_pfd_quant_e4m3") catch null;
+         f.pfd_rot_quant_e4m3 = pf[1].function("tf_exl3_pfd_rot_quant_e4m3") catch null;
+-        inline for (.{ .{ 0, 1, "tf_exl3_pfd_fp8_k10", "tf_exl3_pfd_fp8_lanes_k10", 43008 }, .{ 1, 2, "tf_exl3_pfd_fp8_k12", "tf_exl3_pfd_fp8_lanes_k12", 45056 } }) |entry| {
+-            const idx = entry[0];
+-            const mod_i = entry[1];
+-            const sym0 = entry[2];
+-            const sym1 = entry[3];
+-            const smem_b: u32 = entry[4];
+-            if (pf[mod_i].function(sym0) catch null) |fun| {
+-                f.pfd_fp8[idx][0] = if (try fitShared(fun, sym0, smem_b, optin)) fun else null;
+-            } else f.pfd_fp8[idx][0] = null;
+-            if (pf[mod_i].function(sym1) catch null) |fun| {
+-                f.pfd_fp8[idx][1] = if (try fitShared(fun, sym1, smem_b, optin)) fun else null;
+-            } else f.pfd_fp8[idx][1] = null;
+-        }
++        inline for (pfd.fp8_k2s, 0..) |k2, idx| inline for (.{ "tf_exl3_pfd_fp8_k", "tf_exl3_pfd_fp8_lanes_k" }, 0..) |stem, li| {
++            const sym = std.fmt.comptimePrint("{s}{d}", .{ stem, k2 });
++            f.pfd_fp8[idx][li] = if (pf[idx].function(sym) catch null) |fun| (if (try fitShared(fun, sym, pfd.fp8Smem(k2), optin)) fun else null) else null;
++        };
+         f.gate_copy = try m_gate.function("_ZN17dsv41_engram_gate16gate_copy_kernelEPxiiPKhxPhxxi");
+         f.paced = try m_pace.function("_ZN12dsv41_l2pace12paced_kernelEPKlijmm");
+         f.segments = .{ try m_l2pf.function("_ZN6tfl2pf15segments_kernelILb0EEEvPKlij"), try m_l2pf.function("_ZN6tfl2pf15segments_kernelILb1EEEvPKlij") };
+@@ -767,20 +758,19 @@ pub const Ops = struct {
+         try o.go(o.f.gemv[ri][wi], .{ (E + nw * ew - 1) / (nw * ew), (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
+     }
+ 
+-    /// The 8-bit multiply of rows already rotated and scaled (`x8`, `xsc`) at K2 10 / 12: today's 128-row kernel, or with
++    /// The 8-bit multiply of rows already rotated and scaled (`x8`, `xsc`) at K2 8, 10 or 12: today's 128-row kernel, or with
+     /// TF_DSV41_PF_DENSE_JOIN the tile measured faster for this product.
+     pub fn pfdFp8(o: Ops, a: pfd.Args, x8: u64, xsc: u64, k2: u32, lanes: bool) !void {
+         var a8 = a;
+         a8.xh = x8;
+         if (try @import("kernels_pfd_join.zig").multiply(o, a8, xsc, k2, lanes)) return;
+-        const ffn = o.f.pfd_fp8[if (k2 == 10) 0 else 1][@intFromBool(lanes)] orelse return error.Unsupported;
++        const ffn = o.f.pfd_fp8[pfd.fp8Slot(k2) orelse return error.Unsupported][@intFromBool(lanes)] orelse return error.Unsupported;
+         const M: usize = @intCast(a.M);
+         const N: usize = @intCast(a.N);
+         var fargs: cuda.Args = .{};
+         fargs.add(a8);
+         fargs.add(xsc);
+-        const smem_b: u32 = if (k2 == 10) 43008 else 45056;
+-        try o.go(ffn, .{ ((M + 127) / 128) * (N >> 7), 1, 1 }, 256, smem_b, null, &fargs);
++        try o.go(ffn, .{ ((M + 127) / 128) * (N >> 7), 1, 1 }, 256, pfd.fp8Smem(k2), null, &fargs);
+     }
+ 
+     /// Fused rot_in + quant_e4m3 + FP8 pfdense GEMM (returns true if executed on FP8 fast path, false if caller should fall back to rot_in + pfdGemm).
+@@ -789,8 +779,7 @@ pub const Ops = struct {
+         const M: usize = @intCast(a.M);
+         const K: usize = @intCast(a.K);
+         const N: usize = @intCast(a.N);
+-        if (PfdFp8Scratch.enabled() and (k2 == 10 or k2 == 12) and M >= 128 and (K & 127) == 0 and K <= 16384 and (N & 127) == 0) {
+-            const fp8_idx: usize = if (k2 == 10) 0 else 1;
++        if (PfdFp8Scratch.enabled() and M >= 128 and (K & 127) == 0 and K <= 16384 and (N & 127) == 0) if (pfd.fp8Slot(k2)) |fp8_idx| {
+             if (o.pfd_scratch) |sc| if (o.f.pfd_rot_quant_e4m3) |rqfn| if (o.f.pfd_fp8[fp8_idx][@intFromBool(lanes)] != null) {
+                 const x8_bytes = (M * K + 255) & ~@as(usize, 255);
+                 const xsc_bytes = M * @sizeOf(f32);
+@@ -810,7 +799,7 @@ pub const Ops = struct {
+                 try o.pfdFp8(a, x8_ptr, xsc_ptr, k2, lanes);
+                 return true;
+             };
+-        }
++        };
+         return false;
+     }
+ 
+@@ -820,8 +809,7 @@ pub const Ops = struct {
+         const M: usize = @intCast(a.M);
+         const K: usize = @intCast(a.K);
+         const N: usize = @intCast(a.N);
+-        if (PfdFp8Scratch.enabled() and (k2 == 10 or k2 == 12) and M >= 128 and (K & 63) == 0 and (N & 127) == 0) {
+-            const fp8_idx: usize = if (k2 == 10) 0 else 1;
++        if (PfdFp8Scratch.enabled() and M >= 128 and (K & 63) == 0 and (N & 127) == 0) if (pfd.fp8Slot(k2)) |fp8_idx| {
+             if (o.pfd_scratch) |sc| if (o.f.pfd_quant_e4m3) |qfn| if (o.f.pfd_fp8[fp8_idx][@intFromBool(lanes)]) |ffn| {
+                 const x8_bytes = (M * K + 255) & ~@as(usize, 255);
+                 const xsc_bytes = M * @sizeOf(f32);
+@@ -841,11 +829,10 @@ pub const Ops = struct {
+                 var fargs: cuda.Args = .{};
+                 fargs.add(a8);
+                 fargs.add(xsc_ptr);
+-                const smem_b: u32 = if (k2 == 10) 43008 else 45056;
+-                try o.go(ffn, .{ ((M + 127) / 128) * (N >> 7), 1, 1 }, 256, smem_b, null, &fargs);
++                try o.go(ffn, .{ ((M + 127) / 128) * (N >> 7), 1, 1 }, 256, pfd.fp8Smem(k2), null, &fargs);
+                 return;
+             };
+-        }
++        };
+         const ki = std.mem.indexOfScalar(u32, &pfd.k2s, k2).?;
+         const f = o.f.pfd[ki][@intFromBool(lanes)][cfg] orelse return error.Unsupported;
+         const bm = pfd.cfgs[cfg][0];
+diff --git a/zig/src/families/deepseek_v41/kernels_pfd_join.zig b/zig/src/families/deepseek_v41/kernels_pfd_join.zig
+index 6a86a26db2..1f3d26744f 100644
+--- a/zig/src/families/deepseek_v41/kernels_pfd_join.zig
++++ b/zig/src/families/deepseek_v41/kernels_pfd_join.zig
+@@ -1,5 +1,5 @@
+ //! TF_DSV41_PF_DENSE_JOIN: a prompt's 8-bit dense projections with fewer launches and larger tiles, the bytes of today's
+-//! (image dsv41_pfdense_k10). One rotation for two products of the same rows (wq_a + wkv; the shared experts' w1 + w3), SwiGLU inside
++//! (images dsv41_pfdense_k8 and _k10; the rotations, which know no width, in _k10). One rotation for two products of the same rows (wq_a + wkv; the shared experts' w1 + w3), SwiGLU inside
+ //! w2's rotation, and the multiply's 256-row tile or its interleaved 128-row one where the Spark was measured faster with it.
+ //! The kernels are jayleaton/deepseek-v41-tensorfold-spark's (Copyright 2026 Jay Leaton, Apache-2.0): pfdense_fp8.cuh.
+ 
+@@ -10,8 +10,8 @@ const pfd = @import("kernels_shapes.zig").pfd;
+ const fitShared = cuda.qlinear.block.experts.fitShared;
+ 
+ pub const name: [:0]const u8 = "TF_DSV41_PF_DENSE_JOIN";
+-/// The one width the kernels are built for (5 bits), and the paired rotation's widest row: it keeps the row in registers.
+-pub const K2: u32 = 10;
++/// The widths the tiles are built for (4 and 5 bits), and the paired rotation's widest row: it keeps the row in registers.
++pub const k2s = [_]u32{ 8, 10 };
+ pub const pair_max_k: i64 = 5120;
+ /// Shorter pieces keep today's launches: nothing was measured below.
+ pub const min_rows: i64 = 1024;
+@@ -30,20 +30,30 @@ pub const Tile = enum {
+     pub fn threads(t: Tile) u32 {
+         return if (t == .rows128) 256 else 512;
+     }
+-    pub fn smem(t: Tile) u32 {
++    pub fn smem(t: Tile, k2: u32) u32 {
+         const stages: u32 = if (t == .rows128) 2 else 3;
+-        const words = 4 * 8 * (4 * K2) * 4;
++        const words = 4 * 8 * (4 * k2) * 4;
+         return stages * (@as(u32, @intCast(t.rows())) * 64 + words) + 2 * (4 * 8 * 32 * 8);
+     }
+-    pub fn symbol(t: Tile) [:0]const u8 {
+-        return if (t == .rows128) "tf_dsv41_pfd_fp8_128_lanes_k10" else "tf_dsv41_pfd_fp8_256_lanes_k10";
++    pub fn symbol(comptime t: Tile, comptime k2: u32) [:0]const u8 {
++        return comptime std.fmt.comptimePrint("tf_dsv41_pfd_fp8_{d}_lanes_k{d}", .{ t.rows(), k2 });
+     }
+ };
+ 
++fn slot(k2: u32) ?usize {
++    return std.mem.indexOfScalar(u32, &k2s, k2);
++}
++
++/// Whether today's 8-bit kernels are there for every width a joined call may hold: the products the tiles leave go to them.
++pub fn served(fp8: @FieldType(ops.Functions, "pfd_fp8")) bool {
++    for (k2s) |k2| for (fp8[pfd.fp8Slot(k2).?]) |f| if (f == null) return false;
++    return true;
++}
++
+ /// The tile of a product, null: today's kernel. MEASURED on a Spark (2026-12-24) at 1,024 to 8,192 rows; every other product was
+-/// as fast or faster with today's.
++/// as fast or faster with today's. Measured at 5 bits; 4 bits take the same.
+ pub fn tile(k: usize, n: usize, k2: u32, lanes: bool, m: usize) ?Tile {
+-    if (k2 != K2 or !lanes or m < min_rows) return null;
++    if (slot(k2) == null or !lanes or m < min_rows) return null;
+     if (k == 5120 and n == 1280) return .rows256; // wq_a
+     if (k == 4096 and (n == 1024 or n == 5120)) return .rows256; // wo_a, wo_b
+     if (k == 1280 and n == 16384) return .rows128; // wq_b
+@@ -64,14 +74,16 @@ pub fn pastL2(m: usize, n: usize, elem: usize) bool {
+ pub const Set = struct {
+     pair: cuda.Function,
+     swiglu: cuda.Function,
+-    tiles: [2]cuda.Function,
+-
+-    pub fn resolve(m: cuda.Module, optin: u32) !Set {
+-        var s: Set = .{ .pair = try m.function(pair_symbol), .swiglu = try m.function(swiglu_symbol), .tiles = undefined };
+-        for ([_]Tile{ .rows128, .rows256 }, &s.tiles) |t, *f| {
+-            f.* = try m.function(t.symbol());
+-            if (!try fitShared(f.*, t.symbol(), t.smem(), optin)) return error.SharedMemoryTooSmall;
+-        }
++    /// [place in `k2s`][Tile]
++    tiles: [k2s.len][2]cuda.Function,
++
++    /// `m`: the images of `k2s`' widths, in their order.
++    pub fn resolve(m: *const [k2s.len]cuda.Module, optin: u32) !Set {
++        var s: Set = .{ .pair = try m[1].function(pair_symbol), .swiglu = try m[1].function(swiglu_symbol), .tiles = undefined };
++        inline for (k2s, m, &s.tiles) |k2, mod, *of| inline for ([_]Tile{ .rows128, .rows256 }, of) |t, *f| {
++            f.* = try mod.function(t.symbol(k2));
++            if (!try fitShared(f.*, t.symbol(k2), t.smem(k2), optin)) return error.SharedMemoryTooSmall;
++        };
+         return s;
+     }
+ };
+@@ -82,7 +94,7 @@ pub fn knob(raw: ?[]const u8) !bool {
+ 
+ /// The products one launch can rotate together, or w2 behind its SwiGLU: the emitter's question and the launch's check.
+ pub fn takes(k: i64, n: i64, k2: u32, m: i64) bool {
+-    return k2 == K2 and m >= min_rows and k > 0 and k <= pair_max_k and @rem(k, 128) == 0 and n > 0 and @rem(n, 128) == 0;
++    return slot(k2) != null and m >= min_rows and k > 0 and k <= pair_max_k and @rem(k, 128) == 0 and n > 0 and @rem(n, 128) == 0;
+ }
+ 
+ /// The multiply on the faster tile; false: today's kernel has the product.
+@@ -98,13 +110,15 @@ pub fn multiply(o: ops.Ops, a: pfd.Args, xsc: u64, k2: u32, lanes: bool) !bool {
+     args.add(b);
+     args.add(xsc);
+     args.add(@as(c_int, @intFromBool(pastL2(M, N, if (a.out_type == @backingInt(pfd.OutType.f32)) 4 else 2))));
+-    try o.go(s.tiles[@backingInt(t)], .{ ((M + t.rows() - 1) / t.rows()) * (N >> 7), 1, 1 }, t.threads(), t.smem(), null, &args);
++    try o.go(s.tiles[slot(k2).?][@backingInt(t)], .{ ((M + t.rows() - 1) / t.rows()) * (N >> 7), 1, 1 }, t.threads(), t.smem(k2), null, &args);
+     return true;
+ }
+ 
+ /// One product of a joined call as the emitter lists it: words, stride_k, stride_nb, svh, out, lanes, cfg, group, suh.
+ const Product = struct {
+     a: pfd.Args,
++    /// from the words' last extent, a tile's 4 K2
++    k2: u32,
+     lanes: bool,
+     suh: u64,
+ 
+@@ -120,7 +134,9 @@ const Product = struct {
+             .f16 => .f16,
+             else => return error.WrongArgument,
+         };
++        if (T.shape.len < 2 or @rem(T.shape[T.shape.len - 1], 4) != 0) return error.WrongArgument;
+         const p: Product = .{
++            .k2 = std.math.cast(u32, @divExact(T.shape[T.shape.len - 1], 4)) orelse return error.WrongArgument,
+             .a = .{
+                 .T = T.ptr,
+                 .stride_k = try c.int(at + 1),
+@@ -139,8 +155,8 @@ const Product = struct {
+         };
+         var words: usize = 1;
+         for (T.shape) |d| words *= @intCast(d);
+-        try pfd.check(p.a, K2, p.lanes, try c.usz(at + 6), words);
+-        if (!takes(p.a.K, p.a.N, K2, p.a.M)) return error.Shape;
++        try pfd.check(p.a, p.k2, p.lanes, try c.usz(at + 6), words);
++        if (!takes(p.a.K, p.a.N, p.k2, p.a.M)) return error.Shape;
+         return p;
+     }
+ };
+@@ -176,7 +192,7 @@ pub fn ext(o: ops.Ops, func: []const u8, args: anytype, kwargs: anytype, comptim
+         q.add(p[0].a.M);
+         q.add(p[0].a.K);
+         try o.go(s.pair, .{ M, 1, 1 }, 256, 0, null, &q);
+-        for (p, x8) |one, at| try o.pfdFp8(one.a, at, at + x8_bytes, K2, one.lanes);
++        for (p, x8) |one, at| try o.pfdFp8(one.a, at, at + x8_bytes, one.k2, one.lanes);
+         return true;
+     }
+     if (std.mem.eql(u8, func, "swiglu_gemm")) {
+@@ -201,7 +217,7 @@ pub fn ext(o: ops.Ops, func: []const u8, args: anytype, kwargs: anytype, comptim
+         q.add(p.a.K);
+         q.add(@as(f32, @floatCast(try c.float(3))));
+         try o.go(s.swiglu, .{ M, 1, 1 }, 256, @intCast(K * 2), null, &q);
+-        try o.pfdFp8(p.a, lease.ptr, lease.ptr + x8_bytes, K2, p.lanes);
++        try o.pfdFp8(p.a, lease.ptr, lease.ptr + x8_bytes, p.k2, p.lanes);
+         return true;
+     }
+     return error.WrongArgument;
+@@ -210,11 +226,18 @@ pub fn ext(o: ops.Ops, func: []const u8, args: anytype, kwargs: anytype, comptim
+ test "pfd_join: the switch, the tiles' sizes and which products take them" {
+     const t = std.testing;
+     try t.expect(!try knob(null) and !try knob("0") and try knob("1"));
+-    try t.expectEqual(@as(u32, 43008), Tile.rows128.smem());
+-    try t.expectEqual(@as(u32, 80896), Tile.rows256.smem());
+-    try t.expectEqual(@as(?Tile, .rows256), tile(5120, 1280, 10, true, 4096));
+-    try t.expectEqual(@as(?Tile, .rows256), tile(4096, 5120, 10, true, 1024));
+-    try t.expectEqual(@as(?Tile, .rows128), tile(1280, 16384, 10, true, 4096));
++    try t.expectEqual(@as(u32, 43008), Tile.rows128.smem(10));
++    try t.expectEqual(@as(u32, 80896), Tile.rows256.smem(10));
++    // pfdense_fp8.cuh's Lay at K2 8: 2 x (8,192 + 4,096) + 16,384 and 3 x (16,384 + 4,096) + 16,384 bytes
++    try t.expectEqual(@as(u32, 40960), Tile.rows128.smem(8));
++    try t.expectEqual(@as(u32, 77824), Tile.rows256.smem(8));
++    for (pfd.fp8_k2s, [_]u32{ 40960, 43008, 45056 }) |k2, bytes| try t.expectEqual(bytes, pfd.fp8Smem(k2));
++    try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_lanes_k8", Tile.rows256.symbol(8));
++    for (k2s) |k2| {
++        try t.expectEqual(@as(?Tile, .rows256), tile(5120, 1280, k2, true, 4096));
++        try t.expectEqual(@as(?Tile, .rows256), tile(4096, 5120, k2, true, 1024));
++        try t.expectEqual(@as(?Tile, .rows128), tile(1280, 16384, k2, true, 4096));
++    }
+     // other widths, strips, short pieces and the products today's kernel is as fast with
+     for ([_]?Tile{ tile(5120, 1280, 12, true, 4096), tile(5120, 1280, 10, false, 4096), tile(5120, 1280, 10, true, 1023), tile(5120, 512, 10, true, 4096), tile(1152, 5120, 10, false, 4096), tile(1280, 4096, 10, true, 4096) }) |x| try t.expectEqual(@as(?Tile, null), x);
+     // 12 MiB of 256 x 4,096-byte tiles is 12; never more than the tiles there are
+@@ -222,5 +245,5 @@ test "pfd_join: the switch, the tiles' sizes and which products take them" {
+     try t.expectEqual(@as(usize, 4), group(.rows256, 4096, 1024));
+     try t.expectEqual(@as(usize, 32), group(.rows128, 1280, 4096));
+     try t.expect(pastL2(4096, 5120, 2) and !pastL2(4096, 1280, 2));
+-    try t.expect(takes(5120, 512, 10, 1024) and !takes(5120, 512, 10, 1023) and !takes(5120, 512, 12, 4096) and !takes(8192, 512, 10, 4096));
++    try t.expect(takes(5120, 512, 8, 1024) and takes(5120, 512, 10, 1024) and !takes(5120, 512, 10, 1023) and !takes(5120, 512, 12, 4096) and !takes(8192, 512, 10, 4096));
+ }
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 87da12602a..92ba9869d3 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -520,7 +520,7 @@ pub fn pfdenseExt(o: ops.Ops, linears: @import("cuda").qlinear.block.dense.Ops,
+         const k2 = try c.u(7);
+         const lanes = try c.boolean(8, false);
+         try ops.pfd.check(a, k2, lanes, try c.usz(9), @intCast(numel(T)));
+-        if ((k2 != 10 and k2 != 12) or a.M < attn_pf.x8.min_rows) return error.Shape;
++        if (ops.pfd.fp8Slot(k2) == null or a.M < attn_pf.x8.min_rows) return error.Shape;
+         try o.pfdFp8(a, x8.ptr, xsc.ptr, k2, lanes);
+         return true;
+     }
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index a815f13349..21b0c42e1e 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -380,6 +380,15 @@ pub const rg = struct {
+ 
+ pub const pfd = struct {
+     pub const k2s = [_]u32{ 8, 10, 12, 16 };
++    /// The widths the 8-bit GEMM is built for (tf_exl3_pfd_fp8[_lanes]_k<K2>), and a width's place among them (and among `k2s`).
++    pub const fp8_k2s = [_]u32{ 8, 10, 12 };
++    pub fn fp8Slot(k2: u32) ?usize {
++        return std.mem.indexOfScalar(u32, &fp8_k2s, k2);
++    }
++    /// Its shared memory: two stages of 128 x 64 bytes of rows and 4 x 8 tiles of words, two buffers of decoded fragments.
++    pub fn fp8Smem(k2: u32) u32 {
++        return 2 * (128 * 64 + 4 * 8 * (4 * k2) * 4) + 2 * (4 * 8 * 32 * 8);
++    }
+     /// DSV41_PFD_CFGS: (BM, WM, WN, KS, NST) by id.
+     pub const cfgs = [_][5]u32{ .{ 128, 2, 4, 2, 3 }, .{ 128, 2, 4, 2, 4 }, .{ 128, 4, 2, 2, 3 }, .{ 64, 2, 2, 2, 4 }, .{ 64, 1, 4, 2, 4 }, .{ 128, 2, 4, 2, 2 }, .{ 32, 1, 4, 2, 4 }, .{ 256, 4, 2, 2, 3 } };
+     pub const OutType = enum(c_int) { f16 = 0, bf16 = 1, f32 = 2 };
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index 95b702b9ce..e2185d7b89 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,7 +112,7 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 89), checked); // 80, the five kernels of TF_DSV41_DS_HEAD2 and the four of TF_DSV41_PF_DENSE_JOIN
++    try t.expectEqual(@as(usize, 93), checked); // 80, the five kernels of TF_DSV41_DS_HEAD2, the four of TF_DSV41_PF_DENSE_JOIN, the four at 4 bits
+ }
+ 
+ test "DeepSeek bounds: a dense selection past 45 entries a thread launches topk_wide, its candidate blocks topk_b" {
+@@ -245,6 +245,99 @@ test "DeepSeek bounds: gate/up's forms take the emitted arguments; the fill form
+     try t.expectEqual(@as(usize, 3), Fake.n);
+ }
+ 
++test "DeepSeek bounds: a pair of 8-bit dense products of 4 and of 5 bits launches each width's own kernels, joined and not" {
++    const abi = cuda.abi;
++    const Arg = dk.replay.Arg;
++    const join = dk.pfd_join;
++    const Seen = struct { f: usize, blocks: c_uint, threads: c_uint, shared: c_uint };
++    const Fake = struct {
++        var seen: [4]Seen = undefined;
++        var n: usize = 0;
++        fn launch(f: abi.Function, gx: c_uint, _: c_uint, _: c_uint, bx: c_uint, _: c_uint, _: c_uint, shared: c_uint, _: abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
++            seen[n] = .{ .f = @intFromPtr(f.?), .blocks = gx, .threads = bx, .shared = shared };
++            n += 1;
++            return abi.success;
++        }
++    };
++    var driver: cuda.Driver = undefined;
++    driver.func_name = null;
++    driver.api.cuLaunchKernel = Fake.launch;
++    const ctx: abi.Context = @ptrFromInt(0x70b3);
++    const was = cuda.launch.currentContext();
++    try cuda.launch.retainSharedOptin(ctx, 101_376);
++    cuda.launch.setCurrentContext(ctx);
++    defer {
++        cuda.launch.setCurrentContext(was);
++        _ = cuda.launch.releaseSharedOptin(ctx);
++    }
++    const fun = struct {
++        fn fun(d: *const cuda.Driver, h: usize) cuda.Function {
++            return .{ .d = d, .handle = @ptrFromInt(h) };
++        }
++    }.fun;
++    var scratch: dk.replay.Scratch = .{ .ptr = 0, .len = 0 };
++    var sc: dk.ops.PfdFp8Scratch = .{};
++    sc.slots[0] = .{ .used = true, .handle = null, .buf = .{ .d = &driver, .ptr = 0x100000, .len = 1 << 30, .borrowed = true }, .cap = 1 << 30 };
++    var k: dk.Kernels = undefined;
++    k.plain_blas = null;
++    k.pfd_fp8_scratch = &sc;
++    // handles: 1 the rotation, 2 the paired one, <K2>0 / <K2>1 strips / lanes, <K2>2 / <K2>3 the tiles of 128 and 256 rows
++    k.ops.pfd_rot_quant_e4m3 = fun(&driver, 1);
++    for (dk.ops.pfd.fp8_k2s, &k.ops.pfd_fp8) |k2, *of| of.* = .{ fun(&driver, 10 * k2), fun(&driver, 10 * k2 + 1) };
++    k.ops.pfd_join = .{ .pair = fun(&driver, 2), .swiglu = fun(&driver, 3), .tiles = undefined };
++    for (join.k2s, &k.ops.pfd_join.?.tiles) |k2, *of| of.* = .{ fun(&driver, 10 * k2 + 2), fun(&driver, 10 * k2 + 3) };
++    try t.expect(join.served(k.ops.pfd_fp8));
++    const s: cuda.Stream = .{ .d = &driver, .handle = null };
++    const at = struct {
++        fn at(ptr: u64, dtype: anytype, shape: []const i64, stride: []const i64) Arg {
++            return .{ .tensor = .{ .ptr = ptr, .dtype = dtype, .shape = shape, .stride = stride } };
++        }
++    }.at;
++    const m: i64 = 2048;
++    const x = at(0x1000, .bf16, &.{ m, 5120 }, &.{ 5120, 1 });
++    const h = struct {
++        fn h(ptr: u64, len: []const i64) Arg {
++            return .{ .tensor = .{ .ptr = ptr, .dtype = .f16, .shape = len, .stride = &.{1} } };
++        }
++    }.h;
++    // wq_a [5120, 1280] and wkv [5120, 512] in lanes, each width with each
++    for ([_][2]u32{ .{ 8, 8 }, .{ 10, 10 }, .{ 8, 10 }, .{ 10, 8 } }) |bits| {
++        var args: [20]Arg = undefined;
++        args[0] = x;
++        args[1] = at(0x2000, .f16, &.{ m, 5120 }, &.{ 5120, 1 });
++        var shapes: [2][4]i64 = undefined;
++        for (bits, [_]i64{ 1280, 512 }, 0..) |k2, n, i| {
++            const tw: i64 = 4 * @as(i64, k2);
++            shapes[i] = .{ @divExact(n, 128), 320, 8, tw };
++            const from: u64 = 0x10000 * (i + 1);
++            args[2 + 9 * i ..][0..9].* = .{ at(from, .i32, &shapes[i], &.{ 2560 * tw, 8 * tw, tw, 1 }), .{ .int = 8 * tw }, .{ .int = 2560 * tw }, h(from + 0x1000, if (i == 0) &.{1280} else &.{512}), at(from + 0x2000, .bf16, if (i == 0) &.{ m, 1280 } else &.{ m, 512 }, if (i == 0) &.{ 1280, 1 } else &.{ 512, 1 }), .{ .boolean = true }, .{ .int = 0 }, .{ .int = 8 }, h(from + 0x3000, &.{5120}) };
++        }
++        Fake.n = 0;
++        try t.expect(try dk.replay.call(&k, s, "tf_dsv41_pfdense_v1", "pair", &args, &.{}, &scratch));
++        try t.expectEqual(@as(usize, 3), Fake.n);
++        try t.expectEqualDeep(Seen{ .f = 2, .blocks = 2048, .threads = 256, .shared = 0 }, Fake.seen[0]);
++        // shared: two or three stages of (rows x 64 bytes + 32 tiles of 16 K2 bytes), and 16,384 of decoded fragments
++        try t.expectEqualDeep(Seen{ .f = 10 * bits[0] + 3, .blocks = 8 * 10, .threads = 512, .shared = if (bits[0] == 8) 77824 else 80896 }, Fake.seen[1]);
++        try t.expectEqualDeep(Seen{ .f = 10 * bits[1] + 1, .blocks = 16 * 4, .threads = 256, .shared = if (bits[1] == 8) 40960 else 43008 }, Fake.seen[2]);
++        // the same product alone, as TF_DSV41_PF_DENSE_JOIN off emits it
++        const kept = k.ops.pfd_join;
++        k.ops.pfd_join = null;
++        defer k.ops.pfd_join = kept;
++        var one = [_]Arg{ args[1], args[2], args[3], args[4], args[5], .none, args[6], .{ .int = bits[0] }, args[7], args[8], args[9], x, args[10] };
++        Fake.n = 0;
++        try t.expect(try dk.replay.call(&k, s, "tf_dsv41_pfdense_v1", "gemm", &one, &.{}, &scratch));
++        try t.expectEqual(@as(usize, 2), Fake.n);
++        try t.expectEqualDeep(Seen{ .f = 1, .blocks = 2048, .threads = 256, .shared = 10240 }, Fake.seen[0]);
++        try t.expectEqualDeep(Seen{ .f = 10 * bits[0] + 1, .blocks = 16 * 10, .threads = 256, .shared = if (bits[0] == 8) 40960 else 43008 }, Fake.seen[1]);
++        // words of no width the kernels have: refused, nothing launched
++        shapes[0][3] = 33;
++        Fake.n = 0;
++        k.ops.pfd_join = kept;
++        try t.expectError(error.WrongArgument, dk.replay.call(&k, s, "tf_dsv41_pfdense_v1", "pair", &args, &.{}, &scratch));
++        try t.expectEqual(@as(usize, 0), Fake.n);
++    }
++}
++
+ test "DeepSeek bounds: TF_DSV41_PF_DENSE_PLAIN's launches, two products of the same rows and the making of a copy" {
+     const abi = cuda.abi;
+     const Arg = dk.replay.Arg;
+diff --git a/zig/src/families/deepseek_v41/pfgroup_test.zig b/zig/src/families/deepseek_v41/pfgroup_test.zig
+index 69cbe95314..15480725d4 100644
+--- a/zig/src/families/deepseek_v41/pfgroup_test.zig
++++ b/zig/src/families/deepseek_v41/pfgroup_test.zig
+@@ -524,22 +524,29 @@ fn rename(a: std.mem.Allocator, c: *calls.Call, from: []const u8, to: []const u8
+ }
+ 
+ fn sameAsSingly(o: block.Options, cse: Case, writers: bool, fp8: bool, how: ?Spoil) !bool {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    var w = try widths(arena.allocator());
++    if (o.pfd_plain != .off or o.pfd == &fused_dense) try fiveBits(&w);
++    return sameAt(&w, o, cse, writers, fp8, how);
++}
++
++/// `sameAsSingly` for a pack whose projections have the widths `w`.
++fn sameAt(w: *const block.Widths, o: block.Options, cse: Case, writers: bool, fp8: bool, how: ?Spoil) !bool {
+     var arena = std.heap.ArenaAllocator.init(testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+     const cfg: Config = .{};
+-    var w = try widths(a);
+-    if (o.pfd_plain != .off or o.pfd == &fused_dense) try fiveBits(&w);
+     var one: Machine = .{ .a = a, .rank = o.rank };
+     var all: Machine = .{ .a = a, .rank = o.rank };
+     const parts = try placed(a, cse.rows, cse.start, 0);
+     const end = parts[parts.len - 1].start + parts[parts.len - 1].n;
+     const rest = try placed(a, cse.then, end, parts.len);
+-    try runSingly(&one, &cfg, &w, o, parts, false);
+-    try runSingly(&one, &cfg, &w, o, rest, false);
+-    const cs = try group.emitGroup(a, &cfg, &w, o, fp8, &enc, cse.rows, cse.start);
++    try runSingly(&one, &cfg, w, o, parts, false);
++    try runSingly(&one, &cfg, w, o, rest, false);
++    const cs = try group.emitGroup(a, &cfg, w, o, fp8, &enc, cse.rows, cse.start);
+     try runGroup(&all, if (how) |x| try spoil(a, x, cs) else cs, parts, writers);
+-    try runSingly(&all, &cfg, &w, o, rest, writers);
++    try runSingly(&all, &cfg, w, o, rest, writers);
+     const stop = if (rest.len > 0) rest[rest.len - 1].start + rest[rest.len - 1].n else end;
+     return sameReads(one.log.items, all.log.items, parts.len + rest.len, how == null) and try one.left(stop) == try all.left(stop);
+ }
+@@ -1390,6 +1397,62 @@ test "TF_DSV41_PF_GROUP with ROUTER_OWN and DENSE_JOIN, and Engram's exchanges h
+     try testing.expect(pairs > 0 and own_routes > 0);
+ }
+ 
++/// Plus-Ten's projections (arms PT1, RAP): 4 bits in layers 0 to 18, 5 in layer 19's attention; the rest at 5 here.
++fn plusTen(a: std.mem.Allocator) !block.Widths {
++    var w = try widths(a);
++    try fiveBits(&w);
++    var four: usize = 0;
++    var it = w.dense.iterator();
++    while (it.next()) |d| if (d.value_ptr.* == 10) {
++        const key = d.key_ptr.*;
++        const L = try std.fmt.parseInt(u32, key[1..std.mem.indexOfScalar(u8, key, '.').?], 10);
++        if (L > 18) continue;
++        d.value_ptr.* = 8;
++        four += 1;
++    };
++    try testing.expect(four > 0);
++    return w;
++}
++
++test "TF_DSV41_PF_GROUP with every reading switch of round three together, on 4-bit and 5-bit projections: a group leaves what its segments leave, inside a plan made for pictures" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try plusTen(a);
++    for ([_]u32{ 0, 1 }) |rank| {
++        var o = routed(engramHalves(rank, true, true)); // ROUTER_OWN, GROUP_SIDE_ENGRAM
++        o.pfd = &fused_dense;
++        o.pfd_join = true;
++        o.pf_moe_bf16_y = true;
++        o.gm_gu2 = true;
++        o.gm_fp8_wide = 4096;
++        o.attn_pf_cuda = true;
++        o.attn_rms2_cuda = true;
++        o.attn_pf_x8 = true;
++        const po = @import("image_opts.zig").planWith(o, true, true);
++        var room = [2]buffers.Plan{ .{ .a = a }, .{ .a = a } }; // the group's own, planned as text; the forward's, for pictures
++        for ([_]i64{ 0, (1 << 20) - 4 * 2048 - 2 }) |start| try room[0].add(try group.emitGroup(a, &cfg, &w, o, true, &enc, &.{ 2048, 2048, 2048, 2048 }, start));
++        for ([_]i64{ 0, (1 << 20) - 2048 }) |start| try room[1].add(try bp.emitReplay(a, &cfg, &w, po, &enc, 2048, start, .encoder));
++        for ((try bp.planUnsplit(a, &cfg, &w, po, &enc, 2048)).items) |cs| try room[1].add(cs);
++        try @import("index_scratch.zig").plan(&room[1], 2048, po, &cfg, "");
++        for (cases) |cse| {
++            for ([_]bool{ false, true }) |writers| try testing.expect(try sameAt(&w, o, cse, writers, true, null));
++            const cs = try group.emitGroup(a, &cfg, &w, o, true, &enc, cse.rows, cse.start);
++            try ranksAlike(a, &cfg, &w, o, cs, cse);
++            try fits(a, &room, cs);
++            // attention's four products of every encoder layer take its 8-bit output, at the width the layer has
++            var at: [2]usize = @splat(0);
++            for (cs) |c| if (std.mem.eql(u8, c.name, "tf_dsv41_pfdense_v1.gemm_x8")) switch (c.args[7].arg.i) {
++                8 => at[0] += 1,
++                10 => at[1] += 1,
++                else => return error.TestUnexpectedResult,
++            };
++            try testing.expectEqual([2]usize{ 19 * 4 * cse.rows.len, 4 * cse.rows.len }, at);
++        }
++    }
++}
++
+ test "TF_DSV41_PF_GROUP with GM_FP8_WIDE and GM_GU2, alone and with every reading switch: one plan of 128 members for gate / up and down from 4,096 rows on, no buffer past its plan" {
+     var arena = std.heap.ArenaAllocator.init(testing.allocator);
+     defer arena.deinit();
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_test.zig b/zig/src/families/deepseek_v41/serve_knobs_test.zig
+index 2f01ad7367..7d1b616c7e 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_test.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_test.zig
+@@ -191,14 +191,26 @@ test "TF_DSV41_PF_DENSE=fused on the prefill emitter: one fused GEMM a projectio
+         try testing.expectEqual(off.len, i);
+         try testing.expectEqual(on.len, j);
+         try testing.expect(fused > 0 and left < gemms);
+-        // each fused GEMM: rot_in's workspace in, the unpack's words, the strides, svh, the whole output, the pick
++        // each fused GEMM: rot_in's workspace, the unpack's words, the strides, svh, the whole output, the pick
++        var eight: usize = 0;
+         for (on, 0..) |c, k| {
+             if (!std.mem.eql(u8, c.name, "tf_dsv41_pfdense_v1.gemm")) continue;
+             const prev = on[k - 1];
+-            try testing.expectEqualStrings("tensorfold_exl3_linear_v4.rot_in", prev.name);
+             const xh = tensor(c.args[0].arg);
+             try testing.expectEqualStrings("s.pf.xh", roleName(xh));
+-            try testing.expectEqualStrings("s.pf.xh", roleName(tensor(prev.args[2].arg)));
++            // 4, 5 and 6 bits from 128 rows: the call rotates the rows itself, in 8 bits; else rot_in comes before it
++            const width = c.args[7].arg.i;
++            if (n >= 128 and (width == 8 or width == 10 or width == 12)) {
++                try testing.expectEqual(@as(usize, 13), c.args.len);
++                try testing.expect(!std.mem.eql(u8, "tensorfold_exl3_linear_v4.rot_in", prev.name));
++                try testing.expectEqualSlices(i64, xh.shape, tensor(c.args[11].arg).shape);
++                try testing.expect(std.mem.endsWith(u8, roleName(tensor(c.args[12].arg)), ".suh"));
++                eight += 1;
++            } else {
++                try testing.expectEqual(@as(usize, 11), c.args.len);
++                try testing.expectEqualStrings("tensorfold_exl3_linear_v4.rot_in", prev.name);
++                try testing.expectEqualStrings("s.pf.xh", roleName(tensor(prev.args[2].arg)));
++            }
+             const words = tensor(c.args[1].arg);
+             const out = tensor(c.args[6].arg);
+             const k2: u32 = @intCast(c.args[7].arg.i);
+@@ -221,6 +233,7 @@ test "TF_DSV41_PF_DENSE=fused on the prefill emitter: one fused GEMM a projectio
+             try testing.expectEqual(@as(i64, pick[0]), c.args[9].arg.i);
+             try testing.expectEqual(@as(i64, pick[1]), c.args[10].arg.i);
+         }
++        try testing.expectEqual(n >= 128, eight > 0);
+         // the W_q workspace is gone: no role reads or writes "s.pf.w"
+         for (on) |c| for (c.args) |x| if (x.arg == .t) try testing.expect(!std.mem.eql(u8, roleName(x.arg.t), "s.pf.w"));
+     }
+@@ -294,14 +307,14 @@ test "TF_DSV41_PF_DENSE_JOIN on the prefill emitter: the joined calls carry exac
+     const aa = arena.allocator();
+     const cfg: Config = .{};
+     var w = try widths(aa);
+-    // the served pack holds every projection of a layer at 5 bits but the index's
+-    var it = w.dense.iterator();
+-    while (it.next()) |d| if (std.mem.indexOf(u8, d.key_ptr.*, ".attn.w") != null or std.mem.indexOf(u8, d.key_ptr.*, ".shared.") != null) {
+-        d.value_ptr.* = 10;
+-    };
+     const layers = [_]u32{ 1, 2, 3 };
+     const pfd: knob_types.PfDense = .{};
+-    for ([_]i64{ 2048, 1024, 1023, 12 }) |n| {
++    // 5 bits each but the index's own; 4 bits each; 4 bits with one 5-bit product in each pair (attention's, the shared experts')
++    for ([_][2]u32{ .{ 10, 10 }, .{ 8, 8 }, .{ 8, 10 } }) |bits| for ([_]i64{ 2048, 1024, 1023, 12 }) |n| {
++        var it = w.dense.iterator();
++        while (it.next()) |d| if (std.mem.indexOf(u8, d.key_ptr.*, ".attn.w") != null or std.mem.indexOf(u8, d.key_ptr.*, ".shared.") != null) {
++            d.value_ptr.* = if (std.mem.endsWith(u8, d.key_ptr.*, ".wkv") or std.mem.endsWith(u8, d.key_ptr.*, ".w3")) bits[1] else bits[0];
++        };
+         const off = try bp.emitPrefill(aa, &cfg, &w, .{ .pfd = &pfd }, &layers, n, 0, true);
+         const on = try bp.emitPrefill(aa, &cfg, &w, .{ .pfd = &pfd, .pfd_join = true }, &layers, n, 0, true);
+         var i: usize = 0;
+@@ -335,13 +348,47 @@ test "TF_DSV41_PF_DENSE_JOIN on the prefill emitter: the joined calls carry exac
+         const joined: usize = if (n >= 1024) layers.len else 0;
+         try testing.expectEqual(2 * joined, pairs);
+         try testing.expectEqual(joined, swiglus);
++    };
++}
++
++test "a 4-bit pack's dense projections: read in 8 bits as the 5-bit ones, from 128 rows, in the same calls but for the width" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const aa = arena.allocator();
++    const cfg: Config = .{};
++    const pfd: knob_types.PfDense = .{ .override = .{ 5, 8 } }; // the 16-bit kernel's shape, which the 8-bit one does not read, held equal
++    for ([_]i64{ 2048, 128, 127 }) |n| {
++        var cs: [2][]const calls.Call = undefined;
++        for (&cs, [_]u32{ 10, 8 }) |*out, k2| {
++            var w = try widths(aa);
++            try fiveBits(&w);
++            var it = w.dense.iterator();
++            while (it.next()) |d| if (d.value_ptr.* == 10) {
++                d.value_ptr.* = k2;
++            };
++            out.* = try bp.emitPrefill(aa, &cfg, &w, .{ .pfd = &pfd }, &.{ 1, 2, 3 }, n, 0, true);
++        }
++        try testing.expectEqual(cs[0].len, cs[1].len);
++        var four: usize = 0;
++        for (cs[0], cs[1]) |five, c| {
++            try testing.expectEqualStrings(five.name, c.name);
++            if (!std.mem.eql(u8, c.name, "tf_dsv41_pfdense_v1.gemm") or c.args[7].arg.i != 8) continue;
++            try testing.expectEqual(@as(usize, if (n >= 128) 13 else 11), c.args.len); // 13: the rows and their signs go in, no rot_in before
++            try testing.expectEqual(five.args.len, c.args.len);
++            const words = tensor(c.args[1].arg).shape;
++            try testing.expectEqual(@as(i64, 32), words[words.len - 1]); // a tile of 256 values x 4 bits
++            four += 1;
++        }
++        try testing.expect(four > 0);
+     }
+ }
+ 
+ /// `p` (words, strides, svh, out, lanes, cfg, group, suh) names what the fused GEMM `g` names.
+ fn sameProduct(g: calls.Call, p: *const [9]calls.Named) !void {
+     for ([9]usize{ 1, 2, 3, 4, 6, 8, 9, 10, 12 }, p) |from, x| try testing.expectEqualDeep(g.args[from].arg, x.arg);
+-    try testing.expectEqual(@as(i64, 10), g.args[7].arg.i);
++    // the joined call has no width of its own: its words' last extent is a tile's, 256 values of K2 / 2 bits
++    const words = tensor(p[0].arg).shape;
++    try testing.expectEqual(4 * g.args[7].arg.i, words[words.len - 1]);
+ }
+ 
+ /// The dense products of a program in order, whichever call does them: "<weight> into <role>", a "+" where it is the plain copy's; SwiGLU by name.

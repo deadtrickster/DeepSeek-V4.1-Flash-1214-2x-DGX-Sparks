@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:36:51 +0000
+Subject: [PATCH] dsv41 0203: LIN2_CLUSTER leaves a launch with a fused
+ rotation to the ordinary kernel
+
+lanesc_kernel stores its output plain; patch 0033 lets wo_a's launch turn it for wo_b as it stores.
+With DENSE_GB10=1 those launches do not split, so the cluster kernel never saw one; with 0 it would
+have written unturned values. koniaik found the same fault independently: MiaAI-Lab pull request #319.
+---
+ zig/src/cuda/exl3_block_dense.zig | 3 +++
+ zig/src/cuda/exl3_block_lin2.zig  | 2 +-
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
+index 5f1c0d94de..88b24d3757 100644
+--- a/zig/src/cuda/exl3_block_dense.zig
++++ b/zig/src/cuda/exl3_block_dense.zig
+@@ -563,6 +563,9 @@ test "TF_DSV41_LIN2_CLUSTER: the reader, and the launches the cluster variant ta
+     try t.expectEqual(@as(?u32, 4), clusterSplits(tab, 1));
+     try t.expectEqual(@as(?u32, 4), clusterSplits(tab, 32));
+     try t.expectEqual(@as(?u32, null), clusterSplits(tab, 33)); // past two row tiles
++    tab.s[1].rot_suh = 4096; // the output also turned for the next projection: lanesc_kernel stores plain
++    try t.expectEqual(@as(?u32, null), clusterSplits(tab, 8));
++    tab.s[1].rot_suh = 0;
+     tab.s[1].SK = 2; // a launch whose segments split differently
+     try t.expectEqual(@as(?u32, null), clusterSplits(tab, 8));
+     tab.s[1].SK = 4;
+diff --git a/zig/src/cuda/exl3_block_lin2.zig b/zig/src/cuda/exl3_block_lin2.zig
+index e08fd11ffc..4152e9ba25 100644
+--- a/zig/src/cuda/exl3_block_lin2.zig
++++ b/zig/src/cuda/exl3_block_lin2.zig
+@@ -34,7 +34,7 @@ pub fn clusterSplits(tab: LinTable, m: usize) ?u32 {
+     if (m < 1 or m > 32 or tab.n < 1) return null;
+     const sk = tab.s[0].SK;
+     if (sk < 2 or sk > 8) return null;
+-    for (tab.s[0..@intCast(tab.n)]) |x| if (x.SK != sk or @mod(x.p0, sk) != 0) return null;
++    for (tab.s[0..@intCast(tab.n)]) |x| if (x.SK != sk or @mod(x.p0, sk) != 0 or x.rot_suh != 0) return null; // lanesc_kernel has no fused rotation (0033)
+     return @intCast(sk);
+ }
+ 

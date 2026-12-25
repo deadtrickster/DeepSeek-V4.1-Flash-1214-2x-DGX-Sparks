@@ -1,0 +1,954 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:14:42 -0500
+Subject: [PATCH 225/247] dsv41 0225: TF_DSV41_INDEX_TP_SHARD, a long prompt's
+ context search shared by the two Sparks
+
+After TensorFold fec7a61cd7 (ashhart, Apache-2.0): each rank selects for its share of the rows and the rows are gathered. Here any row count is shared,
+it is off by default, and both ranks' setting is compared first. The same bytes.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/src/fabric/tp/config.zig                  |  17 ++
+ zig/src/fabric/tp/tp.zig                      |   2 +-
+ .../families/deepseek_v41/aot_needs_test.zig  |  26 ++
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ .../deepseek_v41/block_prefill_select.zig     |  43 +++-
+ zig/src/families/deepseek_v41/cuda_model.zig  |   3 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../deepseek_v41/forward_prefill_glue.zig     |   2 +
+ .../deepseek_v41/index_shard_test.zig         | 232 ++++++++++++++++++
+ zig/src/families/deepseek_v41/serve_knobs.zig |   5 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   2 +
+ .../deepseek_v41/serve_knobs_test.zig         |   1 +
+ zig/src/platform/environment_deepseek.zig     |   1 +
+ .../platform/environment_deepseek_test.zig    |   1 +
+ .../cuda/deepseek_v41/index_shard_bench.zig   | 208 ++++++++++++++++
+ .../cuda/deepseek_v41/stream_rb_bench.zig     |  26 +-
+ zig/tests/cuda/deepseek_v41/x3gm3_bench.zig   |  11 +-
+ zig/tests/cuda/dsv41_main.zig                 |   7 +-
+ 20 files changed, 564 insertions(+), 29 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/index_shard_test.zig
+ create mode 100644 zig/tests/cuda/deepseek_v41/index_shard_bench.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 0145a6ca85..6c7ffd3874 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -463,6 +463,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_IMAGES` | tool, test | other |
+ | `TF_DSV41_INDEX_BOUND` | tool, test | other |
+ | `TF_DSV41_INDEX_BUDGET_MIB` | tool, test | other |
++| `TF_DSV41_INDEX_TP_SHARD` | tool, test | other |
+ | `TF_DSV41_JOIN_DRAFTS` | tool, test | other |
+ | `TF_DSV41_KV_CHECK_PARK` | tool | other |
+ | `TF_DSV41_KV_CHECK_POOL_TOKENS` | tool | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 138b63318d..fe3d6d39c2 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -659,6 +659,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_OVERLAP_SITE` | 0 or 1 |
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
++| `TF_DSV41_INDEX_TP_SHARD` | 0 or 1 |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
+ | `TF_DSV41_DSPARK_WIDE_UPTO` | 0 to 2 (default 0): a round in which at most this many replies draft takes the whole block (5) instead of the width the running averages price; only guesses change, never which words the check allows. Three is refused: the boot measurement has no price for five guesses at three replies |
+ | `TF_DSV41_X3LD_EPI_PD_GU` | 1 or 2 (default 1): tiles the gate/up half of the fused expert kernel reads ahead; the same bits |
+diff --git a/zig/src/fabric/tp/config.zig b/zig/src/fabric/tp/config.zig
+index 471432a8a8..5bf60a0f50 100644
+--- a/zig/src/fabric/tp/config.zig
++++ b/zig/src/fabric/tp/config.zig
+@@ -96,6 +96,8 @@ pub const Config = struct {
+     graph_cache_env: ?[]const u8 = null,
+     /// A family's own settings every rank must share, set before `Session.open` (null: none, the digest unchanged).
+     family: ?[32]u8 = null,
++    /// A family's own rank-shared settings as bytes to compare at the bootstrap (empty: the family has none set).
++    family_settings: []const u8 = "",
+     /// TF_RANK_SECRET_FILE's key, proven on every bootstrap connection; none meets ranks on this host only.
+     secret: auth.Secret = .none,
+ 
+@@ -240,6 +242,11 @@ pub const Config = struct {
+             h.update("four-rank-relay");
+             h.update(std.mem.asBytes(&c.roce_relay_max_bytes));
+         }
++        if (c.family_settings.len != 0) {
++            h.update("family-settings");
++            h.update(std.mem.asBytes(&c.family_settings.len));
++            h.update(c.family_settings);
++        }
+         if (c.graph_cache) |g| h.update(&g.effective(c.graph_cache_env).digest());
+         if (c.family) |f| h.update(&f);
+         var out: [32]u8 = undefined;
+@@ -333,6 +340,16 @@ test "TF_NCCL_LIB follows the loader's rule: a path is kept, blank keeps libnccl
+     try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
+ }
+ 
++test "family settings join the agreement digest: a rank with others or none disagrees, none at all keeps the digest" {
++    const t = std.testing;
++    const on: Config = .{ .family_settings = "TF_DSV41_INDEX_TP_SHARD=1" };
++    const same: Config = .{ .family_settings = "TF_DSV41_INDEX_TP_SHARD=1", .rank = 1 };
++    try t.expectEqualSlices(u8, &on.digest(), &same.digest());
++    try t.expect(!std.mem.eql(u8, &on.digest(), &(Config{ .family_settings = "TF_DSV41_INDEX_TP_SHARD=2" }).digest()));
++    try t.expect(!std.mem.eql(u8, &on.digest(), &(Config{}).digest()));
++    try t.expectEqualSlices(u8, &(Config{}).digest(), &(Config{ .family_settings = "" }).digest());
++}
++
+ test "bad settings are refused and the digest ignores the rank" {
+     Fake.pairs = &.{.{ "TF_TP_RANK", "2" }};
+     try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
+diff --git a/zig/src/fabric/tp/tp.zig b/zig/src/fabric/tp/tp.zig
+index 0d6531e162..a853d1ea24 100644
+--- a/zig/src/fabric/tp/tp.zig
++++ b/zig/src/fabric/tp/tp.zig
+@@ -55,7 +55,7 @@ pub const Session = struct {
+         const cfg = requested.resolved();
+         var b = try Bootstrap.open(cfg);
+         defer b.close();
+-        try b.agree(&cfg.digest(), "settings (TF_TP_WORLD, TF_COMM_BACKEND, TF_TP_MAILBOX_MAX_KB, TF_TP_ROCE_RELAY_MAX_KB, TF_TP_ROCE_CHUNKED_KB, TF_TP_FAILFAST, TF_TP_ROCE_WIRE / _FALLBACK, TF_GRAPH_CACHE)");
++        try b.agree(&cfg.digest(), "settings (TF_TP_WORLD, TF_COMM_BACKEND, TF_TP_MAILBOX_MAX_KB, TF_TP_ROCE_RELAY_MAX_KB, TF_TP_ROCE_CHUNKED_KB, TF_TP_FAILFAST, TF_TP_ROCE_WIRE / _FALLBACK, TF_GRAPH_CACHE, the family's own)");
+         var diag = cuda.p2p_report.begin(cfg.rank, cfg.world);
+         defer diag.end();
+         var lib = try cuda.nccl.Library.openPath(cfg.nccl_lib);
+diff --git a/zig/src/families/deepseek_v41/aot_needs_test.zig b/zig/src/families/deepseek_v41/aot_needs_test.zig
+index 41a2da6b39..205b6b649b 100644
+--- a/zig/src/families/deepseek_v41/aot_needs_test.zig
++++ b/zig/src/families/deepseek_v41/aot_needs_test.zig
+@@ -199,3 +199,29 @@ test "aot-needs: TF_DSV41_PF_4K enumerates the forward's 2,048-row pass too (its
+         return error.TestUnexpectedResult;
+     }
+ }
++
++test "aot-needs: TF_DSV41_INDEX_TP_SHARD's shares launch only variants the whole selections do" {
++    const gpa = testing.allocator;
++    const parsed = try std.json.parseFromSlice(struct { kernels: Sigs }, gpa, @embedFile("fixtures/aot-sigs.json"), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
++    defer parsed.deinit();
++    const cfg: Config = .{};
++    var keep = std.heap.ArenaAllocator.init(gpa);
++    defer keep.deinit();
++    const w = try mainWidths(keep.allocator(), &cfg);
++    var n: Needs = .{ .gpa = gpa, .sigs = &parsed.value.kernels };
++    defer n.deinit();
++    var enc: [21]u32 = undefined;
++    for (&enc, 0..) |*l, i| l.* = @intCast(i);
++    const base: block.Options = .{ .gm_v2 = .one, .world = 2, .limit = 1 << 20, .rope_rows = (1 << 20) + 4096, .index_budget = 64 << 20, .stream_rb = 2 };
++    // the splits a prompt's length gives a selection: 1, 2, 16 (a whole multiple of 16) and 31-32 of 16,384 keys
++    const starts = [_]i64{ 2 * 4096, 32768, 65536, 500_000, 522_000, (1 << 20) - 2048 };
++    for ([_]bool{ false, true }) |on| for ([_]u32{ 0, 1 }) |rank| for ([_]i64{ 2048, 2047, 2033, 1041, 512, 129 }) |rows| for (starts) |start| {
++        var arena = std.heap.ArenaAllocator.init(gpa);
++        defer arena.deinit();
++        var o = base;
++        o.rank = rank;
++        o.index_tp_shard = on;
++        const cs = try block_prefill.emitReplay(arena.allocator(), &cfg, &w, o, enc[0..], rows, start, .encoder);
++        if (on) try testing.expectEqual(@as(usize, 0), try unlisted(arena.allocator(), &n, cs)) else _ = try n.program(cs);
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 7984593c5d..2895779969 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -131,6 +131,8 @@ pub const Options = struct {
+     stream_rb: i64 = 0,
+     /// TF_DSV41_INDEX_BOUND: decode index scores and top-k as row-bounded twins that stop at each row's visible end
+     index_bound: bool = false,
++    /// TF_DSV41_INDEX_TP_SHARD: a long prompt's streamed index selection shared by the ranks, its rows gathered (world > 1)
++    index_tp_shard: bool = false,
+     /// TF_DSV41_SHORT_IDX_SKIP (0050, default 1): skip decode indexer scoring/top-k when end <= ratio * index_topk
+     short_idx_skip: bool = true,
+     /// TF_DSV41_CUDA_FUSE_DEC (0114b): native sm_121 CUDA dsv41_engram_fuse_dec in place of Triton _fuse_dec
+diff --git a/zig/src/families/deepseek_v41/block_prefill_select.zig b/zig/src/families/deepseek_v41/block_prefill_select.zig
+index ac617c560b..728f12fc95 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_select.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_select.zig
+@@ -186,22 +186,48 @@ pub fn select(s: *Seg, L: u32) !void {
+     try e.glue("counts", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = ratio } });
+ }
+ 
+-/// Stream top-k in row blocks within its scratch budget: each block's `_stream`, then the merge glue.
++/// The fewest rows whose selection the ranks share: under it the exchange costs about what the split saves.
++pub const shard_min: i64 = 128;
++
++/// TF_DSV41_INDEX_TP_SHARD: the rows of an `n`-row segment each rank selects for, in equal shares of `h` (the last one's
++/// tail empty), so the gathered [world x h] rows hold the segment's first. null: every rank selects every row.
++pub const Shard = struct {
++    h: i64,
++    lo: i64,
++    hi: i64,
++
++    pub fn of(n: i64, world: i64, rank: i64) ?Shard {
++        if (world < 2 or n < shard_min) return null;
++        const h = std.mem.alignForward(i64, cdiv(n, world), 16);
++        if ((world - 1) * h >= n) return null; // a rank with no row
++        return .{ .h = h, .lo = rank * h, .hi = @min(n, (rank + 1) * h) };
++    }
++};
++
++/// Stream top-k in row blocks within its scratch budget: each block's `_stream`, then the merge glue. A row's selection
++/// reads its own query, weights and visible keys alone, which every rank holds alike, so the shares are the whole's bits
++/// (after TensorFold fec7a61cd7, ashhart, which shares whole multiples of 16 x world rows; here any count).
+ pub fn streamSelect(s: *Seg, src: u32, ratio: i64, topk: i64, out: Arg) !void {
+     const e = s.e;
+     const n = e.n;
+     const IH: i64 = e.cfg.index_heads;
+     const ID: i64 = e.cfg.index_dim;
+-    const st = longpf.plan(n, @max(@divFloor(e.end(), ratio), 1), topk);
++    // several slots' segments in one run and TF_DSV41_PF_TBO's pairs keep every row on every rank
++    const share: ?Shard = if (e.o.index_tp_shard and s.multi == null and !e.o.pf_tbo) .of(n, e.o.world, e.o.rank) else null;
++    const lo: i64 = if (share) |x| x.lo else 0;
++    const hi: i64 = if (share) |x| x.hi else n;
++    const dst = if (share) |x| try e.buf("L.ix.sel_part", .{}, .i32, &.{ x.h, topk }) else out;
++    const st = longpf.plan(hi - lo, @max(@divFloor(e.start + hi, ratio), 1), topk);
+     const spg = try e.paging(ratio, false);
+-    var a: i64 = 0;
++    var a: i64 = lo;
+     var j: usize = 0;
+-    while (a < n) : ({
++    while (a < hi) : ({
+         a += st;
+         j += 1;
+     }) {
+-        const rows = @min(st, n - a);
+-        const p = if (st >= n) try pos(e) else try s.blockPos(j, a);
++        const rows = @min(st, hi - a);
++        // a share always names its block's position, so every rank's program has the same roles
++        const p = if (share == null and st >= n) try pos(e) else try s.blockPos(j, a);
+         const nk = @max(@divFloor(e.start + a + rows, ratio), 1);
+         const ns = longpf.splits(nk);
+         const buf = try e.buf("L.ix.stream", .{}, .i64, &.{ rows, ns, 2 * topk });
+@@ -234,7 +260,7 @@ pub fn streamSelect(s: *Seg, src: u32, ratio: i64, topk: i64, out: Arg) !void {
+                 .{ .name = "PSH", .arg = .{ .i = spg.psh } },
+                 .{ .name = "KFP8", .arg = .{ .b = true } },
+             });
+-            try e.glue("stream_merge", &.{ buf, try rowsOf(e, out, .i32, a, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
++            try e.glue("stream_merge", &.{ buf, try rowsOf(e, dst, .i32, a - lo, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
+             continue;
+         }
+         try e.triton("_stream", .{ rows, ns, 1 }, &.{
+@@ -264,6 +290,7 @@ pub fn streamSelect(s: *Seg, src: u32, ratio: i64, topk: i64, out: Arg) !void {
+             .{ .name = "KFP8", .arg = .{ .b = true } },
+         });
+         // the merge's gathered keys [rows, ns x topk] share the materialised path's sort keys' storage
+-        try e.glue("stream_merge", &.{ buf, try rowsOf(e, out, .i32, a, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
++        try e.glue("stream_merge", &.{ buf, try rowsOf(e, dst, .i32, a - lo, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
+     }
++    if (share) |x| try e.glue("select_gather", &.{ dst, try e.view(out.t.role, .i32, &.{ x.h * e.o.world, topk }, &.{ topk, 1 }, out.t.offset) });
+ }
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index d0c397ddcf..0dfed4d618 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -168,6 +168,9 @@ pub const Model = struct {
+         const a = m.arena.allocator();
+         const cwd = std.Io.Dir.cwd();
+         m.tcfg = try tp.Config.fromEnv();
++        // a rank that gathers beside one that does not would pair the wrong exchanges: compared before the first
++        const knobs = @import("serve_knobs.zig");
++        if (m.tcfg.world > 1 and try knobs.indexTpShard(&knobs.env)) m.tcfg.family_settings = "TF_DSV41_INDEX_TP_SHARD=1";
+         try cuda_stage.validateTp(o, m.tcfg.rank, m.tcfg.world);
+         // TF_DSV41_MHC_PF_SPLIT: both ranks or neither, else one waits for an exchange the other never sends
+         m.tcfg.family = @import("mhc_split.zig").combineAgreement(null, &@import("serve_knobs.zig").env);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 095fbee17b..ab166b6961 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 147, 82, 45, 60 }, counts);
++    try t.expectEqual([4]usize{ 148, 82, 45, 60 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index dee93ffc12..70c0cad21a 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -196,6 +196,8 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
+         return copy(r, buf + bytesOf(carry), try r.tensorAddr(x[1].arg.t), bytesOf(x[1].arg.t));
+     }
+     if (eql(u8, step, "stream_merge")) return longpf.merge(&st.long, f.gpa, r, c);
++    // TF_DSV41_INDEX_TP_SHARD: every rank's rows of a streamed selection, in rank order
++    if (eql(u8, step, "select_gather")) return f.comm.allGather(try r.tensorAddr(x[0].arg.t), try r.tensorAddr(x[1].arg.t), numel(x[0].arg.t), .i32, r.stream.handle);
+     // TF_DSV41_PF_TBO: A's ratio-2 carry into the slot at its layer's end; the pair's closing join has nothing to run
+     if (eql(u8, step, "copy_rows")) return copy(r, try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t));
+     if (eql(u8, step, "tbo_join")) return;
+diff --git a/zig/src/families/deepseek_v41/index_shard_test.zig b/zig/src/families/deepseek_v41/index_shard_test.zig
+new file mode 100644
+index 0000000000..9d95a6ea45
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/index_shard_test.zig
+@@ -0,0 +1,232 @@
++//! Host tests of TF_DSV41_INDEX_TP_SHARD: the reader, the shares, and the encoder's long-prompt program on both ranks
++//! against the whole selection. That a share's rows are the whole's bytes is the device's test.
++const std = @import("std");
++const testing = std.testing;
++const calls = @import("block_calls.zig");
++const block = @import("block.zig");
++const bp = @import("block_prefill.zig");
++const buffers = @import("buffers.zig");
++const check = @import("calls_check.zig");
++const pk = @import("serve_knobs.zig");
++const sel = @import("block_prefill_select.zig");
++const Config = @import("config.zig").Config;
++
++const Fake = struct {
++    var pairs: []const [2][]const u8 = &.{};
++    fn get(name: []const u8) ?[]const u8 {
++        for (pairs) |p| if (std.mem.eql(u8, p[0], name)) return p[1];
++        return null;
++    }
++};
++
++test "TF_DSV41_INDEX_TP_SHARD: off unless 1, anything else refused" {
++    defer Fake.pairs = &.{};
++    Fake.pairs = &.{};
++    try testing.expect(!try pk.indexTpShard(&Fake.get));
++    for ([_][]const u8{ "0", "", " " }) |v| {
++        Fake.pairs = &.{.{ "TF_DSV41_INDEX_TP_SHARD", v }};
++        try testing.expect(!try pk.indexTpShard(&Fake.get));
++    }
++    Fake.pairs = &.{.{ "TF_DSV41_INDEX_TP_SHARD", "1" }};
++    try testing.expect(try pk.indexTpShard(&Fake.get));
++    for ([_][]const u8{ "yes", "2" }) |v| {
++        Fake.pairs = &.{.{ "TF_DSV41_INDEX_TP_SHARD", v }};
++        try testing.expectError(error.InvalidEnvironment, pk.indexTpShard(&Fake.get));
++    }
++}
++
++test "index shares: every row once and in rank order, the gathered rows inside a multiple of 16 a rank" {
++    for ([_]i64{ 2, 4 }) |world| {
++        var n: i64 = 1;
++        while (n <= 4096) : (n += 1) {
++            var next: i64 = 0;
++            for (0..@intCast(world)) |r| {
++                const s = sel.Shard.of(n, world, @intCast(r)) orelse {
++                    // under 128 rows, and where equal shares of whole 16s leave the last of 4 ranks none (3 x 48 >= 129-144)
++                    try testing.expect(r == 0 and (n < 128 or (world == 4 and n >= 129 and n <= 144)));
++                    next = n;
++                    break;
++                };
++                try testing.expectEqual(next, s.lo);
++                try testing.expectEqual(@as(i64, @intCast(r)) * s.h, s.lo); // its place in the gathered rows
++                try testing.expect(s.hi > s.lo and s.hi - s.lo <= s.h);
++                try testing.expect(world * s.h <= std.mem.alignForward(i64, n, 16 * world));
++                next = s.hi;
++            }
++            try testing.expectEqual(n, next);
++        }
++    }
++    try testing.expectEqual(@as(?sel.Shard, null), sel.Shard.of(2048, 1, 0));
++}
++
++fn arg(c: calls.Call, name: []const u8) ?calls.Arg {
++    for (c.args) |x| if (std.mem.eql(u8, x.name, name)) return x.arg;
++    return null;
++}
++
++fn isSelect(c: calls.Call) bool {
++    for ([_][]const u8{ "_stream", "_stream_pf", "_stream_rb2", "_stream_rb4", "glue.stream_merge", "glue.block_pos", "glue.select_gather" }) |n| if (std.mem.eql(u8, c.name, n)) return true;
++    return false;
++}
++
++/// A program's calls outside the selections.
++fn others(a: std.mem.Allocator, cs: []const calls.Call) ![]calls.Call {
++    var rest: std.ArrayList(calls.Call) = .empty;
++    for (cs) |c| if (!isSelect(c)) try rest.append(a, c);
++    return rest.items;
++}
++
++/// What a program should select: rows [lo, hi) of the segment at `start`, gathered from `h` rows a rank (0: no gather).
++const Want = struct { start: i64, lo: i64, hi: i64, h: i64 = 0 };
++
++/// The first thing wrong with a program's three selections (layers 2, 8 and 14 past 4,096 keys), null when nothing is.
++fn fault(cs: []const calls.Call, want: Want) ?[]const u8 {
++    const topk: i64 = (Config{}).index_topk;
++    const eql = std.mem.eql;
++    var at = want.lo; // the next row a launch should start at
++    var done: usize = 0;
++    var gathers: usize = 0;
++    var placed: ?calls.Call = null; // the last block position set
++    var merge: ?[2]i64 = null; // the launch whose rows are not merged yet
++    for (cs) |c| {
++        if (eql(u8, c.name, "glue.block_pos")) placed = c;
++        if (std.mem.startsWith(u8, c.name, "_stream")) {
++            const qi = arg(c, "QI").?.t;
++            const w = arg(c, "W").?.t;
++            const n = if (arg(c, "R")) |r| r.i else c.grid[0];
++            if (merge != null or n < 1 or qi.shape[0] != n or w.shape[0] != n) return "rows";
++            if (qi.offset != at * qi.stride[0] * 2 or w.offset != at * w.stride[0] * 4) return "rows";
++            // the row a block starts at decides the keys it may see
++            const pos = arg(c, "POS").?.t.role.buf;
++            if (eql(u8, pos, "w.pos")) {
++                if (at != 0 or want.h > 0) return "position";
++            } else {
++                const set = placed orelse return "position";
++                if (!eql(u8, set.args[0].arg.t.role.buf, pos) or set.args[1].arg.i != want.start + at) return "position";
++            }
++            const keys = @divFloor(want.start + at + n, arg(c, "RATIO").?.i);
++            if (arg(c, "nsplit").?.i != @import("longpf.zig").splits(keys)) return "keys";
++            merge = .{ at, n };
++        } else if (eql(u8, c.name, "glue.stream_merge")) {
++            const m = merge orelse return "rows";
++            merge = null;
++            const to = c.args[1].arg.t;
++            const first = if (want.h > 0) m[0] - want.lo else m[0];
++            if (to.shape[0] != m[1] or to.offset != first * topk * 4) return "destination";
++            if (eql(u8, to.role.buf, "L.ix.sel_part") != (want.h > 0)) return "destination";
++            at = m[0] + m[1];
++            if (at == want.hi) {
++                at = want.lo;
++                done += 1;
++            }
++        } else if (eql(u8, c.name, "glue.select_gather")) {
++            gathers += 1;
++            const from = c.args[0].arg.t;
++            const to = c.args[1].arg.t;
++            if (at != want.lo or gathers != done or from.shape[0] != want.h or to.shape[0] != 2 * want.h) return "gather";
++            if (from.shape[1] != topk or to.shape[1] != topk or from.offset != 0 or to.offset != 0) return "gather";
++            if (!eql(u8, from.role.buf, "L.ix.sel_part") or !std.mem.startsWith(u8, to.role.buf, "w.sel")) return "gather";
++        }
++    }
++    if (at != want.lo or merge != null or done != 3) return "rows";
++    return if (gathers != if (want.h > 0) done else 0) "gather" else null;
++}
++
++/// `cs` with argument `k` of call `i` replaced.
++fn with(a: std.mem.Allocator, cs: []const calls.Call, i: usize, k: usize, x: calls.Arg) ![]calls.Call {
++    const out = try a.dupe(calls.Call, cs);
++    const args = try a.dupe(calls.Named, cs[i].args);
++    args[k].arg = x;
++    out[i].args = args;
++    return out;
++}
++
++test "the check on the encoder's selections catches a share's wrong rows, position, keys, place and a missing gather" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    var enc: [21]u32 = undefined;
++    for (&enc, 0..) |*l, i| l.* = @intCast(i);
++    const start: i64 = 96 * 1024;
++    const o: block.Options = .{ .gm_v2 = .one, .world = 2, .rank = 1, .limit = 1 << 20, .rope_rows = (1 << 20) + 2048, .index_budget = 64 << 20, .stream_rb = 2, .index_tp_shard = true };
++    const cs = try bp.emitReplay(a, &cfg, &w, o, &enc, 2048, start, .encoder);
++    const want: Want = .{ .start = start, .lo = 1024, .hi = 2048, .h = 1024 };
++    try testing.expectEqual(@as(?[]const u8, null), fault(cs, want));
++    var spoiled: usize = 0;
++    for (cs, 0..) |c, i| {
++        if (std.mem.eql(u8, c.name, "glue.block_pos")) {
++            // the block's place in the share, not in the segment
++            try testing.expectEqualStrings("position", fault(try with(a, cs, i, 1, .{ .i = c.args[1].arg.i - want.lo }), want).?);
++            spoiled += 1;
++        } else if (std.mem.eql(u8, c.name, "_stream_rb2")) {
++            for (c.args, 0..) |x, k| {
++                if (std.mem.eql(u8, x.name, "QI")) {
++                    var t = x.arg.t;
++                    t.offset -= want.lo * t.stride[0] * 2; // the other rank's queries
++                    try testing.expectEqualStrings("rows", fault(try with(a, cs, i, k, .{ .t = t }), want).?);
++                    spoiled += 1;
++                } else if (std.mem.eql(u8, x.name, "nsplit")) {
++                    try testing.expectEqualStrings("keys", fault(try with(a, cs, i, k, .{ .i = x.arg.i - 1 }), want).?);
++                    spoiled += 1;
++                }
++            }
++        } else if (std.mem.eql(u8, c.name, "glue.stream_merge")) {
++            var t = c.args[1].arg.t;
++            t.offset += want.lo * cfg.index_topk * 4; // the share's rows at the whole's place
++            try testing.expectEqualStrings("destination", fault(try with(a, cs, i, 1, .{ .t = t }), want).?);
++            spoiled += 1;
++        } else if (std.mem.eql(u8, c.name, "glue.select_gather")) {
++            const less = try std.mem.concat(a, calls.Call, &.{ cs[0..i], cs[i + 1 ..] });
++            try testing.expectEqualStrings("gather", fault(less, want).?);
++            spoiled += 1;
++        }
++    }
++    try testing.expect(spoiled >= 3 * 5); // five spoils a selection at least
++    try testing.expectEqualStrings("rows", fault(cs, .{ .start = start, .lo = 0, .hi = 1024, .h = 1024 }).?); // the other rank's share
++}
++
++test "TF_DSV41_INDEX_TP_SHARD on the encoder: the ranks' rows are the whole's, one gather a selection, all else unchanged" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const aa = arena.allocator();
++    const cfg: Config = .{};
++    var w: block.Widths = .{};
++    try check.parseDense(aa, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(aa, &w, @embedFile("fixtures/expert-k2.txt"));
++    var enc: [21]u32 = undefined;
++    for (&enc, 0..) |*l, i| l.* = @intCast(i);
++    const base: block.Options = .{ .gm_v2 = .one, .world = 2, .limit = 1 << 20, .rope_rows = (1 << 20) + 2048, .index_budget = 64 << 20 };
++    var plans: [2]buffers.Plan = .{ .{ .a = aa }, .{ .a = aa } };
++    var whole: buffers.Plan = .{ .a = aa };
++    for ([_]i64{ 0, 2 }) |rb| for ([_]i64{ 2048, 2047, 1041, 512, 129, 128, 127 }) |n| for ([_]i64{ 2 * 4096, 96 * 1024, (1 << 20) - 2048 }) |start| {
++        for (0..2) |rank| {
++            var o = base;
++            o.rank = @intCast(rank);
++            o.stream_rb = rb;
++            const off_cs = try bp.emitReplay(aa, &cfg, &w, o, &enc, n, start, .encoder);
++            try whole.add(off_cs);
++            try testing.expectEqual(@as(?[]const u8, null), fault(off_cs, .{ .start = start, .lo = 0, .hi = n }));
++            o.index_tp_shard = true;
++            const on_cs = try bp.emitReplay(aa, &cfg, &w, o, &enc, n, start, .encoder);
++            try plans[rank].add(on_cs);
++            const share = sel.Shard.of(n, 2, @intCast(rank)) orelse {
++                try testing.expectEqualDeep(off_cs, on_cs);
++                continue;
++            };
++            try testing.expectEqualDeep(try others(aa, off_cs), try others(aa, on_cs)); // every launch and argument outside the selections
++            try testing.expectEqual(@as(?[]const u8, null), fault(on_cs, .{ .start = start, .lo = share.lo, .hi = share.hi, .h = share.h }));
++        }
++    };
++    // the ranks plan the same buffers, and none but the share's own grows: the scratch a boot counts stays enough
++    try testing.expectEqual(plans[0].sizes.count(), plans[1].sizes.count());
++    for (plans[0].sizes.keys(), plans[0].sizes.values()) |k, v| {
++        try testing.expectEqual(v, plans[1].sizes.get(k).?);
++        if (std.mem.eql(u8, k, "L.ix.sel_part")) {
++            try testing.expectEqual(@as(u64, 1024 * 512 * 4), v);
++        } else try testing.expect(v <= whole.sizes.get(k).?);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index c68867e45e..d29f260641 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -132,6 +132,11 @@ pub fn indexBound(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_INDEX_BOUND", get("TF_DSV41_INDEX_BOUND"), false);
+ }
+ 
++/// TF_DSV41_INDEX_TP_SHARD (0 by default; every rank alike): the streamed index selection of a prompt shared by the ranks.
++pub fn indexTpShard(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_INDEX_TP_SHARD", get("TF_DSV41_INDEX_TP_SHARD"), false);
++}
++
+ /// TF_DSV41_SHORT_IDX_SKIP (1 by default): skip decode indexer scoring/top-k when end <= ratio * index_topk.
+ pub fn shortIdxSkip(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_SHORT_IDX_SKIP", get("TF_DSV41_SHORT_IDX_SKIP"), true);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index ba0c6f8ed7..7e3ef350f3 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -133,6 +133,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     if (f.opts.attn_rms2_cuda) std.log.scoped(.dsv41).info("attn: a prompt's norms on attn_rms2.cuh (TF_DSV41_ATTN_RMS2_CUDA)", .{});
+     if (f.opts.attn_pf_cuda) std.log.scoped(.dsv41).info("attn: a prompt's attention on attn_pf.cuh (TF_DSV41_ATTN_PF_CUDA)", .{});
+     f.opts.index_bound = try indexBound(&env);
++    f.opts.index_tp_shard = f.opts.world > 1 and try pk.indexTpShard(&env);
+     f.opts.short_idx_skip = try shortIdxSkip(&env);
+     // TF_DSV41_BRANCHES: the side stream exists before any capture
+     if (f.branches == null) f.branches = try @import("branches.zig").install(f.gpa, f, rank);
+@@ -194,6 +195,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     log.info("KV norm/store fusion: {s}", .{if (f.opts.kv_norm_store) "on" else "off"});
+     log.info("router grouping/rotation fusion: {s}", .{if (f.opts.router_group_rot) "on" else "off"});
+     log.info("Engram CUDA fuse_dec: {s}", .{if (f.opts.cuda_fuse_dec) "on" else "off"});
++    if (f.opts.index_tp_shard) log.info("index TP shard: a long prompt's streamed top-k over {d} ranks (TF_DSV41_INDEX_TP_SHARD)", .{f.opts.world});
+     if (f.opts.index_bound) log.info("index bound: decode index scores stop at each row's own keys (_scores_b)", .{});
+     if (f.opts.short_idx_skip) log.info("short-context indexer skip: visible-prefix iota_vis when end <= ratio * index_topk (TF_DSV41_SHORT_IDX_SKIP)", .{});
+     if (f.opts.x3ld_epi) log.info("x3ld epilogues: gateup_epilogue / down_combine fused into the decode expert streamer (TF_DSV41_X3LD_EPI)", .{});
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_test.zig b/zig/src/families/deepseek_v41/serve_knobs_test.zig
+index 0731d376e7..b870b763ea 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_test.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_test.zig
+@@ -12,6 +12,7 @@ const Config = @import("config.zig").Config;
+ // CED replay's programs on the same emitter (TF_DSV41_PREFILL=replay)
+ test {
+     _ = @import("ced_test.zig");
++    _ = @import("index_shard_test.zig");
+     _ = @import("multi_test.zig");
+     _ = @import("pf4k_test.zig");
+     _ = @import("pfovl_test.zig");
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 41a7cb8c65..77603434df 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -84,6 +84,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_PF_OVERLAP_SITE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_PF_TBO", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_INDEX_BOUND", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++            .{ .name = "TF_DSV41_INDEX_TP_SHARD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_SHORT_IDX_SKIP", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_X3LD_EPI", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_PF_DENSE", .scope = .dsv41, .kind = .word, .words = &.{ "off", "0", "no", "false", "fused" }, .word_values = &.{ 0, 0, 0, 0, 1 }, .fold = true, .trim = " ", .forms = "off or 0 or no or false or fused" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index 3d5aa65379..f4dcdf98e1 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -98,6 +98,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_PF_GROUP", "4" },
+         .{ "TF_DSV41_PF_GROUP_SIDE", "1" },
+         .{ "TF_DSV41_INDEX_BOUND", "1" },
++        .{ "TF_DSV41_INDEX_TP_SHARD", "1" },
+         .{ "TF_DSV41_X3LD_EPI", "1" },
+         .{ "TF_DSV41_PF_DENSE", "off" },
+         .{ "TF_DSV41_GM_V2", "0" },
+diff --git a/zig/tests/cuda/deepseek_v41/index_shard_bench.zig b/zig/tests/cuda/deepseek_v41/index_shard_bench.zig
+new file mode 100644
+index 0000000000..d8936a4b14
+--- /dev/null
++++ b/zig/tests/cuda/deepseek_v41/index_shard_bench.zig
+@@ -0,0 +1,208 @@
++//! TF_DSV41_INDEX_TP_SHARD: each rank's share of a streamed selection against the whole one, byte for byte, then timed.
++//! Five shares spoiled on purpose must differ first, so a PASS says the comparison can fail.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const dsv41 = @import("dsv41_kernels");
++const check = @import("../check.zig");
++const rb = @import("stream_rb_bench.zig");
++
++const aot = cuda.aot;
++const Gpu = check.Gpu;
++const H = rb.H;
++const D = rb.D;
++const K = rb.K;
++const CAP = rb.CAP;
++const ROW_KEY = D + 4;
++
++const starts = [_]i64{ 2 * 4096, 32768, 96 * 1024, 200 * 1024, (1 << 20) - 4096 };
++const row_counts = [_]i64{ 4096, 2048, 2047, 1041, 512, 129, 128 };
++const max_rows = 4096;
++/// _stream_rb2, the server's (TF_DSV41_STREAM_RB=2): its asset set holds no other.
++const twin: u32 = 2;
++/// longpf.zig's scratch budget: the rows a launch selects for.
++const budget: i64 = 256 << 20;
++
++const Spoil = enum { none, position, query, weights, order, keys };
++
++/// block_prefill_select.Shard at two ranks (its host test holds the emitter to these rows).
++fn shareRows(n: i64) i64 {
++    return std.mem.alignForward(i64, @divFloor(n + 1, 2), 16);
++}
++
++const Bed = struct {
++    set: aot.Set,
++    stream: cuda.Stream,
++    ops: dsv41.ops.Ops,
++    a: std.mem.Allocator,
++    qi: cuda.DeviceBuffer,
++    w: cuda.DeviceBuffer,
++    ik: cuda.DeviceBuffer,
++    pt: cuda.DeviceBuffer,
++    pos: cuda.DeviceBuffer,
++    even: cuda.DeviceBuffer,
++    buf: cuda.DeviceBuffer,
++    keys: cuda.DeviceBuffer,
++
++    /// streamSelect over rows [lo, hi) of a segment at `start`, into `out`'s first rows.
++    fn select(b: *Bed, start: i64, lo: i64, hi: i64, out: u64, spoil: Spoil) !void {
++        const all = @max(@divFloor(start + hi, rb.RATIO), 1);
++        const step = @max(1, @min(hi - lo, @divFloor(budget, splits(all) * CAP * 8)));
++        var at = lo;
++        while (at < hi) : (at += step) {
++            const rows = @min(step, hi - at);
++            const first: i32 = @intCast(start + if (spoil == .position) at - lo else at);
++            try b.stream.synchronize(); // the launch before still reads the position
++            try b.pos.upload(0, std.mem.asBytes(&first));
++            var nk = @max(@divFloor(start + at + rows, rb.RATIO), 1);
++            if (spoil == .keys) nk -= 1 << rb.PSH;
++            const ns = splits(nk);
++            const q: u64 = @intCast(if (spoil == .query) at - lo else at);
++            const wr: u64 = @intCast(if (spoil == .weights) at - lo else at);
++            const c: rb.Case = .{ .set = &b.set, .stream = b.stream, .qi = b.qi.ptr + q * H * D * 2, .w = b.w.ptr + wr * H * 4, .ik = b.ik.ptr, .pos = b.pos.ptr, .pt = b.pt.ptr, .rows = rows, .nk = nk, .ns = ns };
++            try c.launch(b.a, twin, b.buf.ptr);
++            // longpf.merge
++            const R: usize = @intCast(rows);
++            const n: usize = @intCast(ns);
++            const to = out + @as(u64, @intCast(at - lo)) * K * 4;
++            if (n == 1) {
++                try b.ops.topPositions(b.buf.ptr, CAP, R, K, K, to);
++            } else {
++                try b.ops.kvGather(b.buf.ptr, 8 * K, b.even.ptr, @intCast(R * n), b.keys.ptr);
++                try b.ops.topPositions(b.keys.ptr, n * K, R, n * K, K, to);
++            }
++        }
++        try b.stream.synchronize();
++    }
++};
++
++fn splits(nk: i64) i64 {
++    return @divFloor(nk + rb.SPLIT - 1, rb.SPLIT);
++}
++
++/// The gathered rows of both ranks' shares, each run on this GPU in turn; `out` takes [2 h, K].
++fn gathered(b: *Bed, start: i64, n: i64, parts: [2]cuda.DeviceBuffer, out: []i32, spoil: Spoil) !void {
++    const h = shareRows(n);
++    const words: usize = @intCast(h * K);
++    try b.select(start, 0, h, parts[0].ptr, .none);
++    try b.select(start, h, n, parts[1].ptr, spoil);
++    for (0..2) |r| try parts[if (spoil == .order) 1 - r else r].download(0, std.mem.sliceAsBytes(out[r * words ..][0..words]));
++}
++
++fn ms(gpu: Gpu, since: i96) f32 {
++    return @as(f32, @floatFromInt(std.Io.Clock.awake.now(gpu.io).toNanoseconds() - since)) / 1e6;
++}
++
++pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rest: []const [:0]const u8) !void {
++    if (rest.len < 1 or rest.len > 2) return error.MissingArgument;
++    const asked: usize = if (rest.len == 2) try std.fmt.parseInt(usize, rest[1], 10) else 20;
++    if (asked < 4 or asked > 64) return error.BadArgument;
++    const gpa = gpu.gpa;
++    const d = gpu.d;
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    var rng: rb.Rng = .{ .s = 0x9e3779b97f4a7c15 };
++    const pages: usize = (((1 << 20) / rb.RATIO) >> rb.PSH) + 2;
++    const key_rows = pages << rb.PSH;
++
++    const qh = try gpa.alloc(u16, max_rows * H * D);
++    defer gpa.free(qh);
++    for (qh) |*v| v.* = @truncate(@as(u32, @bitCast(2.0 * rng.unit() - 1.0)) >> 16);
++    // every 61st row asks nothing: all its scores are equal and the order alone decides
++    var r: usize = 7;
++    while (r < max_rows) : (r += 61) @memset(qh[r * H * D ..][0 .. H * D], 0);
++    const wh = try gpa.alloc(f32, max_rows * H);
++    defer gpa.free(wh);
++    for (wh) |*v| v.* = 2.0 * rng.unit() - 1.0;
++    // FP8 keys (no NaN), their scale after them; every third key is an earlier one again: ties across the splits
++    const ikh = try gpa.alloc(u8, key_rows * ROW_KEY);
++    defer gpa.free(ikh);
++    const scale: [4]u8 = @bitCast(@as(f32, 0.0625));
++    for (0..key_rows) |i| {
++        const row = ikh[i * ROW_KEY ..][0..ROW_KEY];
++        if (i % 3 == 2) {
++            @memcpy(row, ikh[(rng.next() % i) * ROW_KEY ..][0..ROW_KEY]);
++            continue;
++        }
++        for (row[0..D]) |*x| {
++            x.* = @truncate(rng.next() >> 32);
++            while (x.* & 0x7F == 0x7F) x.* = @truncate(rng.next() >> 32);
++        }
++        @memcpy(row[D..], &scale);
++    }
++    const pth = try gpa.alloc(i32, pages);
++    defer gpa.free(pth);
++    for (pth, 0..) |*p, j| p.* = @intCast(j);
++    const evens = try gpa.alloc(i32, @intCast(@divFloor(budget, CAP * 8)));
++    defer gpa.free(evens);
++    for (evens, 0..) |*v, i| v.* = @intCast(2 * i);
++
++    var stream = try cuda.Stream.init(d, false);
++    defer stream.deinit();
++    var b: Bed = .{
++        .set = try aot.Set.load(gpa, gpu.io, d, gpu.ctx.device, rest[0]),
++        .stream = stream,
++        .ops = k.others(stream),
++        .a = arena.allocator(),
++        .qi = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(qh)),
++        .w = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(wh)),
++        .ik = try cuda.DeviceBuffer.fromHost(d, ikh),
++        .pt = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(pth)),
++        .pos = try cuda.DeviceBuffer.alloc(d, 4),
++        .even = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(evens)),
++        .buf = try cuda.DeviceBuffer.alloc(d, budget),
++        .keys = try cuda.DeviceBuffer.alloc(d, budget / 2),
++    };
++    var whole = try cuda.DeviceBuffer.alloc(d, max_rows * K * 4);
++    var parts: [2]cuda.DeviceBuffer = undefined;
++    for (&parts) |*p| p.* = try cuda.DeviceBuffer.alloc(d, max_rows / 2 * K * 4);
++    const want = try gpa.alloc(i32, max_rows * K);
++    defer gpa.free(want);
++    const got = try gpa.alloc(i32, max_rows * K);
++    defer gpa.free(got);
++
++    var failed: usize = 0;
++    var spoiled: usize = 0;
++    for (starts) |start| for (row_counts) |n| {
++        const reps = if (start == starts[4]) asked / 4 else asked; // a selection over 1M costs ten of the others'
++        _ = arena.reset(.retain_capacity);
++        const cells: usize = @intCast(n * K);
++        var tw: [64]f32 = undefined;
++        var ts: [64]f32 = undefined;
++        var same = true;
++        for (0..reps) |i| {
++            // what a launch leaves unwritten must not reach the rows: other bytes under it each time
++            const poison: u8 = switch (i % 3) {
++                0 => 0xFF,
++                1 => 0x7F,
++                else => 0x00,
++            };
++            for ([_]cuda.DeviceBuffer{ b.buf, b.keys, whole, parts[0], parts[1] }) |x| try x.fill8(poison, stream.handle);
++            try stream.synchronize();
++            const t0 = std.Io.Clock.awake.now(gpu.io).toNanoseconds();
++            try b.select(start, 0, n, whole.ptr, .none);
++            tw[i] = ms(gpu, t0);
++            try whole.download(0, std.mem.sliceAsBytes(want[0..cells]));
++            try gathered(&b, start, n, parts, got, .none);
++            same = same and std.mem.eql(i32, want[0..cells], got[0..cells]);
++            const t1 = std.Io.Clock.awake.now(gpu.io).toNanoseconds();
++            try b.select(start, 0, shareRows(n), parts[0].ptr, .none);
++            ts[i] = ms(gpu, t1);
++        }
++        if (!same) failed += 1;
++        std.debug.print("index-shard start {d} rows {d}: {s} in {d} repeats, whole {d:.3} ms, a share {d:.3} ms\n", .{ start, n, if (same) "SAME" else "DIFFERENT", reps, rb.median(tw[0..reps]), rb.median(ts[0..reps]) });
++        if (n < 512 or start == starts[0]) continue; // few rows or keys may not show a spoiled share
++        for ([_]Spoil{ .position, .query, .weights, .order, .keys }) |s| {
++            try gathered(&b, start, n, parts, got, s);
++            if (std.mem.eql(i32, want[0..cells], got[0..cells])) {
++                std.debug.print("  a share with the wrong {t} was NOT caught\n", .{s});
++                failed += 1;
++            } else spoiled += 1;
++        }
++    };
++    if (failed != 0) {
++        std.debug.print("index-shard: FAIL ({d})\n", .{failed});
++        return error.TestFailed;
++    }
++    std.debug.print("index-shard: PASS ({d} spoiled shares caught)\n", .{spoiled});
++}
+diff --git a/zig/tests/cuda/deepseek_v41/stream_rb_bench.zig b/zig/tests/cuda/deepseek_v41/stream_rb_bench.zig
+index afe5499a32..c3afe7c54e 100644
+--- a/zig/tests/cuda/deepseek_v41/stream_rb_bench.zig
++++ b/zig/tests/cuda/deepseek_v41/stream_rb_bench.zig
+@@ -7,28 +7,28 @@ const check = @import("../check.zig");
+ const aot = cuda.aot;
+ const Gpu = check.Gpu;
+ 
+-const H = 32;
+-const D = 128;
++pub const H = 32;
++pub const D = 128;
+ const BP = 64;
+-const RATIO = 2;
+-const SPLIT = 16384;
+-const K = 512;
+-const CAP = 1024;
+-const PSH = 7;
++pub const RATIO = 2;
++pub const SPLIT = 16384;
++pub const K = 512;
++pub const CAP = 1024;
++pub const PSH = 7;
+ const KEY_NONE: i64 = std.math.minInt(i64);
+ 
+ const starts = [_]i64{ 32768, 131072 - 2048 };
+ const row_counts = [_]i64{ 2048, 2047, 300 };
+ 
+-const Rng = struct {
++pub const Rng = struct {
+     s: u64,
+-    fn next(r: *Rng) u64 {
++    pub fn next(r: *Rng) u64 {
+         r.s ^= r.s << 13;
+         r.s ^= r.s >> 7;
+         r.s ^= r.s << 17;
+         return r.s;
+     }
+-    fn unit(r: *Rng) f32 {
++    pub fn unit(r: *Rng) f32 {
+         return @as(f32, @floatFromInt(r.next() >> 40)) / @as(f32, 1 << 24);
+     }
+ };
+@@ -41,7 +41,7 @@ fn twinName(rb: u32) []const u8 {
+     };
+ }
+ 
+-fn median(xs: []f32) f32 {
++pub fn median(xs: []f32) f32 {
+     std.mem.sort(f32, xs, {}, std.sort.asc(f32));
+     return xs[xs.len / 2];
+ }
+@@ -58,7 +58,7 @@ fn common(c: *std.ArrayList(aot.Const), a: std.mem.Allocator) !void {
+     });
+ }
+ 
+-const Case = struct {
++pub const Case = struct {
+     set: *const aot.Set,
+     stream: cuda.Stream,
+     qi: u64,
+@@ -71,7 +71,7 @@ const Case = struct {
+     ns: i64,
+ 
+     /// `_stream` (rb 0), `_stream_pf` (rb 1) or `_stream_rbN` into `buf`.
+-    fn launch(c: *const Case, a: std.mem.Allocator, rb: u32, buf: u64) !void {
++    pub fn launch(c: *const Case, a: std.mem.Allocator, rb: u32, buf: u64) !void {
+         var args: std.ArrayList(aot.Arg) = .empty;
+         var consts: std.ArrayList(aot.Const) = .empty;
+         try args.appendSlice(a, &.{
+diff --git a/zig/tests/cuda/deepseek_v41/x3gm3_bench.zig b/zig/tests/cuda/deepseek_v41/x3gm3_bench.zig
+index adb0b27243..16afcc9dd3 100644
+--- a/zig/tests/cuda/deepseek_v41/x3gm3_bench.zig
++++ b/zig/tests/cuda/deepseek_v41/x3gm3_bench.zig
+@@ -177,7 +177,8 @@ fn variantName(buf: []u8, v: usize) ![]const u8 {
+     return std.fmt.bufPrint(buf, "v3[{d}] tile {d},{d},{d},{d},{d} lean {d}", .{ v, x.t[0], x.t[1], x.t[2], x.t[3], x.t[4], x.lean });
+ }
+ 
+-pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?[]const u8) !void {
++/// `width_arg`: every expert at this many half bits (a pack whose layers hold one width); none: the four widths mixed.
++pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?[]const u8, width_arg: ?[]const u8) !void {
+     const gpa = gpu.gpa;
+     const d = gpu.d;
+     var rows_list: [8]usize = undefined;
+@@ -185,6 +186,8 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?
+     var it = std.mem.tokenizeScalar(u8, rows_arg orelse "512,1024,2048", ',');
+     while (it.next()) |t| : (nrows += 1) rows_list[nrows] = try std.fmt.parseInt(usize, t, 10);
+     const reps: usize = if (reps_arg) |r| try std.fmt.parseInt(usize, r, 10) else 9;
++    const one: ?u32 = if (width_arg) |w| try std.fmt.parseInt(u32, w, 10) else null;
++    if (one) |w| if (std.mem.indexOfScalar(u32, &widths, w) == null) return error.BadArgument;
+     var stream = try cuda.Stream.init(d, false);
+     defer stream.deinit();
+     const o = k.experts(stream);
+@@ -194,8 +197,8 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?
+     var k2g: [E]u32 = undefined;
+     var k2d: [E]u32 = undefined;
+     for (0..E) |e| {
+-        k2g[e] = widths[e % 4];
+-        k2d[e] = widths[(e / 4) % 4];
++        k2g[e] = one orelse widths[e % 4];
++        k2d[e] = one orelse widths[(e / 4) % 4];
+     }
+     var gate = try Mats.init(gpa, d, &rng, &k2g, D, I);
+     defer gate.deinit();
+@@ -215,7 +218,7 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?
+     defer suh_d.free();
+     var svh_d = try halves(gpa, d, &rng, E * D, 0.01, 0.03);
+     defer svh_d.free();
+-    std.debug.print("x3gm3-bench: {d} experts, top-{d}, D {d}, I {d}, widths 4/6/8/10, {d} reps (median), {d} SMs\n", .{ E, slots, D, I, reps, k.sms });
++    std.debug.print("x3gm3-bench: {d} experts, top-{d}, D {d}, I {d}, widths {s}, {d} reps (median), {d} SMs\n", .{ E, slots, D, I, width_arg orelse "4/6/8/10", reps, k.sms });
+ 
+     var total_v2: f64 = 0;
+     var total_v3: f64 = 0;
+diff --git a/zig/tests/cuda/dsv41_main.zig b/zig/tests/cuda/dsv41_main.zig
+index 0acf241d8a..a82bb3b879 100644
+--- a/zig/tests/cuda/dsv41_main.zig
++++ b/zig/tests/cuda/dsv41_main.zig
+@@ -18,6 +18,7 @@ const x3gm_group = @import("deepseek_v41/x3gm_group.zig");
+ const x3gm_fp8_bench = @import("deepseek_v41/x3gm_fp8_bench.zig");
+ const combine_add = @import("deepseek_v41/combine_add.zig");
+ const stream_rb_bench = @import("deepseek_v41/stream_rb_bench.zig");
++const index_shard_bench = @import("deepseek_v41/index_shard_bench.zig");
+ const lin2_bench = @import("deepseek_v41/lin2_bench.zig");
+ const switch_bits = @import("deepseek_v41/switch_bits.zig");
+ const engram_bits = @import("deepseek_v41/engram_bits.zig");
+@@ -39,13 +40,14 @@ const usage =
+     \\  exchanges          embedding, Engram and mHC exchanges at worlds 1-4 as threads on this GPU (no fixture)
+     \\  attn-heads         decode attention at 24 heads (a partial head tile) against a 32-head launch (no fixture)
+     \\  mhc-probe [windows]  the 16-row mHC boundary under cache states, buffer layouts and a cross-stream dependency
+-    \\  x3gm3-bench [rows,..] [reps]  x3gm v3 against v2 at the served prefill shapes: bits and time (synthetic data)
++    \\  x3gm3-bench [rows,..] [reps] [half bits]  x3gm v3 against v2 at the served prefill shapes: bits and time (synthetic data)
+     \\  x3gm-group [reps] [k2]  TF_DSV41_PF_GROUP's experts: members in one pass against each alone, bits and time
+     \\  x3gm-fp8-bench [rows,..] [reps] [half bits|mixed] [uniform|zipf]  a read piece's experts in 16 bits, in 8 as served, asking ahead, at 128 members
+     \\  combine-add        routed combine plus shared add: eager/graph bytes, rounding, bounds and time
+     \\  x3ld-epi [rows,..] [reps]  TF_DSV41_X3LD_EPI: fused x3ld + epilogues, all forms, against the four launches (bits, time)
+     \\  mhc-alloc [windows]  the 16-row mHC boundary's time with buffers per cuMemAlloc / arena / VMM (TF_DSV41_ARENA)
+     \\  stream-rb <aot dir> [--reps N]  _stream_rb2 / _rb4 against _stream (Triton AOT set): bits and time (synthetic)
++    \\  index-shard <aot dir> [reps]  TF_DSV41_INDEX_TP_SHARD: two ranks' shares against the whole selection: bits and time
+     \\  lin2 [reps]        TF_DSV41_LIN2's two-tile linears against the originals: bits at 17-32 rows, time (synthetic data)
+     \\  switch-bits <dir> [image ...]  TF_DSV41_LIN2_CLUSTER (1-32 rows) and TF_DSV41_MHC_PROJ_MIN_ROWS on against off on
+     \\                     one layer's real tensors: every output byte; images: kernels built wrong that must be caught
+@@ -115,10 +117,11 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
+     if (std.mem.eql(u8, cmd, "mhc-alloc")) return mhc_alloc.run(gpu, &k, if (rest.len > 0) rest[0] else null);
+     if (std.mem.eql(u8, cmd, "switch-bits")) return switch_bits.run(gpu, &k, try arg(rest, 0), rest[1..]);
+     if (std.mem.eql(u8, cmd, "lin2")) return lin2_bench.run(gpu, &k, if (rest.len > 0) rest[0] else null);
+-    if (std.mem.eql(u8, cmd, "x3gm3-bench")) return x3gm3_bench.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null);
++    if (std.mem.eql(u8, cmd, "x3gm3-bench")) return x3gm3_bench.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null, if (rest.len > 2) rest[2] else null);
+     if (std.mem.eql(u8, cmd, "x3gm-group")) return x3gm_group.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null);
+     if (std.mem.eql(u8, cmd, "x3gm-fp8-bench")) return x3gm_fp8_bench.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null, if (rest.len > 2) rest[2] else null, if (rest.len > 3) rest[3] else null);
+     if (std.mem.eql(u8, cmd, "combine-add")) return combine_add.run(gpu, &k);
++    if (std.mem.eql(u8, cmd, "index-shard")) return index_shard_bench.run(gpu, &k, rest);
+     if (std.mem.eql(u8, cmd, "topk-b")) return topk_b_bench.run(gpu, &k, rest);
+     if (std.mem.eql(u8, cmd, "release-bench")) return release_bench.run(gpu, &k, rest);
+     if (std.mem.eql(u8, cmd, "router-eps")) return router_eps.run(gpu, &k);

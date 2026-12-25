@@ -1,0 +1,1306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:01:18 -0500
+Subject: [PATCH 219/247] dsv41 0219: TF_DSV41_PF_GROUP_SIDE, a group's
+ exchanges travel while another of its pieces computes
+
+The exchanges between the Sparks go on the side stream; the main stream works on the next member. The same launches and bytes in another order.
+Also the wider tests of the groups. Needs TF_DSV41_PF_GROUP.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ .../deepseek_v41/block_prefill_group.zig      |   7 +-
+ .../deepseek_v41/block_prefill_group_side.zig | 400 ++++++++++++++++++
+ .../deepseek_v41/engram_recovery_test.zig     |   1 +
+ .../deepseek_v41/engram_rows_test.zig         |   9 +-
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../families/deepseek_v41/pfgroup_test.zig    | 251 ++++++++++-
+ zig/src/families/deepseek_v41/serve_knobs.zig |   5 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   8 +-
+ zig/src/platform/environment_deepseek.zig     |   1 +
+ .../platform/environment_deepseek_test.zig    |   1 +
+ zig/tests/cuda/deepseek_v41/x3gm3_bench.zig   |  16 +-
+ zig/tests/cuda/deepseek_v41/x3gm_group.zig    | 285 +++++++++++++
+ zig/tests/cuda/dsv41_main.zig                 |   3 +
+ 16 files changed, 973 insertions(+), 20 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/block_prefill_group_side.zig
+ create mode 100644 zig/tests/cuda/deepseek_v41/x3gm_group.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index e8a9234224..10f8f7d325 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -512,6 +512,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_PF_DENSE_CFG` | tool, test | other |
+ | `TF_DSV41_PF_DENSE_TABLE` | tool, test | loads |
+ | `TF_DSV41_PF_GROUP` | tool, test | other |
++| `TF_DSV41_PF_GROUP_SIDE` | tool, test | other |
+ | `TF_DSV41_PF_OVERLAP` | tool, test | other |
+ | `TF_DSV41_PF_OVERLAP_SITE` | tool, test | other |
+ | `TF_DSV41_PF_TBO` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 974361c504..8894c961b1 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -667,6 +667,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_OVERLAP` | a whole count 0..8 (default 0) |
+ | `TF_DSV41_MHC_SITE_ROWS` | a whole count 0 or 256..4096, a multiple of 16 (default 0) |
+ | `TF_DSV41_PF_GROUP` | a whole count 0 or 2..4 (default 0): while one prompt is read and nothing else runs, this many pieces of 2,048 rows go through a layer together: attention, KV store, index and mHC a piece at a time as before, the routed experts once for all, so their weights leave memory once. The same bits with the same expert kernels. Takes about 1.3 GiB while such a prompt is read (4 pieces; 1.0 with `TF_DSV41_PF_MOE_FP8=1`); if that would leave less than `TF_DSV41_PF_WS_FLOOR_GIB` on a rank, the pieces run one at a time. Needs `TF_DSV41_PREFILL=replay` and `TF_DSV41_GM_V2=1`; not with `TF_DSV41_PF_4K`, `TF_DSV41_PF_TBO` or `TF_DSV41_PF_OVERLAP` |
++| `TF_DSV41_PF_GROUP_SIDE` | 0 or 1 (default 0). 1: a group's exchanges travel on the side stream while another piece of the group computes; the same calls on the same bytes in another order, about 20 MiB more while such a prompt is read. Needs `TF_DSV41_PF_GROUP`, `TF_DSV41_BRANCHES=1` and two ranks |
+ | `TF_DSV41_PF_TBO_GM_SMS` | a whole count 0 or 8..48 (default 0) |
+ | `TF_DSV41_STREAM_RB` | a whole count 0 / 1 / 2 / 4 (default 0) |
+ | `TF_DSV41_MHC_PFDEC` | a whole count 0..64 (default 0) |
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index b8bb0b8a48..a21070611d 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -115,6 +115,8 @@ pub const Options = struct {
+     mhc_site_rows: i64 = 0,
+     /// TF_DSV41_PF_TBO: CED encoder segments two at a time, the second a layer behind on the side stream (`branches`)
+     pf_tbo: bool = false,
++    /// TF_DSV41_PF_GROUP_SIDE: a group's exchanges on the side stream behind another member's work (`branches`, TP=2)
++    pf_group_side: bool = false,
+     /// TF_DSV41_STREAM_RB (0 off; 1 / 2 / 4): the long-context stream top-k as the row-blocked twin `_stream_rb<N>`
+     stream_rb: i64 = 0,
+     /// TF_DSV41_INDEX_BOUND: decode index scores and top-k as row-bounded twins that stop at each row's visible end
+diff --git a/zig/src/families/deepseek_v41/block_prefill_group.zig b/zig/src/families/deepseek_v41/block_prefill_group.zig
+index 2687b7199c..d40ca5feb2 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_group.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_group.zig
+@@ -81,7 +81,8 @@ pub fn memberRole(a: std.mem.Allocator, r: []const u8, m: usize) ![]const u8 {
+     // the combine writes over the normed input it has just used up: nothing reads that again before the next site
+     if (std.mem.eql(u8, r, "L.moe16")) return std.fmt.allocPrint(a, "w." ++ space ++ "g{d}~out", .{m});
+     if (!std.mem.startsWith(u8, r, "w.")) return r;
+-    if (std.mem.eql(u8, r, "w.recv.moe")) return r; // the embedding's exchange, used up at once
++    // used up at once: the embedding's exchange, a layer's streams for its checksum (TF_DSV41_LAYER_HASH)
++    if (std.mem.eql(u8, r, "w.recv.moe") or std.mem.eql(u8, r, "w.trace")) return r;
+     // a KV source's projection: `carry` copies a member's last row to the next, the commit the last member's
+     if (isProjection(r)) return sharedRole(a, r);
+     return std.fmt.allocPrint(a, "w." ++ space ++ "g{d}~{s}", .{ m, r[2..] });
+@@ -152,7 +153,7 @@ const Program = struct {
+ 
+ /// Whether options `o` can group at all: one stream, text, whole rows of the KV pool, x3gm v2's one plan a block.
+ pub fn supported(o: block.Options) bool {
+-    if (o.gm_v2 != .one or o.format == .release_fp8 or o.pf4k or o.pf_tbo or o.pf_overlap > 1 or o.trace) return false;
++    if (o.gm_v2 != .one or o.format == .release_fp8 or o.pf4k or o.pf_tbo or o.pf_overlap > 1) return false;
+     if (o.image_rows != 0 or o.image_keep) return false;
+     return if (o.pool) |p| !p.split else true;
+ }
+@@ -196,7 +197,7 @@ pub fn emitGroup(a: std.mem.Allocator, cfg: *const Config, w: *const block.Width
+             try p.add(cs[c.experts..c.end], .{ .member = i }, .none);
+         }
+     }
+-    return p.out.items;
++    return if (o.pf_group_side) @import("block_prefill_group_side.zig").hide(a, p.out.items, rows.len) else p.out.items;
+ }
+ 
+ /// Layer `L`'s routed experts over every member's rows (`first`: member 0's rows, the group's first).
+diff --git a/zig/src/families/deepseek_v41/block_prefill_group_side.zig b/zig/src/families/deepseek_v41/block_prefill_group_side.zig
+new file mode 100644
+index 0000000000..f01ec6d00f
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/block_prefill_group_side.zig
+@@ -0,0 +1,400 @@
++//! TF_DSV41_PF_GROUP_SIDE: a group's exchanges on the side stream, each behind another member's work.
++//!
++//! In a group's program (block_prefill_group.zig) a member sends its half and the card waits for the other rank's: eight
++//! times a layer for four members, sixteen half-size ones with the split mixing (TF_DSV41_MHC_PF_SPLIT). Here the same
++//! calls stand in another order: while one member's bytes travel another member computes. For four members and the split:
++//!
++//!   send 0, send 1 | A0, send 0, send 2 | A1, send 1, send 3 | B0 | A2 ... | D0 | D1 | D2 | D3 | the experts, as before
++//!
++//! A: a site, B: the attention, C: the experts' site, D: router and rotation. The order comes from a small model of one
++//! card and one link (`Layer.emit`): an exchange goes out as soon as a buffer is free for it, and the card takes the part
++//! that can start first. It reads the program alone, never a clock, so both ranks send in the same order.
++//!
++//! A part keeps to itself but for the buffers that travel; those have two copies each (`kinds`), so a second member's
++//! bytes may be on their way while the first's are used. The group order is after BeastLlama's (random-llama, Apache-2.0).
++//! The kernels, their inputs and each member's own order are untouched: same bytes.
++//!
++//! The first exchange of a layer is not hidden: the layer begins before it, with nothing on its way, so that another
++//! slot's program can run there. A step that sends on the main stream first waits for the side stream: one link, one order.
++const std = @import("std");
++const calls = @import("block_calls.zig");
++const Call = calls.Call;
++
++const eql = std.mem.eql;
++const max_marks = @import("run.zig").Runner.max_marks;
++
++/// The buffers that travel, and the two places each kind has.
++const Kind = struct { roles: []const []const u8, copies: [2][]const u8 };
++const kinds = [_]Kind{
++    // both of a layer's receive buffers stand there anyway: whichever half it is, a member receives in either
++    .{ .roles = &.{ "L.recv.attn", "L.recv.moe" }, .copies = .{ "L.recv.attn", "L.recv.moe" } },
++    twice("L.part"),
++    // TF_DSV41_MHC_PF_SPLIT: the peer's half of a partial, this rank's half of a site's output
++    twice("L.mhc.swap"),
++    twice("L.mhc.out_s"),
++    // TF_DSV41_PF_ATTN_OWN: this rank's rows of the two projections, then every row
++    twice("L.qn.own"),
++    twice("L.kv.own"),
++    twice("L.qn"),
++    twice("L.kv"),
++};
++
++/// `role` and a second one in the group's workspace.
++fn twice(comptime role: []const u8) Kind {
++    return .{ .roles = &.{role}, .copies = .{ role, "L.k4~x1~" ++ role[2..] } };
++}
++
++/// The time of a part in microseconds, for the order alone (round one's profile, 2,048 rows; an exchange 590 a half).
++const cost = struct {
++    const site = 600;
++    const attention = 3600;
++    const route = 1000;
++    const table = 1500;
++};
++
++/// What must run in the members' order: the host's tables and ids; the slot's rows, rings and carries.
++const Order = packed struct { host: bool = false, state: bool = false };
++
++const Item = struct {
++    /// one call that sends, or a part of the main stream's
++    cs: []const Call,
++    sends: bool,
++    time: u64 = 0,
++    order: Order = .{},
++    /// among parts that could start together the lowest goes first: what sends soon, the attention, what nobody waits for
++    rank: u8 = 0,
++};
++
++/// One value in a travelling buffer: the items from its first writer to its last reader.
++const Life = struct { kind: usize, from: usize, to: usize, copy: ?u1 = null };
++
++const Member = struct {
++    items: []Item,
++    lives: []Life,
++    at: usize = 0,
++    /// its last exchange: number in the side stream's order, and when it arrives
++    sent: u64 = 0,
++    arrives: u64 = 0,
++};
++
++fn sends(c: Call) bool {
++    if (calls.isExchange(c)) return true;
++    for ([_][]const u8{ "glue.mhc_swap", "glue.mhc_gather_out", "glue.own_gather" }) |n| if (c.glue and eql(u8, c.name, n)) return true;
++    return false;
++}
++
++/// Whether step `c` exchanges on the main stream itself (the tokens' embedding, the Engram tables' halves, the last rows).
++fn sendsItself(c: Call) bool {
++    return c.glue and (eql(u8, c.name, "glue.embed") or eql(u8, c.name, "glue.mhc_sync_tail") or std.mem.startsWith(u8, c.name, "glue.engram_"));
++}
++
++fn isCarry(c: Call) bool {
++    return c.glue and eql(u8, c.name, "glue.copy_rows");
++}
++
++fn touches(c: Call, role: []const u8) bool {
++    for (c.args) |x| if (names(x.arg, role)) return true;
++    return false;
++}
++
++fn names(x: calls.Arg, role: []const u8) bool {
++    return switch (x) {
++        .t, .opaque_table => |t| t.role == .buf and eql(u8, t.role.buf, role),
++        .list => |l| for (l) |y| {
++            if (names(y, role)) break true;
++        } else false,
++        else => false,
++    };
++}
++
++fn part(cs: []const Call, last: bool) Item {
++    var p: Item = .{ .cs = cs, .sends = false };
++    for (cs) |c| {
++        if (std.mem.startsWith(u8, c.name, "tf_dsv41_mhc_pf_v1.") or eql(u8, c.name, "_site")) p.time += cost.site;
++        if (std.mem.startsWith(u8, c.name, "tf_dsv41_router_gemv_v2.")) p.time += cost.route;
++        if (sendsItself(c)) p.order.host = true;
++        if (eql(u8, c.name, "glue.engram_rows")) p.time += cost.table;
++        for ([_][]const u8{ "_kv_store", "_index_k", "_pool_norm", "glue.stage_in", "glue.stage_out", "glue.proj_carry", "glue.ced_stash", "glue.copy_rows" }) |n| {
++            if (eql(u8, c.name, n)) p.order.state = true;
++        }
++    }
++    if (p.order.state) p.time += cost.attention;
++    p.rank = if (last) 3 else if (p.order.state) 2 else 1;
++    return p;
++}
++
++/// One member's calls of a layer as items, and the lives of its travelling buffers.
++fn member(a: std.mem.Allocator, all: []const Call) !Member {
++    var cs = all;
++    // the ratio-2 carry to the next member copies what the attention's part projected: it belongs behind it
++    if (isCarry(all[all.len - 1])) {
++        const c = all[all.len - 1];
++        const from = c.args[0].arg.t.role.buf;
++        var i = all.len - 1;
++        while (i > 0 and !touches(all[i - 1], from)) i -= 1;
++        if (i == 0) return error.Unsupported;
++        const moved = try a.alloc(Call, all.len);
++        @memcpy(moved[0..i], all[0..i]);
++        moved[i] = c;
++        @memcpy(moved[i + 1 ..], all[i .. all.len - 1]);
++        cs = moved;
++    }
++    var items: std.ArrayList(Item) = .empty;
++    var from: usize = 0;
++    for (cs, 0..) |c, i| if (sends(c)) {
++        if (i > from) try items.append(a, part(cs[from..i], false));
++        try items.append(a, .{ .cs = cs[i .. i + 1], .sends = true });
++        from = i + 1;
++    };
++    if (from == cs.len) return error.Unsupported; // somebody reads the last exchange in this layer
++    try items.append(a, part(cs[from..], true));
++    return .{ .items = items.items, .lives = try lives(a, items.items) };
++}
++
++/// A travelling value begins at the exchange that receives it or the part before the exchange that sends it, and ends at
++/// the last item that names its buffer before the next begins; a buffer one part uses up lives in that part.
++fn lives(a: std.mem.Allocator, items: []const Item) ![]Life {
++    var out: std.ArrayList(Life) = .empty;
++    for (kinds, 0..) |k, ki| for (k.roles) |role| {
++        const begins = try a.alloc(bool, items.len);
++        @memset(begins, false);
++        for (items, 0..) |x, i| if (x.sends) {
++            for (x.cs[0].args[1..]) |y| if (names(y.arg, role)) {
++                begins[i] = true;
++            };
++            if (names(x.cs[0].args[0].arg, role)) {
++                var j = i;
++                while (j > 0) {
++                    j -= 1;
++                    if (!items[j].sends and named(items[j], role)) break;
++                } else return error.Unsupported; // sent, but written in another layer
++                begins[j] = true;
++            }
++        };
++        var live: ?usize = null;
++        for (items, 0..) |x, i| {
++            if (begins[i]) {
++                live = out.items.len;
++                try out.append(a, .{ .kind = ki, .from = i, .to = i });
++            } else if (named(x, role)) {
++                if (live) |l| out.items[l].to = i else try out.append(a, .{ .kind = ki, .from = i, .to = i });
++            }
++        }
++    };
++    return out.items;
++}
++
++fn named(x: Item, role: []const u8) bool {
++    for (x.cs) |c| if (touches(c, role)) return true;
++    return false;
++}
++
++const Layer = struct {
++    a: std.mem.Allocator,
++    out: *std.ArrayList(Call),
++    members: []Member,
++    /// who holds a copy: null nobody, else until when (`busy`: its end is not emitted yet)
++    copies: [kinds.len][2]Copy = @splat(@splat(.{})),
++    now: u64 = 0,
++    link: u64 = 0,
++    /// exchanges sent, and up to which the main stream has waited
++    sent: u64 = 0,
++    waited: u64 = 0,
++    open: bool = false,
++
++    const busy = std.math.maxInt(u64);
++    /// `side`: the exchange that reads it last (0: the main stream does), which its next writer there waits for
++    const Copy = struct { until: u64 = 0, side: u64 = 0 };
++
++    /// A free copy for every life of `m` that begins at its next item, or false with nothing taken.
++    fn take(l: *Layer, m: *Member) bool {
++        const before = l.copies;
++        for (m.lives) |*v| if (v.from == m.at) {
++            v.copy = for (l.copies[v.kind], 0..) |c, i| {
++                if (c.until <= l.now) break @intCast(i);
++            } else {
++                l.copies = before;
++                return false;
++            };
++            l.copies[v.kind][v.copy.?].until = busy;
++        };
++        return true;
++    }
++
++    fn free(l: *Layer, m: *Member) bool {
++        const before = l.copies;
++        defer l.copies = before;
++        return l.take(m);
++    }
++
++    /// The copies whose last reader is `m`'s item at `i`, done at `when`.
++    fn give(l: *Layer, m: *const Member, i: usize, when: u64, side: u64) void {
++        for (m.lives) |v| if (v.to == i) {
++            l.copies[v.kind][v.copy.?] = .{ .until = when, .side = side };
++        };
++    }
++
++    fn send(l: *Layer, m: *Member) !void {
++        const x = m.items[m.at];
++        const full: u64 = if (calls.isExchange(x.cs[0])) 1080 else 590;
++        var c = try l.placed(m, x.cs[0]);
++        c.fork = true;
++        c.side = true;
++        c.mark = @intCast(l.sent % max_marks + 1);
++        l.sent += 1;
++        l.open = true;
++        l.link = @max(l.link, l.now) + full;
++        m.sent = l.sent;
++        m.arrives = l.link;
++        l.give(m, m.at, l.link, l.sent);
++        m.at += 1;
++        try l.out.append(l.a, c);
++    }
++
++    fn run(l: *Layer, m: *Member) !void {
++        const x = m.items[m.at];
++        // the exchange this part reads, and those that read what it writes over
++        var need = m.sent;
++        for (m.lives) |v| if (v.from == m.at) {
++            need = @max(need, l.copies[v.kind][v.copy.?].side);
++        };
++        l.now = @max(l.now, m.arrives);
++        for (x.cs, 0..) |c, i| {
++            var y = try l.placed(m, c);
++            if (l.open and sendsItself(c)) {
++                y.join = true;
++                l.open = false;
++                l.waited = l.sent;
++                l.now = @max(l.now, l.link);
++            } else if (i == 0 and need > l.waited) {
++                // a mark older than the last eight is written over: the oldest left stands for it
++                l.waited = @max(need, l.sent -| (max_marks - 1));
++                y.wait = @intCast((l.waited - 1) % max_marks + 1);
++            }
++            try l.out.append(l.a, y);
++        }
++        l.now += x.time;
++        l.give(m, m.at, l.now, 0);
++        m.at += 1;
++    }
++
++    /// `c` with its travelling buffers in the copies member `m` holds at its next item.
++    fn placed(l: *Layer, m: *const Member, c: Call) !Call {
++        var x = c;
++        const args = try l.a.dupe(calls.Named, c.args);
++        for (args) |*y| y.arg = try l.moved(m, y.arg);
++        x.args = args;
++        return x;
++    }
++
++    fn moved(l: *Layer, m: *const Member, x: calls.Arg) !calls.Arg {
++        switch (x) {
++            .t, .opaque_table => |t| {
++                if (t.role != .buf) return x;
++                const k = for (kinds, 0..) |k, i| {
++                    if (for (k.roles) |r| {
++                        if (eql(u8, r, t.role.buf)) break true;
++                    } else false) break i;
++                } else return x;
++                const v = for (m.lives) |v| {
++                    if (v.kind == k and v.from <= m.at and m.at <= v.to and lifeOf(m, v, t.role.buf)) break v;
++                } else return error.Unsupported;
++                var u = t;
++                u.role = .{ .buf = kinds[k].copies[v.copy.?] };
++                return if (x == .t) .{ .t = u } else .{ .opaque_table = u };
++            },
++            .list => |xs| {
++                const out = try l.a.alloc(calls.Arg, xs.len);
++                for (xs, out) |y, *z| z.* = try l.moved(m, y);
++                return .{ .list = out };
++            },
++            else => return x,
++        }
++    }
++
++    /// A kind of two roles has lives of both: the one whose first item names `role`.
++    fn lifeOf(m: *const Member, v: Life, role: []const u8) bool {
++        return named(m.items[v.from], role);
++    }
++
++    /// Whether `m`'s next part may run as far as the members before it go.
++    fn inOrder(l: *const Layer, i: usize) bool {
++        const o = l.members[i].items[l.members[i].at].order;
++        for (l.members[0..i]) |p| for (p.items[p.at..]) |x| if ((o.host and x.order.host) or (o.state and x.order.state)) return false;
++        return true;
++    }
++
++    fn emit(l: *Layer) !void {
++        while (true) {
++            for (l.members) |*m| while (m.at < m.items.len and m.items[m.at].sends and l.take(m)) try l.send(m);
++            var best: ?usize = null;
++            var key: [2]u64 = undefined;
++            var left = false;
++            for (l.members, 0..) |*m, i| if (m.at < m.items.len) {
++                left = true;
++                if (m.items[m.at].sends or !l.inOrder(i) or !l.free(m)) continue;
++                const k = [2]u64{ @max(l.now, m.arrives), m.items[m.at].rank };
++                if (best == null or k[0] < key[0] or (k[0] == key[0] and k[1] < key[1])) {
++                    best = i;
++                    key = k;
++                }
++            };
++            if (!left) break;
++            if (best) |i| {
++                const m = &l.members[i];
++                std.debug.assert(l.take(m));
++                try l.run(m);
++                continue;
++            }
++            // every copy is held: on to the first that an exchange gives back
++            var next: u64 = busy;
++            for (l.copies) |k| for (k) |c| if (c.until > l.now) {
++                next = @min(next, c.until);
++            };
++            if (next == busy) return error.Unsupported;
++            l.now = next;
++        }
++        // the layer's last wait is for everything it sent: from there on nothing is on its way
++        if (!l.open) return;
++        if (l.waited != l.sent) return error.Unsupported;
++        var i = l.out.items.len;
++        while (i > 0) {
++            i -= 1;
++            const c = &l.out.items[i];
++            if (c.wait > 0) {
++                c.wait = 0;
++                c.join = true;
++                return;
++            }
++        }
++        return error.Unsupported;
++    }
++};
++
++/// The group's program `cs` of `count` segments with its exchanges hidden.
++pub fn hide(a: std.mem.Allocator, cs: []const Call, count: usize) ![]Call {
++    var out: std.ArrayList(Call) = .empty;
++    var at: usize = 0;
++    while (at < cs.len) {
++        const begin = cs[at].begin;
++        var end = at + 1;
++        while (end < cs.len and cs[end].begin == .none) end += 1;
++        // each member's calls in turn, then the experts and the combines (they start over at member 0)
++        const members = try a.alloc(Member, count);
++        var i = at;
++        for (members, 0..) |*m, k| {
++            const from = i;
++            while (i < end and cs[i].member == k) i += 1;
++            if (i == from) return error.Unsupported;
++            m.* = try member(a, cs[from..i]);
++        }
++        const first = out.items.len;
++        var l: Layer = .{ .a = a, .out = &out, .members = members };
++        try l.emit();
++        for (out.items[first..]) |*c| c.begin = .none;
++        out.items[first].begin = begin;
++        try out.appendSlice(a, cs[i..end]);
++        at = end;
++    }
++    return out.items;
++}
+diff --git a/zig/src/families/deepseek_v41/engram_recovery_test.zig b/zig/src/families/deepseek_v41/engram_recovery_test.zig
+index 773936f579..296bd62a4c 100644
+--- a/zig/src/families/deepseek_v41/engram_recovery_test.zig
++++ b/zig/src/families/deepseek_v41/engram_recovery_test.zig
+@@ -15,6 +15,7 @@ const Fake = struct {
+     want: std.ArrayList(u32) = .empty,
+     lut: *[65536]u16,
+     cap: u32 = 16,
++    patience: u8 = 1,
+     fail_drain: bool = true,
+     submitted: usize = 0,
+     pub const rows = production.Rows.rows;
+diff --git a/zig/src/families/deepseek_v41/engram_rows_test.zig b/zig/src/families/deepseek_v41/engram_rows_test.zig
+index e143c9fa87..7fa41a83dd 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_test.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_test.zig
+@@ -273,16 +273,17 @@ test "engram rows: a group's batches, one a member and table, are all served in
+     var arena = std.heap.ArenaAllocator.init(a);
+     defer arena.deinit();
+     var lut_sha: [32]u8 = undefined;
+-    const fx = try parseFx(arena.allocator(), &lut_sha);
++    var fx = try parseFx(arena.allocator(), &lut_sha);
++    const cap: u32 = 4096;
++    const n: usize = cap / 4 + 50; // more than the row cache keeps of a batch
++    fx.rows = 4 * n;
++    try testing.expect(fx.lo + fx.rows <= fx.total);
+     var tmp = testing.tmpDir(.{});
+     defer tmp.cleanup();
+     try writeShardAs(a, io, tmp.dir, fx, 1);
+     try writeShardAs(a, io, tmp.dir, fx, 14);
+     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+     defer a.free(root);
+-    const cap: u32 = 1024;
+-    const n: usize = cap / 4 + 50; // more than the row cache keeps of a batch
+-    try testing.expect(fx.rows >= 4 * n);
+     const ids = try a.alloc(i64, 4 * n);
+     defer a.free(ids);
+     for (ids, 0..) |*x, i| x.* = @intCast(fx.lo + i);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 87b1897835..28e1a61526 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 138, 82, 45, 60 }, counts);
++    try t.expectEqual([4]usize{ 139, 82, 45, 60 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/pfgroup_test.zig b/zig/src/families/deepseek_v41/pfgroup_test.zig
+index 20347e36f1..6b35d7ad64 100644
+--- a/zig/src/families/deepseek_v41/pfgroup_test.zig
++++ b/zig/src/families/deepseek_v41/pfgroup_test.zig
+@@ -33,14 +33,16 @@ const served: block.Options = .{ .gm_v2 = .one, .branches = true, .limit = 1 <<
+ // -- a machine that runs a program on values, not numbers -----------------------------------------------------------
+ 
+ /// What each call writes: argument places (`w`) and places it both reads and writes (`rw`); every other tensor is read.
++/// `fresh_unless`: an `rw` place is written without being read unless it names the same buffer as this one.
+ /// `idle`: places that name the call's own output when they are switched off. Written down from the kernels' own headers.
+-const Effect = struct { name: []const u8, w: []const usize = &.{}, rw: []const usize = &.{}, idle: []const usize = &.{} };
++const Effect = struct { name: []const u8, w: []const usize = &.{}, rw: []const usize = &.{}, idle: []const usize = &.{}, fresh_unless: ?usize = null };
+ const effects = [_]Effect{
+     .{ .name = "glue.positions", .w = &.{ 0, 1, 2 } },
+     .{ .name = "glue.embed", .w = &.{ 0, 1 } },
+     .{ .name = "tf_dsv41_mhc_pf_v1.run", .w = &.{ 7, 8, 9 }, .rw = &.{1} },
+     .{ .name = "_finish_k", .w = &.{ 3, 4, 5, 8 } },
+-    .{ .name = "_site", .rw = &.{2} },
++    // XOUT holds the old streams only where it is X itself
++    .{ .name = "_site", .rw = &.{2}, .fresh_unless = 0 },
+     .{ .name = "tensorfold_exl3_linear_v4.rot_in", .w = &.{2} },
+     .{ .name = "tensorfold_exl3_linear_v4.unpack", .w = &.{1} },
+     .{ .name = "tf_dsv41_dense3_v1.unpack", .w = &.{1} },
+@@ -64,6 +66,7 @@ const effects = [_]Effect{
+     .{ .name = "tf_dsv41_plain_bf16.gemm_f32", .w = &.{2} },
+     .{ .name = "glue.proj_carry", .w = &.{2} },
+     .{ .name = "glue.zeros", .w = &.{0} },
++    .{ .name = "glue.trace" },
+     .{ .name = "_pool_norm", .rw = &.{3} },
+     .{ .name = "_index_k", .rw = &.{5} },
+     // KEYS without GATHER is the scores' own buffer
+@@ -76,6 +79,13 @@ const effects = [_]Effect{
+     .{ .name = "glue.stream_merge", .w = &.{ 1, 3 } },
+     .{ .name = "glue.copy_rows", .w = &.{1} },
+     .{ .name = "glue.ced_stash", .rw = &.{ 5, 6, 7, 8, 9 } },
++    // TF_DSV41_MHC_PF_FUSED / _SPLIT, TF_DSV41_PF_ATTN_OWN
++    .{ .name = "tf_dsv41_mhc_pf_v1.fused", .w = &.{ 11, 12, 13, 14, 15 }, .rw = &.{1} },
++    .{ .name = "tf_dsv41_mhc_pf_v1.post", .rw = &.{1} },
++    .{ .name = "glue.mhc_swap", .w = &.{1} },
++    .{ .name = "glue.mhc_gather_out", .w = &.{ 1, 2 } },
++    .{ .name = "glue.own_gather", .w = &.{ 1, 2 } },
++    .{ .name = "glue.mhc_sync_tail", .w = &.{ 4, 5 }, .rw = &.{ 0, 1, 2, 3 } },
+ };
+ 
+ const Span = struct { a: i64, b: i64, v: u64 };
+@@ -197,7 +207,8 @@ const Machine = struct {
+             .i => |v| h.update(std.mem.asBytes(&v)),
+             .f => |v| h.update(std.mem.asBytes(&v)),
+             .b => |v| h.update(std.mem.asBytes(&v)),
+-            .t => |t| if (!has(e.w, i) and !(has(e.idle, i) and same(t, c.args[e.w[0]].arg.t))) switch (t.role) {
++            .t => |t| if (!has(e.w, i) and !(has(e.idle, i) and same(t, c.args[e.w[0]].arg.t)) and
++                !(e.fresh_unless != null and has(e.rw, i) and !same(t, c.args[e.fresh_unless.?].arg.t))) switch (t.role) {
+                 .weight => |w| h.update(w),
+                 .buf => |r| if (buffers.extent(t) > 0) {
+                     const v = m.read(r, t.offset, @intCast(buffers.extent(t)), at);
+@@ -488,6 +499,24 @@ test "TF_DSV41_PF_GROUP leaves every byte its segments leave one after another:
+     };
+ }
+ 
++test "TF_DSV41_PF_GROUP: a traced group reads out every layer of every member, the same streams under the member's own place" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    var o = served;
++    o.trace = true;
++    const cse: Case = .{ .rows = &.{ 2048, 2048, 2048, 300 }, .start = 40960 };
++    try testing.expect(try sameAsSingly(o, cse, true, false, null));
++    var seen: [group.max_members][enc.len - 1]usize = @splat(@splat(0));
++    for (try group.emitGroup(a, &cfg, &w, o, false, &enc, cse.rows, cse.start)) |c| if (std.mem.eql(u8, c.name, "glue.trace")) {
++        try testing.expectEqual(cse.rows[c.member], c.args[0].arg.t.shape[0]);
++        seen[c.member][@intCast(c.args[1].arg.i)] += 1;
++    };
++    for (seen) |m| for (m) |n| try testing.expectEqual(@as(usize, 1), n);
++}
++
+ test "TF_DSV41_PF_GROUP beside a chat that starts to write: its rounds run at every layer, then between 1,024-row pieces" {
+     for (cases) |cse| try testing.expect(try sameAsSingly(served, cse, true, false, null));
+ }
+@@ -609,3 +638,219 @@ test "TF_DSV41_PF_GROUP: the read-ahead's batches are the members' own rows, eac
+         try testing.expectEqual(ids.len, at);
+     };
+ }
++
++/// The sliding layers' rings by single rows: which position each ring row holds, call by call.
++const Rows = struct {
++    a: std.mem.Allocator,
++    held: std.StringHashMapUnmanaged([]i64) = .empty,
++
++    fn ring(r: *Rows, x: calls.Arg, rows: i64) ![]i64 {
++        const g = try r.held.getOrPut(r.a, x.t.role.buf);
++        if (!g.found_existing) {
++            g.value_ptr.* = try r.a.alloc(i64, 8192);
++            @memset(g.value_ptr.*, -1);
++        }
++        return g.value_ptr.*[0..@intCast(rows)];
++    }
++
++    fn arg(c: *const calls.Call, name: []const u8) calls.Arg {
++        for (c.args) |x| if (std.mem.eql(u8, x.name, name)) return x.arg;
++        unreachable;
++    }
++
++    /// error.RowOverwritten: an attention would read a row that holds another position than the one it asks for.
++    fn run(r: *Rows, c: *const calls.Call, at: Where) !void {
++        if (std.mem.eql(u8, c.name, "glue.stage_in") or std.mem.eql(u8, c.name, "glue.stage_out")) {
++            const n_dst = c.args[2].arg.i;
++            const n_src = c.args[5].arg.i;
++            const dst = try r.ring(c.args[0].arg, n_dst);
++            const src = try r.ring(c.args[3].arg, n_src);
++            var p = c.args[6].arg.i;
++            while (p < c.args[7].arg.i) : (p += 1) dst[@intCast(@mod(p, n_dst))] = src[@intCast(@mod(p, n_src))];
++        } else if (std.mem.eql(u8, c.name, "_kv_store") and arg(c, "RATIO").i == 0) {
++            const n = arg(c, "RING").i;
++            const v = try r.ring(arg(c, "V"), n);
++            var p = at.start;
++            while (p < at.start + at.n) : (p += 1) v[@intCast(@mod(p, n))] = p;
++        } else if (std.mem.eql(u8, c.name, "_fused")) {
++            const n = arg(c, "RING").i;
++            const v = try r.ring(arg(c, "SV"), n);
++            // the first row of each window and the row itself bound it; the rows between are the next rows' firsts
++            var p = at.start;
++            while (p < at.start + at.n) : (p += 1) for ([_]i64{ @max(0, p - arg(c, "WINDOW").i + 1), p }) |q| {
++                if (v[@intCast(@mod(q, n))] != q) return error.RowOverwritten;
++            };
++        }
++    }
++};
++
++fn ringRows(a: std.mem.Allocator, cs: []const calls.Call, parts: []const Where) !usize {
++    const cfg: Config = .{};
++    const W: i64 = cfg.window;
++    var r: Rows = .{ .a = a };
++    // what the prompt before the group left in each layer's ring of 2 x window rows: its last window
++    for (enc[0 .. enc.len - 1]) |L| {
++        const v = try r.ring(.{ .t = .{ .role = .{ .buf = try std.fmt.allocPrint(a, "s.L{d}.swa.v", .{L}) }, .dt = .u8, .shape = &.{}, .stride = &.{} } }, 2 * W);
++        var p = @max(0, parts[0].start - W);
++        while (p < parts[0].start) : (p += 1) v[@intCast(@mod(p, 2 * W))] = p;
++    }
++    var attended: usize = 0;
++    for (cs) |*c| {
++        try r.run(c, parts[c.member]);
++        attended += @intFromBool(std.mem.eql(u8, c.name, "_fused"));
++    }
++    return attended;
++}
++
++test "TF_DSV41_PF_GROUP: no attention of a group finds its window overwritten in a sliding ring; a ring too small for a member is told" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    for (cases) |cse| {
++        const parts = try placed(a, cse.rows, cse.start, 0);
++        const cs = try group.emitGroup(a, &cfg, &w, served, false, &enc, cse.rows, cse.start);
++        try testing.expectEqual((enc.len - 1) * parts.len, try ringRows(a, cs, parts));
++        // the staging ring at half its rows: a member's own rows run over its window
++        const small = try a.dupe(calls.Call, cs);
++        for (small) |*c| {
++            const args = try a.dupe(calls.Named, c.args);
++            for (args) |*x| if (std.mem.eql(u8, x.name, "RING") and x.arg.i > 256) {
++                x.arg.i = 2048;
++            };
++            if (std.mem.eql(u8, c.name, "glue.stage_in")) args[2].arg.i = 2048;
++            if (std.mem.eql(u8, c.name, "glue.stage_out")) args[5].arg.i = 2048;
++            c.args = args;
++        }
++        // the first member starts a text at 0 without a window before it: the later ones have one
++        try testing.expectError(error.RowOverwritten, ringRows(a, small, parts));
++        // a member that does not hand its last window to the next
++        var kept: std.ArrayList(calls.Call) = .empty;
++        for (cs) |c| if (!(std.mem.eql(u8, c.name, "glue.stage_out") and c.member == 0)) try kept.append(a, c);
++        try testing.expectError(error.RowOverwritten, ringRows(a, kept.items, parts));
++    }
++}
++
++/// `served` with the exchanges on the side stream (block_prefill_group_side.zig), and with the split mixing's halves.
++const beside: block.Options = blk: {
++    var o = served;
++    o.pf_group_side = true;
++    break :blk o;
++};
++fn halves(o: block.Options, rank: u32, fused: bool, own: bool) block.Options {
++    var x = o;
++    x.world = 2;
++    x.rank = rank;
++    x.mhc_pf_split = true;
++    x.mhc_pf_fused = fused;
++    x.pf_attn_own = own;
++    return x;
++}
++
++test "TF_DSV41_PF_GROUP with TF_DSV41_MHC_PF_SPLIT: the group leaves every byte its split segments leave" {
++    for (cases) |cse| for ([_]u32{ 0, 1 }) |rank| for ([_]bool{ false, true }) |on| {
++        try testing.expect(try sameAsSingly(halves(served, rank, on, on), cse, true, false, null));
++    };
++}
++
++test "TF_DSV41_PF_GROUP_SIDE leaves every byte the segments leave one after another, alone and beside a chat that writes" {
++    for (cases) |cse| {
++        for ([_]bool{ false, true }) |fp8| for ([_]bool{ false, true }) |writers| {
++            try testing.expect(try sameAsSingly(beside, cse, writers, fp8, null));
++        };
++        for ([_]u32{ 0, 1 }) |rank| for ([_]bool{ false, true }) |on| {
++            try testing.expect(try sameAsSingly(halves(beside, rank, on, on), cse, true, false, null));
++        };
++    }
++}
++
++/// The program's exchanges and how many of them no kernel runs beside; fails on any buffer both streams touch at once.
++fn hidden(a: std.mem.Allocator, cs: []const calls.Call) ![2]usize {
++    for (try @import("branches.zig").shared(a, cs)) |r| {
++        std.debug.print("both streams touch {s}\n", .{r});
++        return error.TestUnexpectedResult;
++    }
++    // from the send to the wait: how many kernels run on the main stream meanwhile; a wait is for everything up to its mark
++    var at_send: std.ArrayList(usize) = .empty;
++    var marks: [8]usize = @splat(0);
++    var waited: usize = 0;
++    var kernels: usize = 0;
++    var bare: usize = 0;
++    for (cs) |c| {
++        if (c.begin == .layer) try testing.expectEqual(at_send.items.len, waited);
++        const upto = if (c.join) at_send.items.len else if (c.wait > 0) marks[c.wait - 1] else waited;
++        while (waited < upto) : (waited += 1) bare += @intFromBool(kernels == at_send.items[waited]);
++        if (c.side) {
++            try at_send.append(a, kernels);
++            marks[c.mark - 1] = at_send.items.len;
++        } else kernels += @intFromBool(!c.glue);
++    }
++    try testing.expectEqual(at_send.items.len, waited);
++    return .{ at_send.items.len, bare };
++}
++
++test "TF_DSV41_PF_GROUP_SIDE: no call touches what is on its way; both ranks send alike; all but a layer's first have work beside them" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    for (cases) |cse| for ([_]block.Options{ beside, halves(beside, 0, true, false), halves(beside, 0, true, true), halves(beside, 0, false, false) }) |o| {
++        const cs = try group.emitGroup(a, &cfg, &w, o, false, &enc, cse.rows, cse.start);
++        var plain_o = o;
++        plain_o.pf_group_side = false;
++        const plain = try group.emitGroup(a, &cfg, &w, plain_o, false, &enc, cse.rows, cse.start);
++        try testing.expectEqual(plain.len, cs.len);
++        const h = try hidden(a, cs);
++        var whole: usize = 0; // a member under 512 rows is not split
++        for (cse.rows) |n| whole += if (o.mhc_pf_split and n >= 512) 0 else 1;
++        const split = cse.rows.len - whole;
++        // 20 layers send the attention's partial and 20 the experts'; a split member sends half of each and gathers the
++        // sites' halves: 20 experts' sites and 20 attention's (layer 0's first site is whole)
++        var want = 40 * whole + 80 * split;
++        // TF_DSV41_PF_ATTN_OWN: two gathers in place of one on layers 1 to 19 but the sources 2, 8 and 14
++        if (o.pf_attn_own) want += 16 * split;
++        try testing.expectEqual(want, h[0]);
++        // bare: each of 20 layers' first; in layer 0 the tokens' embeddings, which send on the main stream, cut in
++        errdefer std.debug.print("{d} members: {d} exchanges, {d} bare\n", .{ cse.rows.len, h[0], h[1] });
++        try testing.expect(h[1] >= 20 and h[1] <= 20 + 2 * cse.rows.len);
++        if (o.mhc_pf_split) {
++            var p = o;
++            p.rank = 1;
++            const other = try group.emitGroup(a, &cfg, &w, p, false, &enc, cse.rows, cse.start);
++            try testing.expectEqual(cs.len, other.len);
++            for (cs, other) |x, y| {
++                try testing.expectEqualStrings(x.name, y.name);
++                try testing.expectEqual([4]u8{ x.member, @intFromBool(x.side), @intCast(x.mark), @intCast(x.wait) }, [4]u8{ y.member, @intFromBool(y.side), @intCast(y.mark), @intCast(y.wait) });
++            }
++        }
++    };
++}
++
++test "TF_DSV41_PF_GROUP_SIDE: a wait left out and a buffer without its second copy are told" {
++    const branches = @import("branches.zig");
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    for ([_]block.Options{ beside, halves(beside, 0, true, false) }) |o| {
++        const good = try group.emitGroup(a, &cfg, &w, o, false, &enc, &.{ 2048, 2048, 2048, 2048 }, 8192);
++        var waits: usize = 0;
++        for (good, 0..) |c, i| if (c.wait > 0) {
++            const cs = try a.dupe(calls.Call, good);
++            cs[i].wait = 0;
++            waits += 1;
++            const found = branches.shared(a, cs) catch continue; // the program's marks no longer fit together
++            errdefer std.debug.print("call {d} {s} without its wait\n", .{ i, c.name });
++            try testing.expect(found.len > 0);
++        };
++        // four members: both first sums, member 0's attention, the sums of members 2 and 3 at the least
++        try testing.expect(waits >= 19 * 5);
++        const cs = try a.dupe(calls.Call, good);
++        var n: usize = 0;
++        for (cs) |*c| n += try rename(a, c, if (o.mhc_pf_split) "L.k4~x1~mhc.swap" else "L.k4~x1~part", if (o.mhc_pf_split) "L.mhc.swap" else "L.part");
++        try testing.expect(n > 0 and (try branches.shared(a, cs)).len > 0);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 7f4964e1c7..a84ab24b98 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -95,6 +95,11 @@ pub fn pfGroup(get: Get) !u32 {
+     return @import("sys").environment.value(u32, "TF_DSV41_PF_GROUP", get("TF_DSV41_PF_GROUP"), 0);
+ }
+ 
++/// TF_DSV41_PF_GROUP_SIDE (under TF_DSV41_PF_GROUP): the group's exchanges on the side stream (block.Options.pf_group_side).
++pub fn pfGroupSide(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_PF_GROUP_SIDE", get("TF_DSV41_PF_GROUP_SIDE"), false);
++}
++
+ /// TF_DSV41_STREAM_RB (unset / 0 off, 1, 2 or 4): the stream top-k's twin: 1 `_stream_pf`, 2 / 4 `_stream_rb<N>`.
+ pub fn streamRb(get: Get) !i64 {
+     return @import("sys").environment.value(i64, "TF_DSV41_STREAM_RB", get("TF_DSV41_STREAM_RB"), 0);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 6b342498c2..756bc50e27 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -113,7 +113,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.pf_tbo = try pfTbo(&env);
+     const st = pf.state(f);
+     st.group = try pk.pfGroup(&env);
+-    st.group_fp8 = f.runner.kernels.exl3.gm_fp8 != null;
++    if (st.group > 0) st.group_fp8 = f.runner.kernels.exl3.gm_fp8 != null;
+     // a group is CED encoder segments of the forward's own rows on one stream, x3gm v2's one plan a layer
+     if (st.group > 0 and (st.mode != .replay or f.opts.gm_v2 != .one or big or f.opts.pf_tbo or try pfOverlap(&env) > 0 or f.opts.world > 2)) {
+         std.log.scoped(.dsv41).err("TF_DSV41_PF_GROUP={d} needs TF_DSV41_PREFILL=replay and TF_DSV41_GM_V2=1, at most two ranks, and TF_DSV41_PF_4K, _PF_TBO and _PF_OVERLAP off", .{st.group});
+@@ -127,6 +127,11 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     // TF_DSV41_PF_OVERLAP: the pieces' exchanges go on the branches' side stream (one peer: TP=2)
+     f.opts.pf_overlap = try pfOverlap(&env);
+     f.opts.pf_overlap_site = try pfOverlapSite(&env);
++    f.opts.pf_group_side = try pk.pfGroupSide(&env);
++    if (f.opts.pf_group_side and (st.group == 0 or !f.opts.branches or f.opts.world != 2)) {
++        std.log.scoped(.dsv41).err("TF_DSV41_PF_GROUP_SIDE=1 needs TF_DSV41_PF_GROUP=2..4, TF_DSV41_BRANCHES=1 (its side stream) and two ranks", .{});
++        return error.BadKnob;
++    }
+     f.opts.gm_gu2 = try gmGu2(&env);
+     f.opts.mhc_site_rows = try mhcSiteRows(&env);
+     if (f.opts.mhc_site_rows > 0) std.log.scoped(.dsv41).info("mhc: prefill boundary sites in pieces of about {d} rows", .{f.opts.mhc_site_rows});
+@@ -174,6 +179,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     if (f.opts.stream_rb > 1) log.info("stream top-k: {d} rows a program (_stream_rb{d})", .{ f.opts.stream_rb, f.opts.stream_rb });
+     if (f.opts.pf_tbo) log.info("prefill tbo: encoder segments two at a time on two streams, x3gm on at most {d} SMs (0: all){s}", .{ dk.exl3.gm_sms_cap, if (f.opts.pf_overlap > 0) "; TF_DSV41_PF_OVERLAP is off under it" else "" });
+     if (pf.state(f).group > 0) log.info("prefill groups: a prompt read alone runs up to {d} segments of {d} rows together, the routed experts once a layer for all ({s} inputs)", .{ pf.state(f).group, f.opts.prefill_rows, if (pf.state(f).group_fp8) "8-bit" else "16-bit" });
++    if (f.opts.pf_group_side) log.info("prefill groups: the exchanges on the side stream, each behind another segment's work", .{});
+     if (f.opts.pf_overlap > 0) log.info("prefill overlap: a segment's exchanges in {d} row pieces on the side stream{s}", .{ f.opts.pf_overlap, if (f.opts.pf_overlap_site) ", every piece; the next mixing site in the same pieces, each after its own" else "" });
+     log.info("serve knobs: pf_dense {s}, prefill rows {d}{s}, index budget {d} MiB, R1 {s}, prefetch ahead {s}, x3gm v2 {t}, prefill {t}, mhc pfdec {d}", .{ if (f.opts.pfd != null) "fused" else "off", if (big) pf4k_rows else @as(u32, @intCast(f.opts.prefill_rows)), if (big) " (4K: one x3gm block a segment, in the prefill's own workspace)" else "", f.opts.index_budget >> 20, if (f.opts.r1) "on" else "off", if (pf.state(f).late) "on, behind the launches" else if (pf.state(f).ahead) "on" else "off", f.opts.gm_v2, pf.state(f).mode, f.opts.mhc_pf_rows });
+ }
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index f39928b23d..41a7cb8c65 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -92,6 +92,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_PF_OVERLAP", .scope = .dsv41, .kind = .u64, .max = 8, .trim = " ", .forms = "a whole count 0..8 (default 0)" },
+             .{ .name = "TF_DSV41_MHC_SITE_ROWS", .scope = .dsv41, .kind = .u64, .min = 256, .max = 4096, .step = 16, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 256..4096, a multiple of 16 (default 0)" },
+             .{ .name = "TF_DSV41_PF_GROUP", .scope = .dsv41, .kind = .u32, .min = 2, .max = 4, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 2..4 (default 0)" },
++            .{ .name = "TF_DSV41_PF_GROUP_SIDE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_PF_TBO_GM_SMS", .scope = .dsv41, .kind = .u32, .min = 8, .max = 48, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 8..48 (default 0)" },
+             .{ .name = "TF_DSV41_STREAM_RB", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 4 }, .trim = " ", .forms = "a whole count 0 / 1 / 2 / 4 (default 0)" },
+             .{ .name = "TF_DSV41_MHC_PFDEC", .scope = .dsv41, .kind = .u64, .max = 64, .trim = " \t", .forms = "a whole count 0..64 (default 0)" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index 2b015cffb7..3d5aa65379 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -96,6 +96,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_PF_OVERLAP_SITE", "1" },
+         .{ "TF_DSV41_PF_TBO", "1" },
+         .{ "TF_DSV41_PF_GROUP", "4" },
++        .{ "TF_DSV41_PF_GROUP_SIDE", "1" },
+         .{ "TF_DSV41_INDEX_BOUND", "1" },
+         .{ "TF_DSV41_X3LD_EPI", "1" },
+         .{ "TF_DSV41_PF_DENSE", "off" },
+diff --git a/zig/tests/cuda/deepseek_v41/x3gm3_bench.zig b/zig/tests/cuda/deepseek_v41/x3gm3_bench.zig
+index 469f3755d1..14e8e4b49d 100644
+--- a/zig/tests/cuda/deepseek_v41/x3gm3_bench.zig
++++ b/zig/tests/cuda/deepseek_v41/x3gm3_bench.zig
+@@ -14,20 +14,20 @@ const D = 5120;
+ const I = 1152;
+ const widths = [_]u32{ 4, 6, 8, 10 };
+ 
+-const Rng = struct {
++pub const Rng = struct {
+     s: u64,
+-    fn next(r: *Rng) u64 {
++    pub fn next(r: *Rng) u64 {
+         r.s ^= r.s << 13;
+         r.s ^= r.s >> 7;
+         r.s ^= r.s << 17;
+         return r.s;
+     }
+-    fn unit(r: *Rng) f32 {
++    pub fn unit(r: *Rng) f32 {
+         return @as(f32, @floatFromInt(r.next() >> 40)) / @as(f32, 1 << 24);
+     }
+ };
+ 
+-fn halves(gpa: std.mem.Allocator, d: *const cuda.Driver, rng: *Rng, n: usize, lo: f32, hi: f32) !cuda.DeviceBuffer {
++pub fn halves(gpa: std.mem.Allocator, d: *const cuda.Driver, rng: *Rng, n: usize, lo: f32, hi: f32) !cuda.DeviceBuffer {
+     const h = try gpa.alloc(f16, n);
+     defer gpa.free(h);
+     for (h) |*v| v.* = @floatCast(lo + (hi - lo) * rng.unit());
+@@ -35,11 +35,11 @@ fn halves(gpa: std.mem.Allocator, d: *const cuda.Driver, rng: *Rng, n: usize, lo
+ }
+ 
+ /// One matrix kind's words for every expert (expert e at its own width), and the int64 pointer table.
+-const Mats = struct {
++pub const Mats = struct {
+     words: cuda.DeviceBuffer,
+     table: cuda.DeviceBuffer,
+ 
+-    fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, rng: *Rng, k2e: []const u32, K: usize, N: usize) !Mats {
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, rng: *Rng, k2e: []const u32, K: usize, N: usize) !Mats {
+         var total: usize = 0;
+         for (k2e) |k2| total += (K / 16) * (N / 16) * 4 * k2;
+         const host = try gpa.alloc(u32, total);
+@@ -56,13 +56,13 @@ const Mats = struct {
+         return .{ .words = words, .table = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(tab)) };
+     }
+ 
+-    fn deinit(m: *Mats) void {
++    pub fn deinit(m: *Mats) void {
+         m.words.free();
+         m.table.free();
+     }
+ };
+ 
+-fn median(xs: []f32) f32 {
++pub fn median(xs: []f32) f32 {
+     std.mem.sort(f32, xs, {}, std.sort.asc(f32));
+     return xs[xs.len / 2];
+ }
+diff --git a/zig/tests/cuda/deepseek_v41/x3gm_group.zig b/zig/tests/cuda/deepseek_v41/x3gm_group.zig
+new file mode 100644
+index 0000000000..2ea33c5690
+--- /dev/null
++++ b/zig/tests/cuda/deepseek_v41/x3gm_group.zig
+@@ -0,0 +1,285 @@
++//! TF_DSV41_PF_GROUP's routed experts on synthetic data (x3gm-group): the members' rows in one pass of the expert kernels
++//! against each member alone, every launch through the replay the server uses. Byte-exact outputs, then both timed.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const dsv41 = @import("dsv41_kernels");
++const check = @import("../check.zig");
++const base = @import("x3gm3_bench.zig");
++
++const exl3 = dsv41.exl3;
++const Arg = dsv41.replay.Arg;
++const DType = dsv41.replay.DType;
++const Gpu = check.Gpu;
++const Buf = cuda.DeviceBuffer;
++
++const E = 384;
++const slots = 6;
++const D = 5120;
++const I = 1152;
++const down_ticket = 7; // gm2pf.max_widths
++
++/// A tensor whose pointer and type are all the replay reads.
++fn t1(p: u64, dt: DType) Arg {
++    return .{ .tensor = .{ .ptr = p, .dtype = dt, .shape = &.{}, .stride = &.{} } };
++}
++
++/// Matrices of `cols` columns, their rows one after another.
++const Shapes = struct {
++    s: [32][2]i64 = undefined,
++    n: usize = 0,
++
++    fn t2(x: *Shapes, p: u64, dt: DType, rows: usize, cols: usize) Arg {
++        x.s[x.n] = .{ @intCast(rows), @intCast(cols) };
++        x.s[x.n + 1] = .{ @intCast(cols), 1 };
++        x.n += 2;
++        return .{ .tensor = .{ .ptr = p, .dtype = dt, .shape = &x.s[x.n - 2], .stride = &x.s[x.n - 1] } };
++    }
++};
++
++const int = struct {
++    fn f(v: usize) Arg {
++        return .{ .int = @intCast(v) };
++    }
++}.f;
++
++const Block = struct {
++    k: *const dsv41.Kernels,
++    stream: cuda.Stream,
++    fp8: bool,
++    gate: *const base.Mats,
++    up: *const base.Mats,
++    down: *const base.Mats,
++    k2g: u64,
++    k2d: u64,
++    suh: [2]u64,
++    svh_g: u64,
++    svh_u: u64,
++    suh_d: u64,
++    svh_d: u64,
++    ticket: Buf,
++
++    /// The rows of one call of the experts: where its rotated inputs, activations, outputs and plan lie.
++    const Room = struct {
++        z: Buf,
++        xd: Buf,
++        plan: [5]Buf,
++        pairs: usize,
++
++        fn init(d: *const cuda.Driver, pairs: usize) !Room {
++            const passes = exl3.planPasses(pairs, E, 64);
++            var r: Room = .{ .z = try Buf.alloc(d, 4 * pairs * D), .xd = undefined, .plan = undefined, .pairs = pairs };
++            r.xd = try Buf.alloc(d, 2 * pairs * I);
++            for (&r.plan, [_]usize{ pairs, passes, passes, passes, 1 }) |*b, n| b.* = try Buf.alloc(d, 4 * n);
++            return r;
++        }
++
++        fn free(r: *Room) void {
++            r.z.free();
++            r.xd.free();
++            for (&r.plan) |*b| b.free();
++        }
++    };
++
++    fn call(b: *const Block, name: []const u8, args: []const Arg) !void {
++        var none: dsv41.replay.Scratch = .{ .ptr = 0, .len = 0 };
++        if (!try dsv41.replay.call(b.k, b.stream, "tf_dsv41_x3gm_v1", name, args, &.{}, &none)) return error.NotReplayed;
++    }
++
++    /// Rotates `n` pairs of rows `x` with picks `pick` into `r` from its pair `at` on; `alone`: the segment's own layout.
++    fn rotate(b: *const Block, r: *const Room, x: u64, pick: u64, n: usize, at: usize, alone: bool) !void {
++        var s: Shapes = .{};
++        const packed_bytes = b.fp8 and !alone; // a group's 8-bit inputs: one byte a value, the scales after all of them
++        const size: usize = if (packed_bytes) 1 else 2;
++        const dt: DType = if (packed_bytes) .i8 else .f16;
++        const args = [_]Arg{
++            s.t2(x, .bf16, n / slots, D),                        int(D),
++            s.t2(pick, .i32, n / slots, slots),                  s.t2(b.suh[0], .f16, E, D),
++            s.t2(b.suh[1], .f16, E, D),                          s.t2(r.z.ptr + size * at * D, dt, n, D),
++            s.t2(r.z.ptr + size * (r.pairs + at) * D, dt, n, D), int(D),
++            int(slots),                                          int(n),
++            int(2),                                              t1(b.scales(r, 0) + 4 * at, .f32),
++            t1(b.scales(r, 1) + 4 * at, .f32),
++        };
++        try b.call("rot", args[0..if (packed_bytes) 13 else 11]);
++    }
++
++    fn scales(_: *const Block, r: *const Room, up: usize) u64 {
++        return r.z.ptr + std.mem.alignForward(usize, 2 * r.pairs * D, 256) + 4 * up * r.pairs;
++    }
++
++    /// Plan, gate / up and down over every pair of `r`; the outputs lie over the inputs, as in the server.
++    fn experts(b: *const Block, r: *const Room, pick: u64, alone: bool) !void {
++        var s: Shapes = .{};
++        const o = b.k.experts(b.stream);
++        const P = r.pairs;
++        const packed_bytes = b.fp8 and !alone;
++        const size: usize = if (packed_bytes) 1 else 2;
++        const dt: DType = if (packed_bytes) .i8 else .f16;
++        try b.ticket.fill8(0, b.stream.handle);
++        try o.gmPlan(pick, P, E, 64, r.plan[0].ptr, r.plan[1].ptr, r.plan[2].ptr, r.plan[3].ptr, r.plan[4].ptr);
++        const gu = [_]Arg{
++            s.t2(r.z.ptr, dt, P, D),   s.t2(r.z.ptr + size * P * D, dt, P, D), t1(b.gate.table.ptr, .i64), t1(b.up.table.ptr, .i64),
++            t1(b.k2g, .i32),           t1(r.plan[0].ptr, .i32),                t1(r.plan[1].ptr, .i32),    t1(r.plan[2].ptr, .i32),
++            t1(r.plan[3].ptr, .i32),   t1(r.plan[4].ptr, .i32),                t1(b.ticket.ptr, .i32),     s.t2(b.svh_g, .f16, E, I),
++            s.t2(b.svh_u, .f16, E, I), s.t2(b.suh_d, .f16, E, I),              s.t2(r.xd.ptr, .f16, P, I), int(D),
++            int(I),                    .{ .boolean = false },                  int(1),                     .{ .boolean = true },
++            .{ .float = 10.0 },        .{ .boolean = true },                   t1(b.scales(r, 0), .f32),   t1(b.scales(r, 1), .f32),
++        };
++        try b.call("gateup2", gu[0..if (packed_bytes) 24 else 22]);
++        try b.call("down2", &.{
++            s.t2(r.xd.ptr, .f16, P, I),               t1(b.down.table.ptr, .i64), t1(b.k2d, .i32),                                 t1(r.plan[0].ptr, .i32),
++            t1(r.plan[1].ptr, .i32),                  t1(r.plan[2].ptr, .i32),    t1(r.plan[3].ptr, .i32),                         t1(r.plan[4].ptr, .i32),
++            t1(b.ticket.ptr + 4 * down_ticket, .i32), s.t2(b.svh_d, .f16, E, D),  s.t2(r.z.ptr, if (b.fp8) .bf16 else .f32, P, D), int(I),
++            int(D),                                   int(0),                     .{ .boolean = true },                            .{ .boolean = true },
++        });
++    }
++};
++
++fn elapsed(d: *const cuda.Driver, stream: cuda.Stream, reps: usize, ctx: anytype) !f32 {
++    var a = try cuda.Event.init(d, true);
++    defer a.deinit();
++    var b = try cuda.Event.init(d, true);
++    defer b.deinit();
++    var ms: [64]f32 = undefined;
++    const n = @min(reps, ms.len);
++    try ctx.run();
++    for (ms[0..n]) |*x| {
++        try a.record(stream);
++        try ctx.run();
++        try b.record(stream);
++        try b.synchronize();
++        x.* = try cuda.Event.elapsedMs(a, b);
++    }
++    return base.median(ms[0..n]);
++}
++
++/// Members of `rows` rows each, one after another.
++const Work = struct {
++    b: *const Block,
++    rows: []const usize,
++    x: u64,
++    pick: u64,
++    rooms: []const Block.Room, // the members' own, then the group's
++    grouped: bool,
++    wrong: bool = false,
++
++    fn run(w: Work) !void {
++        const all = &w.rooms[w.rooms.len - 1];
++        var at: usize = 0;
++        for (w.rows, 0..) |n, m| {
++            // `wrong`: every member after the first rotated from the first one's rows
++            const x = w.x + if (w.wrong) 0 else 2 * at * D;
++            const pick = w.pick + 4 * at * slots;
++            if (w.grouped) try w.b.rotate(all, x, pick, n * slots, at * slots, false) else {
++                try w.b.rotate(&w.rooms[m], x, pick, n * slots, 0, true);
++                try w.b.experts(&w.rooms[m], pick, true);
++            }
++            at += n;
++        }
++        if (w.grouped) try w.b.experts(all, w.pick, false);
++    }
++};
++
++/// Whether every member's outputs in the group are the bytes of the member alone.
++fn same(gpa: std.mem.Allocator, w: Work, y_size: usize) !bool {
++    var at: usize = 0;
++    const all = w.rooms[w.rooms.len - 1];
++    var equal = true;
++    for (w.rows, 0..) |n, m| {
++        const bytes = n * slots * D * y_size;
++        const a = try gpa.alloc(u8, bytes);
++        defer gpa.free(a);
++        const g = try gpa.alloc(u8, bytes);
++        defer gpa.free(g);
++        try w.rooms[m].z.download(0, a);
++        try all.z.download(at * slots * D * y_size, g);
++        // outputs of nothing would be equal too
++        if (std.mem.allEqual(u8, a, a[0])) return error.EmptyOutput;
++        equal = equal and std.mem.eql(u8, a, g);
++        at += n;
++    }
++    return equal;
++}
++
++/// `k2`: a width in half bits for every expert ("6": 3 bits); null: 2, 3, 4 and 5 bits mixed.
++pub fn run(gpu: Gpu, k: *const dsv41.Kernels, reps_arg: ?[]const u8, k2_arg: ?[]const u8) !void {
++    const gpa = gpu.gpa;
++    const d = gpu.d;
++    const reps: usize = if (reps_arg) |r| try std.fmt.parseInt(usize, r, 10) else 9;
++    var stream = try cuda.Stream.init(d, false);
++    defer stream.deinit();
++    const fp8 = k.experts(stream).f.gm_fp8 != null;
++    var rng: base.Rng = .{ .s = 0x9e3779b97f4a7c15 };
++    const mixed = [_]u32{ 4, 6, 8, 10 };
++    var kg: [E]u32 = undefined;
++    var kd: [E]u32 = undefined;
++    for (0..E) |e| {
++        kg[e] = if (k2_arg) |s| try std.fmt.parseInt(u32, s, 10) else mixed[e % 4];
++        kd[e] = if (k2_arg) |s| try std.fmt.parseInt(u32, s, 10) else mixed[(e / 4) % 4];
++    }
++    var gate = try base.Mats.init(gpa, d, &rng, &kg, D, I);
++    defer gate.deinit();
++    var up = try base.Mats.init(gpa, d, &rng, &kg, D, I);
++    defer up.deinit();
++    var down = try base.Mats.init(gpa, d, &rng, &kd, I, D);
++    defer down.deinit();
++    var kg_d = try Buf.fromHost(d, std.mem.sliceAsBytes(&kg));
++    defer kg_d.free();
++    var kd_d = try Buf.fromHost(d, std.mem.sliceAsBytes(&kd));
++    defer kd_d.free();
++    var h: [6]Buf = undefined;
++    for (&h, [_]usize{ D, D, I, I, I, D }, [_][2]f32{ .{ 0.5, 1.5 }, .{ 0.5, 1.5 }, .{ 0.01, 0.03 }, .{ 0.01, 0.03 }, .{ 0.5, 1.5 }, .{ 0.01, 0.03 } }) |*b, n, r| b.* = try base.halves(gpa, d, &rng, E * n, r[0], r[1]);
++    defer for (&h) |*b| b.free();
++    var ticket = try Buf.alloc(d, 4 * 2 * down_ticket);
++    defer ticket.free();
++    const b: Block = .{ .k = k, .stream = stream, .fp8 = fp8, .gate = &gate, .up = &up, .down = &down, .k2g = kg_d.ptr, .k2d = kd_d.ptr, .suh = .{ h[0].ptr, h[1].ptr }, .svh_g = h[2].ptr, .svh_u = h[3].ptr, .suh_d = h[4].ptr, .svh_d = h[5].ptr, .ticket = ticket };
++    const total_max = 8192;
++    // rows in BF16, the upper half of an FP32 in (-1, 1)
++    const xh = try gpa.alloc(u16, total_max * D);
++    defer gpa.free(xh);
++    for (xh) |*v| v.* = @truncate(@as(u32, @bitCast(@as(f32, 2.0 * rng.unit() - 1.0))) >> 16);
++    var x = try Buf.fromHost(d, std.mem.sliceAsBytes(xh));
++    defer x.free();
++    const ph = try gpa.alloc(i32, total_max * slots);
++    defer gpa.free(ph);
++    for (0..total_max) |r| {
++        var n: usize = 0;
++        while (n < slots) {
++            const e: i32 = @intCast(rng.next() % E);
++            if (std.mem.indexOfScalar(i32, ph[r * slots ..][0..n], e) != null) continue;
++            ph[r * slots + n] = e;
++            n += 1;
++        }
++    }
++    var pick = try Buf.fromHost(d, std.mem.sliceAsBytes(ph));
++    defer pick.free();
++    const y_size: usize = if (fp8) 2 else 4;
++    std.debug.print("x3gm-group: {s} inputs, {s}, {d} reps (median)\n", .{ if (fp8) "8-bit" else "16-bit", k2_arg orelse "2 to 5 bits mixed", reps });
++    for ([_][]const usize{ &.{ 2048, 2048 }, &.{ 2048, 2048, 2048, 2048 }, &.{ 2048, 2048, 2048, 300 }, &.{ 2048, 256 } }) |rows| {
++        var rooms: [5]Block.Room = undefined;
++        var made: usize = 0;
++        defer for (rooms[0..made]) |*r| r.free();
++        var total: usize = 0;
++        for (rows) |n| {
++            rooms[made] = try .init(d, n * slots);
++            made += 1;
++            total += n;
++        }
++        rooms[made] = try .init(d, total * slots);
++        made += 1;
++        var w: Work = .{ .b = &b, .rows = rows, .x = x.ptr, .pick = pick.ptr, .rooms = rooms[0..made], .grouped = false };
++        const alone = try elapsed(d, stream, reps, w);
++        w.grouped = true;
++        const together = try elapsed(d, stream, reps, w);
++        try stream.synchronize();
++        const ok = try same(gpa, w, y_size);
++        w.wrong = true;
++        try w.run();
++        try stream.synchronize();
++        const told = !try same(gpa, w, y_size);
++        std.debug.print("RESULT {d} members, {d} rows: alone {d:.3} ms, together {d:.3} ms ({d:.1} %), {s}; a wrong member is {s}\n", .{ rows.len, total, alone, together, 100.0 * (together - alone) / alone, if (ok) "BITEXACT" else "DIFFERENT", if (told) "told" else "NOT TOLD" });
++        try check.expect(ok and told, "x3gm-group: {d} members, {d} rows", .{ rows.len, total });
++    }
++    check.pass("BITEXACT x3gm-group: four groups give every member's bytes alone, {s} inputs", .{if (fp8) "8-bit" else "16-bit"});
++}
+diff --git a/zig/tests/cuda/dsv41_main.zig b/zig/tests/cuda/dsv41_main.zig
+index 0f102f1655..1f36346850 100644
+--- a/zig/tests/cuda/dsv41_main.zig
++++ b/zig/tests/cuda/dsv41_main.zig
+@@ -14,6 +14,7 @@ const mhcdec = @import("deepseek_v41/mhcdec.zig");
+ const mhc_probe = @import("deepseek_v41/mhc_probe.zig");
+ const mhc_alloc = @import("deepseek_v41/mhc_alloc_bench.zig");
+ const x3gm3_bench = @import("deepseek_v41/x3gm3_bench.zig");
++const x3gm_group = @import("deepseek_v41/x3gm_group.zig");
+ const combine_add = @import("deepseek_v41/combine_add.zig");
+ const stream_rb_bench = @import("deepseek_v41/stream_rb_bench.zig");
+ const lin2_bench = @import("deepseek_v41/lin2_bench.zig");
+@@ -38,6 +39,7 @@ const usage =
+     \\  attn-heads         decode attention at 24 heads (a partial head tile) against a 32-head launch (no fixture)
+     \\  mhc-probe [windows]  the 16-row mHC boundary under cache states, buffer layouts and a cross-stream dependency
+     \\  x3gm3-bench [rows,..] [reps]  x3gm v3 against v2 at the served prefill shapes: bits and time (synthetic data)
++    \\  x3gm-group [reps] [k2]  TF_DSV41_PF_GROUP's experts: members in one pass against each alone, bits and time
+     \\  combine-add        routed combine plus shared add: eager/graph bytes, rounding, bounds and time
+     \\  x3ld-epi [rows,..] [reps]  TF_DSV41_X3LD_EPI: fused x3ld + epilogues, all forms, against the four launches (bits, time)
+     \\  mhc-alloc [windows]  the 16-row mHC boundary's time with buffers per cuMemAlloc / arena / VMM (TF_DSV41_ARENA)
+@@ -112,6 +114,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
+     if (std.mem.eql(u8, cmd, "switch-bits")) return switch_bits.run(gpu, &k, try arg(rest, 0), rest[1..]);
+     if (std.mem.eql(u8, cmd, "lin2")) return lin2_bench.run(gpu, &k, if (rest.len > 0) rest[0] else null);
+     if (std.mem.eql(u8, cmd, "x3gm3-bench")) return x3gm3_bench.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null);
++    if (std.mem.eql(u8, cmd, "x3gm-group")) return x3gm_group.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null);
+     if (std.mem.eql(u8, cmd, "combine-add")) return combine_add.run(gpu, &k);
+     if (std.mem.eql(u8, cmd, "topk-b")) return topk_b_bench.run(gpu, &k, rest);
+     if (std.mem.eql(u8, cmd, "release-bench")) return release_bench.run(gpu, &k, rest);

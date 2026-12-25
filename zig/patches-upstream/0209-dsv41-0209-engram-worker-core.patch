@@ -1,0 +1,483 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:07:07 +0000
+Subject: [PATCH] dsv41 0209: TF_DSV41_ENGRAM_CPU and _SPIN_US keep the Engram
+ worker off the launch thread's core
+
+The gate's worker and the NVMe keep-alive start on the first Engram window, from the thread that drives the GPU. That
+thread has pinned itself to one core by then and spins there; a new thread inherits its creator's cores. So the worker
+reads a round's rows only while that core is taken from the thread that launches the round.
+
+TF_DSV41_ENGRAM_CPU=auto: the worker on the other fast cores, the keep-alive on the slow ones, never on TF_TP_ROCE_CPU.
+TF_DSV41_ENGRAM_SPIN_US=<0..20000>: how long the worker watches for the next round before it sleeps (a sleeping core
+needs up to 0.4 ms to come back). Both off by default: the threads start where they start today. No row's bytes change.
+---
+ docs/environment-names.md                     |   2 +
+ docs/environment.md                           |   2 +
+ zig/build/dsv41_draft.zig                     |   2 +
+ zig/src/families/deepseek_v41/engram_cpu.zig  | 185 ++++++++++++++++++
+ zig/src/families/deepseek_v41/engram_gate.zig |  85 +++++++-
+ .../deepseek_v41/engram_rows_linux.zig        |   2 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/shared_test.zig |   1 +
+ zig/src/platform/environment_dsv41_rules.zig  |   2 +
+ 9 files changed, 280 insertions(+), 3 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/engram_cpu.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 779c50b9fa..5cb5933d4b 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -400,6 +400,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_DSPARK_BLOCK` | tool, test | other |
+ | `TF_DSV41_ENGRAM_AIO` | tool, test | other |
+ | `TF_DSV41_ENGRAM_CACHE` | tool, test | other |
++| `TF_DSV41_ENGRAM_CPU` | tool, test | other |
+ | `TF_DSV41_ENGRAM_DIR` | tool, test | loads |
+ | `TF_DSV41_ENGRAM_GATE` | tool, test | other |
+ | `TF_DSV41_ENGRAM_GATE_ROWS` | tool, test | other |
+@@ -409,6 +410,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_ENGRAM_QD` | tool, test | other |
+ | `TF_DSV41_ENGRAM_READERS` | tool, test | other |
+ | `TF_DSV41_ENGRAM_REAP_BATCH` | tool, test | other |
++| `TF_DSV41_ENGRAM_SPIN_US` | tool, test | other |
+ | `TF_DSV41_ENGRAM_URING` | tool, test | other |
+ | `TF_DSV41_ENGRAM_VERIFY` | tool, test | other |
+ | `TF_DSV41_ENGRAM_WAIT_S` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 7130a9038e..fbba2a2907 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -603,6 +603,8 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ENGRAM_GATE_ROWS` | a whole count 1..4294967295 (default 128) |
+ | `TF_DSV41_ENGRAM_GATE_TIMEOUT_S` | a finite number from 0 to 9223372036 (default 30) |
+ | `TF_DSV41_ENGRAM_WAIT_S` | a finite number from 0 to 18446744073 (default 300) |
++| `TF_DSV41_ENGRAM_CPU` | auto or off (default off). auto: the Engram gate's worker leaves the launch thread's pinned core for the other fast cores, the NVMe keep-alive for the slow ones. The reader threads used where io_uring is not allowed stay on the launch core |
++| `TF_DSV41_ENGRAM_SPIN_US` | a whole count of microseconds from 0 to 20000 (default 0): how long the gate's worker watches for the next round before it sleeps. Above 0 it needs `TF_DSV41_ENGRAM_CPU=auto`; without it the start is refused |
+ | `TF_DSV41_ENGRAM_X8` | 0 or 1 (default 0). 1: the Engram projection's matrices are also held in 8 bits, every value exact, for windows of 2 to 16 rows (one row stays on cuBLASLt, which adds up in another order there); about 157 MB more a rank. The start is refused if a value does not fit or if one output byte differs from cuBLASLt's at any of the 15 row counts |
+ | `TF_DSV41_GRAPHS_MAX` | a whole graph-cache maximum from 0 to 2147483647 (unset: 48; blank refused) |
+ | `TF_DSV41_PROGRAMS_MAX` | a whole host-program maximum per cache (row and decode) from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited; blank refused) |
+diff --git a/zig/build/dsv41_draft.zig b/zig/build/dsv41_draft.zig
+index ac33389a34..2e2ce5aec3 100644
+--- a/zig/build/dsv41_draft.zig
++++ b/zig/build/dsv41_draft.zig
+@@ -42,6 +42,8 @@ pub fn steps(b: *std.Build) void {
+             b.step("test-dsv41-device-host", "Host checks of actual row and device plans, no device work").dependOn(&b.addRunArtifact(tests).step);
+             const selected = b.addTest(.{ .root_module = root, .filters = &.{ "layer hash:", "Draft state:", "row mode:", "session protocol:", "restore identity:" } });
+             b.step("test-dsv41-diagnostic-integration-host", "DeepSeek trace, row and session integration without the full AOT enumeration").dependOn(&b.addRunArtifact(selected).step);
++            const gate = b.addTest(.{ .root_module = root, .filters = &.{ "engram gate:", "engram cores:" } });
++            b.step("test-dsv41-engram-gate-host", "The Engram gate's worker, its cores and its watch, without devices").dependOn(&b.addRunArtifact(gate).step);
+             const stall = b.addTest(.{ .root_module = root, .filters = &.{ "token recorder:", "round progress:", "snapshot stall:", "KV union stall:" } });
+             b.step("test-dsv41-stall-host", "DeepSeek stall progress, recorder forwarding and refusal ownership without devices").dependOn(&b.addRunArtifact(stall).step);
+             const snapshots = b.addTest(.{ .root_module = root, .filters = &.{ "Snapshot state: blob allocation", "Snapshot state: parking peak" } });
+diff --git a/zig/src/families/deepseek_v41/engram_cpu.zig b/zig/src/families/deepseek_v41/engram_cpu.zig
+new file mode 100644
+index 0000000000..f52eb69d24
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_cpu.zig
+@@ -0,0 +1,185 @@
++//! TF_DSV41_ENGRAM_CPU: which cores the Engram gate's worker and the NVMe keep-alive run on.
++//!
++//! Both threads start on the first Engram window, from the thread that drives the GPU. That thread has pinned itself to
++//! one core by then (TF_TP_PLAN_PIN) and spins there, and a new thread inherits its creator's cores: without this
++//! setting the worker reads a round's rows only while that core is taken from the thread that launches the round.
++const std = @import("std");
++const linux = std.os.linux;
++const is_linux = @import("builtin").os.tag == .linux;
++
++pub const Set = linux.cpu_set_t;
++pub const Mode = enum { off, auto };
++/// fast: the worker, whose rows a launched window waits for. slow: the keep-alive, which nothing waits for.
++pub const Kind = enum { fast, slow };
++const bits = @bitSizeOf(usize);
++
++pub fn mode() !Mode {
++    const raw = @import("sys").environment.rawText("TF_DSV41_ENGRAM_CPU") orelse return .off;
++    const v = std.mem.trim(u8, raw, " \t");
++    if (v.len == 0) return .off;
++    return std.meta.stringToEnum(Mode, v) orelse error.InvalidEnvironment;
++}
++
++fn has(s: *const Set, cpu: usize) bool {
++    return s[cpu / bits] >> @intCast(cpu % bits) & 1 == 1;
++}
++
++fn add(s: *Set, cpu: usize) void {
++    s[cpu / bits] |= @as(usize, 1) << @intCast(cpu % bits);
++}
++
++fn count(s: *const Set) usize {
++    var n: usize = 0;
++    for (s) |w| n += @popCount(w);
++    return n;
++}
++
++/// The cores for `kind` among `capacity` (0: no such core or not allowed), without those in `taken`. A core is fast at
++/// 90 % of the largest capacity. All alike: every core left serves both kinds.
++pub fn choose(kind: Kind, capacity: []const u32, taken: *const Set) error{NoCpu}!Set {
++    const top = std.mem.max(u32, capacity);
++    const least = blk: {
++        var m: u32 = std.math.maxInt(u32);
++        for (capacity) |c| if (c > 0) {
++            m = @min(m, c);
++        };
++        break :blk m;
++    };
++    const mixed = 10 * @as(u64, least) < 9 * @as(u64, top);
++    var out: Set = @splat(0);
++    for (capacity, 0..) |c, cpu| {
++        if (c == 0 or has(taken, cpu)) continue;
++        const fast = 10 * @as(u64, c) >= 9 * @as(u64, top);
++        if (!mixed or fast == (kind == .fast)) add(&out, cpu);
++    }
++    return if (count(&out) == 0) error.NoCpu else out;
++}
++
++/// While open, the calling thread runs on the chosen cores, so a thread spawned inside inherits them; `leave` puts the
++/// caller back. Off: nothing is read or changed.
++pub const Guard = struct {
++    before: ?Set = null,
++
++    pub fn enter(kind: Kind) !Guard {
++        if (comptime !is_linux) return .{};
++        if (try mode() == .off) return .{};
++        var before: Set = @splat(0);
++        if (linux.errno(linux.sched_getaffinity(0, @sizeOf(Set), &before)) != .SUCCESS) return error.CpuAffinity;
++        var taken: Set = @splat(0);
++        if (count(&before) == 1) taken = before; // the caller pinned itself: its core is what the thread must leave
++        if (@import("sys").environment.rawText("TF_TP_ROCE_CPU")) |v|
++            if (std.fmt.parseInt(usize, std.mem.trim(u8, v, " "), 10)) |cpu| {
++                if (cpu < linux.CPU_SETSIZE) add(&taken, cpu);
++            } else |_| {}; // auto or off: tp's own check has judged the word
++        var caps: [linux.CPU_SETSIZE]u32 = @splat(0);
++        try capacities(&caps);
++        const set = try choose(kind, &caps, &taken);
++        try linux.sched_setaffinity(0, &set);
++        return .{ .before = before };
++    }
++
++    pub fn leave(g: Guard) void {
++        const s = g.before orelse return;
++        // the caller's own cores, which it held a moment ago: nothing can refuse them but a broken host
++        linux.sched_setaffinity(0, &s) catch |e| std.debug.panic("engram: the calling thread's cores could not be restored ({t})", .{e});
++    }
++};
++
++/// Every online core's cpu_capacity; a host that publishes none (x86): 1024 each.
++fn capacities(out: []u32) !void {
++    var any = false;
++    for (out, 0..) |*c, cpu| {
++        var pb: [80]u8 = undefined;
++        if (!try readable(try std.fmt.bufPrintSentinel(&pb, "/sys/devices/system/cpu/cpu{d}/topology/core_id", .{cpu}, 0), null)) continue;
++        c.* = 1024;
++        var v: u32 = 0;
++        if (try readable(try std.fmt.bufPrintSentinel(&pb, "/sys/devices/system/cpu/cpu{d}/cpu_capacity", .{cpu}, 0), &v)) {
++            if (v == 0) return error.CpuCapacity;
++            c.* = v;
++        }
++        any = true;
++    }
++    if (!any) return error.CpuCapacity;
++}
++
++/// Whether `path` exists, its number into `into`; a file that exists and does not hold one is an error.
++fn readable(path: [:0]const u8, into: ?*u32) !bool {
++    const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
++    switch (linux.errno(rc)) {
++        .SUCCESS => {},
++        .NOENT => return false,
++        else => return error.CpuCapacity,
++    }
++    const fd: i32 = @intCast(rc);
++    defer _ = linux.close(fd);
++    const p = into orelse return true;
++    var b: [16]u8 = undefined;
++    const n = linux.read(fd, &b, b.len);
++    if (linux.errno(n) != .SUCCESS) return error.CpuCapacity;
++    p.* = std.fmt.parseInt(u32, std.mem.trim(u8, b[0..n], " \n"), 10) catch return error.CpuCapacity;
++    return true;
++}
++
++fn setOf(cpus: []const usize) Set {
++    var s: Set = @splat(0);
++    for (cpus) |c| add(&s, c);
++    return s;
++}
++
++test "engram cores: a GB10 with the launch thread on 19 and the poller on 18" {
++    // cpu_capacity as both Sparks publish it (read 2026-12-23): 0-4 718, 5-9 997, 10-14 731, 15-19 1017
++    var caps: [32]u32 = @splat(0);
++    for (0..5) |i| {
++        caps[i] = 718;
++        caps[5 + i] = 997;
++        caps[10 + i] = 731;
++        caps[15 + i] = 1017;
++    }
++    const taken = setOf(&.{ 18, 19 });
++    try std.testing.expectEqual(setOf(&.{ 5, 6, 7, 8, 9, 15, 16, 17 }), try choose(.fast, &caps, &taken));
++    try std.testing.expectEqual(setOf(&.{ 0, 1, 2, 3, 4, 10, 11, 12, 13, 14 }), try choose(.slow, &caps, &taken));
++    // every fast core taken: no slow core stands in for one
++    try std.testing.expectError(error.NoCpu, choose(.fast, &caps, &setOf(&.{ 5, 6, 7, 8, 9, 15, 16, 17, 18, 19 })));
++    // cores all alike serve both kinds
++    const same = [_]u32{ 1024, 1024, 1024, 0 };
++    try std.testing.expectEqual(setOf(&.{ 0, 2 }), try choose(.fast, &same, &setOf(&.{1})));
++    try std.testing.expectEqual(setOf(&.{ 0, 2 }), try choose(.slow, &same, &setOf(&.{1})));
++}
++
++extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++
++test "engram cores: a thread born of a pinned one leaves its core only when asked, and the caller returns to it" {
++    if (comptime !is_linux) return error.SkipZigTest;
++    var before: Set = @splat(0);
++    _ = linux.sched_getaffinity(0, @sizeOf(Set), &before);
++    if (count(&before) < 2) return error.SkipZigTest;
++    defer linux.sched_setaffinity(0, &before) catch {};
++    defer _ = unsetenv("TF_DSV41_ENGRAM_CPU");
++    const mine: usize = for (0..linux.CPU_SETSIZE) |c| {
++        if (has(&before, c)) break c;
++    } else unreachable;
++    const pinned = setOf(&.{mine});
++    try linux.sched_setaffinity(0, &pinned);
++    const Child = struct {
++        fn run(out: *Set) void {
++            _ = linux.sched_getaffinity(0, @sizeOf(Set), out);
++        }
++    };
++    inline for (.{ .{ "", true }, .{ "off", true }, .{ "auto", false } }) |case| {
++        _ = setenv("TF_DSV41_ENGRAM_CPU", case[0], 1);
++        var child: Set = @splat(0);
++        {
++            const g = try Guard.enter(.fast);
++            defer g.leave();
++            const t = try std.Thread.spawn(.{}, Child.run, .{&child});
++            t.join();
++        }
++        try std.testing.expectEqual(case[1], has(&child, mine));
++        var now: Set = @splat(0);
++        _ = linux.sched_getaffinity(0, @sizeOf(Set), &now);
++        try std.testing.expectEqual(pinned, now);
++    }
++    _ = setenv("TF_DSV41_ENGRAM_CPU", "fast", 1);
++    try std.testing.expectError(error.InvalidEnvironment, Guard.enter(.fast));
++}
+diff --git a/zig/src/families/deepseek_v41/engram_gate.zig b/zig/src/families/deepseek_v41/engram_gate.zig
+index 23a933b483..d06f78f466 100644
+--- a/zig/src/families/deepseek_v41/engram_gate.zig
++++ b/zig/src/families/deepseek_v41/engram_gate.zig
+@@ -17,6 +17,8 @@ pub const Settings = struct {
+     rows: u32 = 128,
+     timeout_ns: i64 = 30 * std.time.ns_per_s,
+     wait_ns: u64 = 300 * std.time.ns_per_s,
++    /// TF_DSV41_ENGRAM_SPIN_US: after a warm job the worker watches for the next one this long before it sleeps (0: sleeps)
++    spin_ns: u64 = 0,
+ };
+ 
+ pub fn settings() !Settings {
+@@ -25,6 +27,9 @@ pub fn settings() !Settings {
+     s.rows = try @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_GATE_ROWS", s.rows);
+     s.timeout_ns = @intFromFloat(1e9 * try @import("sys").environment.read(f64, "TF_DSV41_ENGRAM_GATE_TIMEOUT_S", 30));
+     s.wait_ns = @intFromFloat(1e9 * try @import("sys").environment.read(f64, "TF_DSV41_ENGRAM_WAIT_S", 300));
++    s.spin_ns = @as(u64, try @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_SPIN_US", 0)) * std.time.ns_per_us;
++    // without cores of its own the worker would watch on the launch thread's core
++    if (s.spin_ns > 0 and try @import("engram_cpu.zig").mode() == .off) return error.InvalidEnvironment;
+     return s;
+ }
+ 
+@@ -92,6 +97,9 @@ pub const Gate = struct {
+     done: std.c.pthread_cond_t = .{},
+     jobs: std.ArrayList(*Job) = .empty,
+     stop: bool = false,
++    /// rung by every push and by close: what a watching worker reads without the lock
++    bell: std.atomic.Value(u32) = .init(0),
++    spin_ns: u64 = 0,
+     thread: ?std.Thread = null,
+     seq: u64 = 0,
+     /// the round the control word names (owned until the next arm)
+@@ -121,10 +129,12 @@ pub const Gate = struct {
+         const g = try a.create(Gate);
+         errdefer a.destroy(g);
+         const cols = host.headShard(rank, world)[1] * dim;
+-        g.* = .{ .a = a, .host = host, .src = src, .layers = try a.dupe(u32, layers), .rank = rank, .world = world, .dim = dim, .cols = cols, .rows = s.rows, .timeout_ns = s.timeout_ns, .wait_ns = s.wait_ns, .mem = mem };
++        g.* = .{ .a = a, .host = host, .src = src, .layers = try a.dupe(u32, layers), .rank = rank, .world = world, .dim = dim, .cols = cols, .rows = s.rows, .timeout_ns = s.timeout_ns, .wait_ns = s.wait_ns, .spin_ns = s.spin_ns, .mem = mem };
+         g.stats.prof = try @import("sys").environment.read(bool, "TF_DSV41_WIN_PROF", false);
+         if (mem.ctl.len < ctl_n or mem.staging.len < 2 * layers.len * s.rows * cols) return error.BadEngramGate;
+         @memset(mem.ctl, 0);
++        const cores = try @import("engram_cpu.zig").Guard.enter(.fast);
++        defer cores.leave();
+         g.thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, loop, .{g});
+         return g;
+     }
+@@ -165,6 +175,7 @@ pub const Gate = struct {
+     pub fn close(g: *Gate) void {
+         _ = std.c.pthread_mutex_lock(&g.mu);
+         g.stop = true;
++        _ = g.bell.fetchAdd(1, .release);
+         _ = std.c.pthread_cond_broadcast(&g.work);
+         _ = std.c.pthread_mutex_unlock(&g.mu);
+         if (g.thread) |t| t.join();
+@@ -246,6 +257,7 @@ pub const Gate = struct {
+             j.finished = true;
+             return;
+         };
++        _ = g.bell.fetchAdd(1, .release);
+         _ = std.c.pthread_cond_broadcast(&g.work);
+     }
+ 
+@@ -335,6 +347,16 @@ pub const Gate = struct {
+ 
+     // -- the worker ------------------------------------------------------------------------------------------------
+ 
++    /// Watches the bell for up to `spin_ns`: a sleeping core can take 433 us to wake (a Spark's deepest idle state), and
++    /// between a warm job and the window it was for there is less time than that to lose.
++    fn watch(g: *Gate, seen: u32) void {
++        const end = nowNs() + g.spin_ns;
++        while (g.bell.load(.acquire) == seen) {
++            for (0..64) |_| std.atomic.spinLoopHint();
++            if (nowNs() >= end) return;
++        }
++    }
++
+     fn loop(g: *Gate) void {
+         while (true) {
+             _ = std.c.pthread_mutex_lock(&g.mu);
+@@ -352,6 +374,8 @@ pub const Gate = struct {
+                 }
+             }
+             const j = g.jobs.orderedRemove(pick);
++            const seen = g.bell.load(.monotonic); // under the lock: every push up to here is in the queue
++            const alone = g.jobs.items.len == 0 and !g.stop; // a close that rang before `seen` rings no more
+             _ = std.c.pthread_mutex_unlock(&g.mu);
+             g.run(j) catch |e| {
+                 j.failed = e;
+@@ -365,6 +389,7 @@ pub const Gate = struct {
+             _ = std.c.pthread_cond_broadcast(&g.done);
+             _ = std.c.pthread_mutex_unlock(&g.mu);
+             if (warm_job) j.free(g.a); // nobody waits on a warm job
++            if (warm_job and alone and g.spin_ns > 0) g.watch(seen);
+         }
+     }
+ 
+@@ -548,6 +573,62 @@ fn fixtureHost(a: std.mem.Allocator, ids_buf: []u32) !struct { h: eh.Host, bytes
+ }
+ 
+ test "engram gate: the worker stages the old path's rows (row mode padding included), publishes in order, and a failed read still raises every flag" {
++    try gateRounds(0);
++}
++
++test "engram gate: the same rounds with a worker that watches for its next job" {
++    try gateRounds(5 * std.time.ns_per_ms);
++}
++
++test "engram gate: a watching worker takes the next job, and a close, at once" {
++    const a = std.heap.c_allocator;
++    var ids_buf: [eh.max_layers]u32 = undefined;
++    const fh = try fixtureHost(a, &ids_buf);
++    defer a.free(fh.bytes);
++    const h = &fh.h;
++    var fake: FakeRows = .{};
++    // a watch far longer than the test may take: only the bell ends it
++    const s: Settings = .{ .on = true, .rows = 4, .spin_ns = 60 * std.time.ns_per_s };
++    const cols = h.headShard(0, 2)[1] * 32;
++    const ctl = try a.alloc(i64, ctl_n);
++    defer a.free(ctl);
++    const staging = try a.alloc(u16, 2 * h.layer_ids.len * s.rows * cols);
++    defer a.free(staging);
++    const items = [_]Item{.{ .ids = &.{ 5, 9 }, .tail = &.{ 1, 2 } }};
++    const t0 = Gate.nowNs();
++    const g = try Gate.init(a, h, fake.source(), h.layer_ids, 0, 2, 32, s, .{ .ctl = ctl, .staging = staging });
++    for (0..50) |_| {
++        g.warm(&items);
++        try g.arm(&items, 2);
++        try g.check();
++    }
++    g.warm(&items);
++    g.close();
++    try testing.expect(Gate.nowNs() - t0 < 30 * std.time.ns_per_s);
++}
++
++test "engram gate: a watch is refused at start unless the worker has cores of its own" {
++    const env = struct {
++        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++    };
++    defer inline for (.{ "TF_DSV41_ENGRAM_GATE", "TF_DSV41_ENGRAM_SPIN_US", "TF_DSV41_ENGRAM_CPU" }) |k| {
++        _ = env.unsetenv(k);
++    };
++    _ = env.setenv("TF_DSV41_ENGRAM_GATE", "1", 1);
++    _ = env.setenv("TF_DSV41_ENGRAM_SPIN_US", "5000", 1);
++    _ = env.unsetenv("TF_DSV41_ENGRAM_CPU");
++    try testing.expectError(error.InvalidEnvironment, settings());
++    _ = env.setenv("TF_DSV41_ENGRAM_CPU", "off", 1);
++    try testing.expectError(error.InvalidEnvironment, settings());
++    _ = env.setenv("TF_DSV41_ENGRAM_CPU", "auto", 1);
++    try testing.expectEqual(5 * std.time.ns_per_ms, (try settings()).spin_ns);
++    _ = env.setenv("TF_DSV41_ENGRAM_SPIN_US", "0", 1);
++    _ = env.unsetenv("TF_DSV41_ENGRAM_CPU");
++    try testing.expectEqual(0, (try settings()).spin_ns);
++}
++
++fn gateRounds(spin_ns: u64) !void {
+     const a = std.heap.c_allocator;
+     var ids_buf: [eh.max_layers]u32 = undefined;
+     const fh = try fixtureHost(a, &ids_buf);
+@@ -556,7 +637,7 @@ test "engram gate: the worker stages the old path's rows (row mode padding inclu
+     const dim: usize = 32;
+     const layers = h.layer_ids;
+     var fake: FakeRows = .{};
+-    const s: Settings = .{ .on = true, .rows = 16 };
++    const s: Settings = .{ .on = true, .rows = 16, .spin_ns = spin_ns };
+     const cols = h.headShard(0, 2)[1] * dim;
+     const ctl = try a.alloc(i64, ctl_n);
+     defer a.free(ctl);
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index 3514fd4256..f99c6ecc6e 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -109,6 +109,8 @@ pub const Rows = struct {
+         };
+         const ka_ms = engram_io.keepaliveMsEnv() catch 25;
+         if (ka_ms > 0) if (keepaliveFd(r.tables, release != null)) |fd| {
++            const cores = try @import("engram_cpu.zig").Guard.enter(.slow);
++            defer cores.leave();
+             r.ka = engram_io.Keepalive.start(gpa, fd, &r.last_io_ns, ka_ms) catch |e| blk: {
+                 if (!quiet) std.log.scoped(.dsv41).warn("engram: keepalive start failed ({t}); continuing without keepalive", .{e});
+                 break :blk null;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index ea4c89b8fc..8ee01536b6 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 134, 77, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 134, 78, 45, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/shared_test.zig b/zig/src/families/deepseek_v41/shared_test.zig
+index d9f2f7a755..20e03c0269 100644
+--- a/zig/src/families/deepseek_v41/shared_test.zig
++++ b/zig/src/families/deepseek_v41/shared_test.zig
+@@ -16,6 +16,7 @@ test {
+     std.testing.refAllDecls(@import("phases.zig"));
+     _ = @import("engram_boundary_test.zig");
+     _ = @import("engram_start_test.zig");
++    if (@import("builtin").os.tag == .linux) _ = @import("engram_cpu.zig");
+     _ = @import("engram_recovery_test.zig");
+     _ = @import("ced.zig");
+     _ = @import("suffix_test.zig");
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index ce4abc9824..d15f9e0372 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -157,6 +157,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ENGRAM_VERIFY", .scope = .metal, .kind = .word, .words = &.{ "sample", "full" }, .forms = "sample or full (full also checks every byte of the Engram tables at boot)" },
+     .{ .name = "TF_DSV41_ENGRAM_CACHE", .scope = .dsv41, .kind = .u32, .forms = "a whole Engram record count a layer from 0 to 4294967295 (default 4194304)" },
+     .{ .name = "TF_DSV41_ENGRAM_KEEPALIVE_MS", .scope = .dsv41, .kind = .u32, .max = 5000, .forms = "active-inference NVMe APST keepalive interval in ms (default 25; 0 disables)" },
++    .{ .name = "TF_DSV41_ENGRAM_CPU", .scope = .dsv41, .kind = .word, .trim = " \t", .words = &.{ "auto", "off" }, .forms = "auto or off (auto: the Engram worker on a fast core of its own, the NVMe keep-alive on a slow one; default off)" },
++    .{ .name = "TF_DSV41_ENGRAM_SPIN_US", .scope = .dsv41, .kind = .u32, .max = 20000, .forms = "microseconds from 0 to 20000 the Engram worker watches for the next job after reading ahead (default 0)" },
+     .{ .name = "TF_DSV41_MARKOV_GPU", .scope = .metal, .kind = .flag, .forms = "0 or 1 (0 draws DSpark drafts on the host from each row's 64 best logits; default 1)" },
+     .{ .name = "TF_DSV41_MARKOV_TOPK", .scope = .metal, .kind = .u32, .max = 256, .forms = "0 (full-vocab GPU chain only) or 1 to 256 top-K candidates for filtered GPU Markov sampling (default 64)" },
+     .{ .name = "TF_DSV41_MARKOV_FULL", .scope = .dsv41, .kind = .u32, .max = 2, .forms = "0 (off), 1 (FULL3), or 2 (FULL3+FULL5 graphed two-rank full-vocab Markov-Gumbel chain; default 2)" },

@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:47:07 -0500
+Subject: [PATCH 253/263] dsv41 0253: TF_DSV41_GM_FP8_WIDE, down runs two
+ blocks an SM
+
+0228 again: its down kernel missed an SM's shared memory by 64 bytes. With it 128 rows a pass is faster than the recipe's GM_GU2, and it is served.
+MEASURED on a GB10 at 8,192 rows: 1.24 to 1.52 ms a layer less, the same bytes.
+---
+ docs/environment.md                                |  2 +-
+ zig/kernels/cuda/exl3_block/x3gm_fp8.cuh           |  9 ++++++---
+ zig/src/cuda/exl3_block_x3gm.zig                   | 14 +++++++++++---
+ .../families/deepseek_v41/serve_knobs_apply.zig    |  2 +-
+ 4 files changed, 19 insertions(+), 8 deletions(-)
+
+diff --git a/docs/environment.md b/docs/environment.md
+index 7c54c82860..230d2d653c 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -664,7 +664,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PROMPT_LOGPROBS_WRITE` | 0 to 16384 (default 0). Rows: of a scored prompt at least four times as long, the last this many tokens are scored through writing windows of three tokens, as a reply is written, instead of as a prompt is read; so a switch that acts in writing only (`TF_DSV41_EXPERT_TOPP`) shows in their values. Needs `TF_DSV41_PROMPT_LOGPROBS=1` |
+ | `TF_DSV41_GM_AHEAD` | 0 or 1 (default 0). 1: the expert kernels that read a prompt ask for their weights 4 (gate/up) and 8 (down) stages ahead, into the GPU's L2 (`cp.async.bulk.prefetch.L2`, sm_90 and later); on a Spark's GB10 a layer's experts take 20 % less time. The same bits. Needs `TF_DSV41_GM_V3=1`; the 128-member gate/up of `TF_DSV41_GM_GU2` has no such kernel |
+ | `TF_DSV41_GM_FP8_AHEAD` | 0 or 1 (default 0). 1: the 8-bit expert kernels of `TF_DSV41_PF_MOE_FP8=1` ask for their weights 4 (gate/up) and 8 (down) stages ahead, into the GPU's L2, as `TF_DSV41_GM_AHEAD` does for the 16-bit ones. The same bits as without it. Refused without the 8-bit kernels |
+-| `TF_DSV41_GM_FP8_WIDE` | a whole count of rows 0 or 1024..16384, a multiple of 256 (default 0). From this many rows in one expert call on, the 8-bit gate/up and down kernels of `TF_DSV41_PF_MOE_FP8=1` take 128 members a pass over one plan, so a well-filled expert is decoded half as often. The same bits. Needs `TF_DSV41_GM_V2=1` and `TF_DSV41_PF_MOE_BF16_Y=1` |
++| `TF_DSV41_GM_FP8_WIDE` | a whole count of rows 0 or 1024..16384, a multiple of 256 (default 0). From this many rows in one expert call on, the 8-bit gate/up and down kernels of `TF_DSV41_PF_MOE_FP8=1` take 128 members a pass over one plan, so a well-filled expert is decoded half as often; down runs two blocks an SM. On a Spark 4096 is the lower limit that pays. The same bits. Needs `TF_DSV41_GM_V2=1` and `TF_DSV41_PF_MOE_BF16_Y=1` |
+ | `TF_DSV41_GM_GU2` | 0 or 1 |
+ | `TF_DSV41_PF_4K` | 0 or 1 |
+ | `TF_DSV41_PF_4K_MEMORY_OK` | 0 or 1 |
+diff --git a/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh b/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
+index 80a29a0f31..6a0e26a790 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/x3gm_fp8.cuh
+@@ -60,7 +60,10 @@ struct CfgFp8 {
+     static constexpr size_t RING = (size_t)NSA * STAGE;
+     static constexpr size_t EPI = (size_t)MATS * ER * LDE * sizeof(float);
+     static constexpr size_t SMEM = RING > EPI ? RING : EPI;
+-    static constexpr int MINB = 2 * (SMEM + 1536) <= 102400 && THREADS <= 256 && MTL * NG <= 16 ? 2 : 1;
++    // what a block needs beside its ring; at 128 members counted: the driver's 1,024 bytes, two row lists, the items' words.
++    // It cuts down's 4-bit ring from four stages to three, and two blocks fit an SM (four were 64 bytes too many)
++    static constexpr size_t BESIDE = BM == 128 ? 1024 + 2 * BM * sizeof(int) + 64 : 1536;
++    static constexpr int MINB = 2 * (SMEM + BESIDE) <= 102400 && THREADS <= 256 && MTL * NG <= 16 ? 2 : 1;
+     static_assert(KS == 4 || KS == 8, "FP8 x3gm requires KS in {4, 8}");
+     static_assert(NG % 2 == 0 && NG % NGR == 0 && NGR % 2 == 0 && NB % MTL == 0, "tiling");
+     static_assert(A_BYTES % 16 == 0 && (TW * 4) % 16 == 0, "16-byte stages");
+@@ -70,7 +73,7 @@ struct CfgFp8 {
+ template <int MATS, int XM, int K2, int MTL, int NG, int KS, int NSA, int NGR>
+ struct Ring2Fp8 {
+     static constexpr bool fits2(int n) {
+-        return 2 * (CfgFp8<MATS, XM, K2, MTL, NG, KS, 2, NGR>::STAGE * (size_t)n + 1536) <= 102400;
++        return 2 * (CfgFp8<MATS, XM, K2, MTL, NG, KS, 2, NGR>::STAGE * (size_t)n + CfgFp8<MATS, XM, K2, MTL, NG, KS, 2, NGR>::BESIDE) <= 102400;
+     }
+     static constexpr int cut(int n) { return n <= 2 || fits2(n) ? n : cut(n - 1); }
+     static constexpr int value = CfgFp8<MATS, XM, 4, MTL, NG, KS, NSA, NGR>::MINB == 2 ? cut(NSA) : NSA;
+@@ -86,7 +89,7 @@ struct Smem2Fp8 {
+     }
+     static constexpr size_t SMEM = max_from(0);
+     static constexpr int THREADS = CfgFp8<MATS, XM, 4, MTL, NG, KS, NSA, NGR>::THREADS;
+-    static constexpr int MINB = 2 * (SMEM + 1536) <= 102400 && THREADS <= 256 && MTL * NG <= 16 ? 2 : 1;
++    static constexpr int MINB = 2 * (SMEM + CfgFp8<MATS, XM, 4, MTL, NG, KS, NSA, NGR>::BESIDE) <= 102400 && THREADS <= 256 && MTL * NG <= 16 ? 2 : 1;
+ };
+ 
+ template <int N8, int MATS, int XM, int K2, int MTL, int NG, int KS, int NSA, int NGR, typename LoadFn, typename SideFn>
+diff --git a/zig/src/cuda/exl3_block_x3gm.zig b/zig/src/cuda/exl3_block_x3gm.zig
+index 69f72b2022..531b5a25c9 100644
+--- a/zig/src/cuda/exl3_block_x3gm.zig
++++ b/zig/src/cuda/exl3_block_x3gm.zig
+@@ -399,13 +399,15 @@ pub fn gmFp8Shape(mats: u32, xm: u32, t: [5]u32) GmShape {
+     const epi: usize = @as(usize, mats) * (@as(usize, ngr) * 8) * 132 * 4;
+     const stage4: usize = @as(usize, xm) * bm * (@as(usize, ks) * 16) + @as(usize, mats) * @as(usize, ks) * 8 * (4 * 4) * 4;
+     const four_smem: usize = @max(@as(usize, nsa) * stage4, epi);
+-    const two_ctas = 2 * (four_smem + 1536) <= 102400 and threads <= 256 and mtl * ng <= 16;
++    // beside its ring a block needs the driver's 1,024 bytes, two row lists and the items' words (CfgFp8::BESIDE)
++    const beside: usize = if (bm == 128) 1024 + 2 * bm * 4 + 64 else 1536;
++    const two_ctas = 2 * (four_smem + beside) <= 102400 and threads <= 256 and mtl * ng <= 16;
+     var smem: usize = 0;
+     for (gm_k2s) |k2| {
+         const stage: usize = @as(usize, xm) * bm * (@as(usize, ks) * 16) + @as(usize, mats) * @as(usize, ks) * 8 * (4 * @as(usize, k2)) * 4;
+         var ring: u32 = nsa;
+         if (two_ctas) {
+-            while (ring > 2 and 2 * (stage * ring + 1536) > 102400) ring -= 1;
++            while (ring > 2 and 2 * (stage * ring + beside) > 102400) ring -= 1;
+         }
+         smem = @max(smem, @max(@as(usize, ring) * stage, epi));
+     }
+@@ -534,10 +536,16 @@ pub fn gmCombineAddBf16(o: Ops, y: u64, wts: u64, sy: u64, out: u64, rows: usize
+     try go(fp8.combine_add_bf16, o.s, .{ rows, (D / 4 + 255) / 256, 1 }, 256, 0, false, &a);
+ }
+ 
++test "two 128-member down blocks fit an SM (TF_DSV41_GM_FP8_WIDE): 102,400 bytes, the driver keeps 1,024 a block, the kernel's own are 1,056 (nvcc 13.3)" {
++    const g = gmFp8Shape(1, 1, .{ 1, 16, 4, 4, 8 });
++    try std.testing.expect(2 * (g.smem + 1056 + 1024) <= 102400);
++    try std.testing.expect(2 * (49152 + 1056 + 1024) > 102400); // four stages at 4 bits: 64 bytes too many, one block an SM
++}
++
+ test "gmFp8Shape matches Smem2Fp8 device shared memory" {
+     try std.testing.expectEqual(GmShape{ .threads = 512, .smem = 55296 }, gmFp8Shape(2, 2, .{ 1, 8, 4, 3, 4 }));
+     try std.testing.expectEqual(GmShape{ .threads = 512, .smem = 43008 }, gmFp8Shape(2, 1, .{ 1, 8, 4, 3, 4 }));
+     try std.testing.expectEqual(GmShape{ .threads = 512, .smem = 79872 }, gmFp8Shape(2, 2, .{ 1, 16, 4, 3, 4 }));
+     try std.testing.expectEqual(GmShape{ .threads = 256, .smem = 36864 }, gmFp8Shape(1, 1, .{ 1, 8, 4, 4, 8 }));
+-    try std.testing.expectEqual(GmShape{ .threads = 256, .smem = 49152 }, gmFp8Shape(1, 1, .{ 1, 16, 4, 4, 8 }));
++    try std.testing.expectEqual(GmShape{ .threads = 256, .smem = 47104 }, gmFp8Shape(1, 1, .{ 1, 16, 4, 4, 8 }));
+ }
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 5b15163b2d..dd00bc5f35 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -214,7 +214,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+             std.log.scoped(.dsv41).err("TF_DSV41_GM_FP8_WIDE needs TF_DSV41_GM_V2=1, TF_DSV41_PF_MOE_FP8=1 and TF_DSV41_PF_MOE_BF16_Y=1", .{});
+             return error.BadKnob;
+         }
+-        if (rank == 0) std.log.scoped(.dsv41).info("x3gm fp8: gate / up and down at 128 members a pass from {d} rows on (TF_DSV41_GM_FP8_WIDE)", .{f.opts.gm_fp8_wide});
++        std.log.scoped(.dsv41).info("x3gm fp8: gate / up and down at 128 members a pass from {d} rows on, down {d} blocks a processor (TF_DSV41_GM_FP8_WIDE)", .{ f.opts.gm_fp8_wide, f.runner.kernels.exl3.gm_fp8.?.dn128_bf16.per_sm });
+     }
+     if (f.opts.pf_overlap_site and f.opts.pf_overlap < 2) {
+         std.log.scoped(.dsv41).err("TF_DSV41_PF_OVERLAP_SITE=1 needs TF_DSV41_PF_OVERLAP=2..8 (the pieces it overlaps)", .{});

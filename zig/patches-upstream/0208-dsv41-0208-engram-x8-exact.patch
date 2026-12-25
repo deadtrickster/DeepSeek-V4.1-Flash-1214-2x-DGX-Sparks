@@ -1,0 +1,978 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:51:14 +0000
+Subject: [PATCH] dsv41 0208: TF_DSV41_ENGRAM_X8, the Engram matrices also in 8
+ bits, exact, for windows of 2-16 rows
+
+Every one of their values has at most four significant bits: packed at boot, each value read back and compared, a matrix
+that does not fit stops the boot. The kernel adds in the order cuBLASLt was seen to add for that window. On GB10 cuBLASLt
+runs another program at one row and adds in another order there, so one row stays with cuBLASLt; 2 to 16 rows take the new
+kernel. At boot the server compares the kernel's bytes with cuBLASLt's at every row count it takes, on both real matrices, and
+does not start on one other byte. About 157 MB more a rank, both forms are kept.
+
+MEASURED on a GB10, both real matrices whole: the same bytes at 2 to 16 rows, 20 repeats, 5 of 5 kernels built wrong caught;
+0.70 ms a matrix with cuBLASLt, 0.34 with this one. engram-bits is that test.
+---
+ docs/environment.md                           |   1 +
+ zig/kernels/cuda/deepseek_v41/engram_x8.cuh   | 180 ++++++++++++++
+ zig/kernels/cuda/deepseek_v41/router_gemv.cu  |   1 +
+ zig/src/cuda/cublaslt.zig                     |  13 +
+ zig/src/families/deepseek_v41/cuda_model.zig  |   1 +
+ zig/src/families/deepseek_v41/engram_x8.zig   | 135 +++++++++++
+ .../families/deepseek_v41/engram_x8_load.zig  |  44 ++++
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/kernels.zig     |   7 +
+ zig/src/families/deepseek_v41/plain_blas.zig  |  82 +++++--
+ .../families/deepseek_v41/serve_engine.zig    |   1 +
+ zig/src/families/deepseek_v41/serve_knobs.zig |   5 +
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ zig/tests/cuda/deepseek_v41/engram_bits.zig   | 224 ++++++++++++++++++
+ zig/tests/cuda/deepseek_v41/switch_bits.zig   |   3 +-
+ zig/tests/cuda/dsv41_main.zig                 |   7 +
+ 16 files changed, 691 insertions(+), 16 deletions(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/engram_x8.cuh
+ create mode 100644 zig/src/families/deepseek_v41/engram_x8.zig
+ create mode 100644 zig/src/families/deepseek_v41/engram_x8_load.zig
+ create mode 100644 zig/tests/cuda/deepseek_v41/engram_bits.zig
+
+diff --git a/docs/environment.md b/docs/environment.md
+index 1a5e3aa8cb..7130a9038e 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -603,6 +603,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ENGRAM_GATE_ROWS` | a whole count 1..4294967295 (default 128) |
+ | `TF_DSV41_ENGRAM_GATE_TIMEOUT_S` | a finite number from 0 to 9223372036 (default 30) |
+ | `TF_DSV41_ENGRAM_WAIT_S` | a finite number from 0 to 18446744073 (default 300) |
++| `TF_DSV41_ENGRAM_X8` | 0 or 1 (default 0). 1: the Engram projection's matrices are also held in 8 bits, every value exact, for windows of 2 to 16 rows (one row stays on cuBLASLt, which adds up in another order there); about 157 MB more a rank. The start is refused if a value does not fit or if one output byte differs from cuBLASLt's at any of the 15 row counts |
+ | `TF_DSV41_GRAPHS_MAX` | a whole graph-cache maximum from 0 to 2147483647 (unset: 48; blank refused) |
+ | `TF_DSV41_PROGRAMS_MAX` | a whole host-program maximum per cache (row and decode) from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited; blank refused) |
+ | `TF_DSV41_GRAPH_BUCKET` | a whole count 1..4294967295 (default 2048); graph capture refuses blank and padded text, while draft pricing trims text and treats blank as unset |
+diff --git a/zig/kernels/cuda/deepseek_v41/engram_x8.cuh b/zig/kernels/cuda/deepseek_v41/engram_x8.cuh
+new file mode 100644
+index 0000000000..0f167388c8
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/engram_x8.cuh
+@@ -0,0 +1,180 @@
++// TF_DSV41_ENGRAM_X8: engram.wkv in 8 bits with every weight unchanged, for decode windows of 1-16 rows.
++//
++// The release stores these two matrices as FP8 with a power-of-two scale; the checkpoint's 16-bit values are those
++// numbers written out, so each 32 x 32 block is E4M3 codes times one 2^s, exactly. tf_dsv41_engram_x8_pack finds s, writes the
++// codes and counts every value that does not come back bit for bit (the loader refuses the boot if one does not).
++// tf_dsv41_engram_x8 decodes to BF16 and walks K in chains of m16n8k16 steps from k = 0 up, as the BF16 GEMM it stands
++// in for does: one chain where cuBLASLt does not split K at this row count, else its parts, each added to what is stored.
++//
++// Layout: codes [N / 16][K / 32][32 lanes][16 bytes], fac [N / 32][K / 32] fp32 = 2^(120 + s). A lane's 16 bytes are
++// its B fragments of two k steps for the output columns j = lane / 4 and j + 8: k = 2q, 2q+1, 2q+8, 2q+9 (q = lane % 4).
++#pragma once
++#include <cuda_runtime.h>
++#include <stdint.h>
++
++namespace dsv41_x8 {
++
++constexpr int NC = 16;    // output columns a warp
++constexpr int WK = 4;     // warps a CTA
++
++struct PackArgs {
++    const uint16_t* src;  // bf16 [N, K]
++    uint8_t* codes;
++    float* fac;
++    int* bad;             // values that did not come back
++    int N, K;
++};
++
++struct LinearArgs {
++    const uint8_t* codes;
++    const float* fac;
++    const uint16_t* x; long long xs;   // bf16 [M, K], row stride xs
++    uint16_t* y; long long ys;         // bf16 [M, N], row stride ys
++    int M, N, K;
++    int SK;               // parts of K an output's sum is cut into, added in order: the GEMM's own choice at this M
++    int rnd;              // 1: the sum so far is stored as bf16 before the next part joins it (its reduction scheme 1)
++};
++
++// code (sign 1, exponent 4, mantissa 3) -> the fp32 with those fields, times fac: exact, subnormals and -0 included
++__device__ __forceinline__ float decode(uint32_t word, int byte, float fac) {
++    const int hi = static_cast<int>(word << (24 - 8 * byte));
++    return __fmul_rn(__uint_as_float(static_cast<uint32_t>(hi >> 4) & 0x87f00000u), fac);
++}
++__device__ __forceinline__ uint32_t pair_bf16(float a, float b) {   // both have at most 4 significant bits: exact
++    return (__float_as_uint(a) >> 16) | (__float_as_uint(b) & 0xffff0000u);
++}
++
++// one 32 x 32 block a CTA; thread t holds values 4 t .. 4 t + 3 of it
++extern "C" __global__ void __launch_bounds__(256) tf_dsv41_engram_x8_pack(const PackArgs a) {
++    __shared__ int red[2][256];
++    __shared__ uint8_t out[1024];
++    const int nb = blockIdx.y, kb = blockIdx.x, t = threadIdx.x;
++    uint16_t v[4];
++    int top = -1000, low = 1000;      // the block's top exponent; its lowest set bit's
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int e = 4 * t + i, r = e >> 5, c = e & 31;
++        v[i] = a.src[static_cast<long long>(nb * 32 + r) * a.K + kb * 32 + c];
++        const int ex = (v[i] >> 7) & 255, m = v[i] & 127;
++        if ((v[i] & 0x7fff) == 0) continue;
++        const int sig = ex ? 128 | m : m, x = (ex ? ex : 1) - 127 - 7;     // |v| = sig 2^x
++        const int hb = 31 - __clz(sig), lb = __ffs(sig) - 1;
++        // a mantissa of 1.875 cannot take the top field (that code is the NaN), so it asks for one more
++        top = max(top, x + hb + (hb >= 3 && (sig >> (hb - 3)) == 15 ? 1 : 0));
++        low = min(low, x + lb);
++    }
++    red[0][t] = top;
++    red[1][t] = low;
++    __syncthreads();
++    for (int w = 128; w > 0; w >>= 1) {
++        if (t < w) {
++            red[0][t] = max(red[0][t], red[0][t + w]);
++            red[1][t] = min(red[1][t], red[1][t + w]);
++        }
++        __syncthreads();
++    }
++    top = red[0][0];
++    const bool empty = top == -1000;
++    const int s = empty ? 0 : top - 8;                     // the largest value in field 15: |code| = 2^8 (1 + m / 8)
++    const float fac = scalbnf(1.0f, 120 + s);
++    int bad = (s < -240 || s > 7) ? 4 : 0;                 // fac must be a normal fp32
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const float mag = fabsf(__uint_as_float(static_cast<uint32_t>(v[i]) << 16));
++        const uint32_t f = __float_as_uint(scalbnf(mag, -(120 + s)));      // fields at bits 26..23 and 22..20
++        const uint32_t code = ((v[i] >> 8) & 0x80u) | ((f >> 20) & 0x7fu);
++        out[4 * t + i] = static_cast<uint8_t>(code);
++        const uint32_t back = __float_as_uint(decode(code, 0, fac));
++        if (back != static_cast<uint32_t>(v[i]) << 16 || (code & 0x7f) == 0x7f) ++bad;
++    }
++    __syncthreads();
++    // byte t's place: half h (rows 0-15 / 16-31) -> its own warp's block; lane, word and byte from (row, column)
++    for (int b = t; b < 1024; b += 256) {
++        const int h = b >> 9, lane = (b >> 4) & 31, w = (b >> 2) & 3, c = b & 3;
++        const int q = lane & 3, col = (lane >> 2) + ((w & 1) ? 8 : 0), k = ((w >> 1) ? 16 : 0) + 2 * q + (c & 1) + ((c >> 1) ? 8 : 0);
++        a.codes[(static_cast<long long>(nb * 2 + h) * (a.K / 32) + kb) * 512 + (b & 511)] = out[(h * 16 + col) * 32 + k];
++    }
++    if (t == 0) a.fac[static_cast<long long>(nb) * (a.K / 32) + kb] = fac;
++    if (bad) atomicAdd(a.bad, bad);
++}
++
++__device__ __forceinline__ uint4 ld_codes(const void* p) {     // one pass over them: past L1, first to leave L2
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
++    return *static_cast<const uint4*>(p);
++#else
++    uint64_t pol;
++    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
++    uint4 r;
++    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
++                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
++    return r;
++#endif
++}
++__device__ __forceinline__ void mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
++                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++}
++__device__ __forceinline__ uint32_t rnd_bf16(float f) {
++    unsigned short h;
++    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(f));
++    return h;
++}
++
++extern "C" __global__ void __launch_bounds__(WK * 32, 5) tf_dsv41_engram_x8(const LinearArgs p) {
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
++    const int n16 = blockIdx.x * WK + warp, KB = p.K >> 5;
++    const uint4* w = reinterpret_cast<const uint4*>(p.codes + static_cast<long long>(n16) * KB * 512) + lane;
++    const float* fac = p.fac + static_cast<long long>(n16 >> 1) * KB;
++    // rows past the window repeat its last one; their sums are not stored
++    const uint32_t* x0 = reinterpret_cast<const uint32_t*>(p.x + static_cast<long long>(min(g, p.M - 1)) * p.xs) + q;
++    const uint32_t* x1 = reinterpret_cast<const uint32_t*>(p.x + static_cast<long long>(min(g + 8, p.M - 1)) * p.xs) + q;
++    float acc[2][4], sum[2][4];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) acc[i >> 2][i & 3] = sum[i >> 2][i & 3] = 0.0f;
++    const int part = KB / p.SK;
++    int left = part;
++    bool first = true;
++    uint4 cur = ld_codes(w);
++    float fc = __ldg(fac);
++#pragma unroll 1
++    for (int kb = 0; kb < KB; ++kb) {
++        uint4 nxt = cur;
++        float fn = fc;
++        if (kb + 1 < KB) {
++            nxt = ld_codes(w + static_cast<long long>(kb + 1) * 32);
++            fn = __ldg(fac + kb + 1);
++        }
++#pragma unroll
++        for (int st = 0; st < 2; ++st) {
++            const int o = kb * 16 + st * 8;                      // u32s to this step's k = 0
++            const uint32_t a[4] = {x0[o], x1[o], x0[o + 4], x1[o + 4]};
++            const uint32_t c0 = st ? cur.z : cur.x, c1 = st ? cur.w : cur.y;
++            mma(acc[0], a, pair_bf16(decode(c0, 0, fc), decode(c0, 1, fc)), pair_bf16(decode(c0, 2, fc), decode(c0, 3, fc)));
++            mma(acc[1], a, pair_bf16(decode(c1, 0, fc), decode(c1, 1, fc)), pair_bf16(decode(c1, 2, fc), decode(c1, 3, fc)));
++        }
++        cur = nxt;
++        fc = fn;
++        if (p.SK > 1 && --left == 0) {
++            left = part;
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                float& s = sum[i >> 2][i & 3];
++                s = first ? acc[i >> 2][i & 3] : __fadd_rn(acc[i >> 2][i & 3], s);
++                if (p.rnd && kb + 1 < KB) s = __uint_as_float(rnd_bf16(s) << 16);
++                acc[i >> 2][i & 3] = 0.0f;
++            }
++            first = false;
++        }
++    }
++#pragma unroll
++    for (int h = 0; h < 2; ++h)
++#pragma unroll
++        for (int u = 0; u < 2; ++u) {
++            const int r = g + 8 * u;
++            if (r >= p.M) continue;
++            const float* v = p.SK > 1 ? sum[h] : acc[h];
++            *reinterpret_cast<uint32_t*>(p.y + r * p.ys + n16 * NC + 8 * h + 2 * q) = rnd_bf16(v[2 * u]) | (rnd_bf16(v[2 * u + 1]) << 16);
++        }
++}
++
++}  // namespace dsv41_x8
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index c301fc4859..b07f53223a 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -578,3 +578,4 @@ tf_dsv41_router_select_logits(const dsv41_rg::Args a) {
+ }
+ 
+ #include "engram_fp8.cuh"
++#include "engram_x8.cuh"
+diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
+index b61f51e555..5a4dcf4242 100644
+--- a/zig/src/cuda/cublaslt.zig
++++ b/zig/src/cuda/cublaslt.zig
+@@ -292,6 +292,19 @@ pub const Gemm = struct {
+         g.* = undefined;
+     }
+ 
++    /// How the chosen algorithm adds up an output's k terms: the parts of k, and the scheme that joins their sums.
++    pub const Split = struct { parts: c_int, scheme: c_int };
++
++    pub fn split(g: *const Gemm) Error!Split {
++        var s: Split = undefined;
++        for ([_]c_int{ algo_config_splitk, algo_config_reduction }, [_]*c_int{ &s.parts, &s.scheme }) |id, out| {
++            var written: usize = 0;
++            try g.lt.check(g.lt.api.cublasLtMatmulAlgoConfigGetAttribute(&g.algo, id, out, @sizeOf(c_int), &written), "cublasLtMatmulAlgoConfigGetAttribute");
++            if (written != @sizeOf(c_int)) return error.CublasFailed;
++        }
++        return s;
++    }
++
+     /// C = alpha op(A) op(B) + beta C on `stream`, C read and written in place.
+     pub fn run(g: *const Gemm, alpha: f32, a: abi.DevicePtr, b: abi.DevicePtr, beta: f32, c: abi.DevicePtr, workspace: abi.DevicePtr, workspace_len: usize, stream: abi.Stream) Error!void {
+         if (workspace_len < g.workspace_need) return error.Invalid;
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 84c29a6ee5..e1f04b69e2 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -326,6 +326,7 @@ pub const Model = struct {
+             }
+         }.of;
+         if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
++        if (try @import("serve_knobs.zig").engramX8(&@import("serve_knobs.zig").env)) try @import("engram_x8_load.zig").install(&m.driver, &m.kernels, &m.weights, m.tcfg.rank);
+         tr.step("weights", cuda.usage(false));
+         m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
+         try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
+diff --git a/zig/src/families/deepseek_v41/engram_x8.zig b/zig/src/families/deepseek_v41/engram_x8.zig
+new file mode 100644
+index 0000000000..4f90711c6e
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_x8.zig
+@@ -0,0 +1,135 @@
++//! TF_DSV41_ENGRAM_X8: engram.wkv held a second time in 8 bits, every weight unchanged, for windows of 2-16 rows.
++//! It gives the bytes of the BF16 GEMM it stands in for (plain_blas.zig swaps it in), so the emitted programs, the
++//! options, the kept conversations' identity and the prepared load images are the same with it on and off.
++//! engram_x8_load.zig makes the copies when the weights are up.
++
++const std = @import("std");
++const cuda = @import("cuda");
++
++const log = std.log.scoped(.dsv41);
++
++/// One row stays on the GEMM: there cuBLASLt 13.6 on a DGX Spark runs another algorithm than at 2-16 rows (its own attributes say
++/// so) and adds up in an order the kernel does not have: 16 and 21 of 108,800 outputs differed in the last bit (MEASURED).
++pub const rows_min = 2;
++pub const rows_max = 16;
++const block = 32; // both sides of the blocks that share a scale
++
++pub const Functions = struct {
++    pack: cuda.Function,
++    linear: cuda.Function,
++
++    /// `m_rg`: router_gemv's module, which carries engram_x8.cuh.
++    pub fn resolve(m_rg: cuda.Module) !Functions {
++        return .{ .pack = try m_rg.function("tf_dsv41_engram_x8_pack"), .linear = try m_rg.function("tf_dsv41_engram_x8") };
++    }
++};
++
++const PackArgs = extern struct { src: u64, codes: u64, fac: u64, bad: u64, n: i32, k: i32 };
++const LinearArgs = extern struct { codes: u64, fac: u64, x: u64, xs: i64, y: u64, ys: i64, m: i32, n: i32, k: i32, parts: i32, stored: i32 };
++comptime {
++    std.debug.assert(@sizeOf(PackArgs) == 40 and @sizeOf(LinearArgs) == 72);
++}
++
++/// The order in which an output's terms are added: cuBLASLt's own at that shape, where the kernel can follow it.
++pub const Order = struct {
++    /// parts of k, each summed on its own in fp32 and joined in order
++    parts: i32,
++    /// the sum so far is stored as BF16 before the next part joins it
++    stored: bool,
++
++    /// CUBLASLT_REDUCTION_SCHEME_NONE, _INPLACE (1, "using the output buffer (and output data type)") and _COMPUTE_TYPE
++    /// (2), each compared with the library's own bytes at 2, 3, 4 and 8 parts. _OUTPUT_TYPE (4) adds up in another way.
++    pub fn of(s: cuda.cublaslt.Gemm.Split, k: u64) error{EngramX8UnknownOrder}!Order {
++        if (s.parts == 1 and s.scheme == 0) return .{ .parts = 1, .stored = false };
++        if (s.parts > 1 and (s.scheme == 1 or s.scheme == 2) and k % (block * @as(u64, @intCast(s.parts))) == 0) return .{ .parts = s.parts, .stored = s.scheme == 1 };
++        return error.EngramX8UnknownOrder;
++    }
++};
++
++/// A matrix's 8-bit form beside the BF16 one at `w`: codes [n, k], then a scale a 32 x 32 block.
++pub const Twin = struct {
++    w: u64,
++    n: u64,
++    k: u64,
++    codes: u64,
++    linear: cuda.Function,
++
++    pub fn bytes(n: u64, k: u64) u64 {
++        return n * k + n / block * (k / block) * @sizeOf(f32);
++    }
++
++    pub fn standsFor(t: *const Twin, w: u64, m: u64, n: u64, k: u64) bool {
++        return w == t.w and n == t.n and k == t.k and m >= rows_min and m <= rows_max;
++    }
++
++    /// Row-major out[m, n] = x[m, k] . W^T, BF16 in and out.
++    pub fn run(t: *const Twin, s: cuda.Stream, x: u64, out: u64, m: u64, x_rs: u64, y_rs: u64, order: Order) !void {
++        var args: cuda.Args = .{};
++        args.add(LinearArgs{ .codes = t.codes, .fac = t.codes + t.n * t.k, .x = x, .xs = @intCast(x_rs), .y = out, .ys = @intCast(y_rs), .m = @intCast(m), .n = @intCast(t.n), .k = @intCast(t.k), .parts = order.parts, .stored = @intFromBool(order.stored) });
++        try cuda.launch.launch(t.linear, .{ .grid = .{ .x = @intCast((t.n / 16 + 3) / 4) }, .block = .{ .x = 128 } }, s, &args);
++    }
++};
++
++/// Packs the BF16 matrix at `w` into `codes` (Twin.bytes); a value that does not come back bit for bit is an error.
++pub fn pack(d: *const cuda.Driver, f: Functions, s: cuda.Stream, w: u64, n: u64, k: u64, codes: u64) !Twin {
++    if (n == 0 or k == 0 or n % block != 0 or k % block != 0) return error.Shape;
++    var bad = try cuda.DeviceBuffer.allocVia(d, 256, null);
++    defer bad.free();
++    try bad.fill8(0, null);
++    var args: cuda.Args = .{};
++    args.add(PackArgs{ .src = w, .codes = codes, .fac = codes + n * k, .bad = bad.ptr, .n = @intCast(n), .k = @intCast(k) });
++    try cuda.launch.launch(f.pack, .{ .grid = .{ .x = @intCast(k / block), .y = @intCast(n / block) }, .block = .{ .x = 256 } }, s, &args);
++    try s.synchronize();
++    var lost: i32 = undefined;
++    try bad.download(0, std.mem.asBytes(&lost));
++    if (lost != 0) {
++        log.err("TF_DSV41_ENGRAM_X8: {d} values of a {d} x {d} matrix are not 8-bit codes times a power of two", .{ lost, n, k });
++        return error.EngramX8NotExact;
++    }
++    return .{ .w = w, .n = n, .k = k, .codes = codes, .linear = f.linear };
++}
++
++/// The next BF16 input of the comparison at boot: either sign, any mantissa, a size from 2^-8 to under 2^4.
++pub fn probe(r: *u64) u16 {
++    r.* ^= r.* << 13;
++    r.* ^= r.* >> 7;
++    r.* ^= r.* << 17;
++    const sign = (r.* >> 63) << 15;
++    const exponent = (119 + (r.* >> 40) % 12) << 7;
++    const mantissa = (r.* >> 20) & 0x7f;
++    return @intCast(sign | exponent | mantissa);
++}
++
++test "the inputs of the comparison at boot are ordinary numbers, of either sign and every size" {
++    const t = std.testing;
++    var r: u64 = 0x9e3779b97f4a7c15;
++    var negative: usize = 0;
++    var small: usize = 0; // under 2^-7, one size in twelve
++    var large: usize = 0; // 8 and more, one size in twelve
++    for (0..12000) |_| {
++        const v: f32 = @bitCast(@as(u32, probe(&r)) << 16);
++        try t.expect(@abs(v) >= 1.0 / 256.0 and @abs(v) < 16.0);
++        negative += @intFromBool(v < 0);
++        small += @intFromBool(@abs(v) < 1.0 / 128.0);
++        large += @intFromBool(@abs(v) >= 8.0);
++    }
++    try t.expect(negative > 5500 and negative < 6500);
++    try t.expect(small > 800 and small < 1200);
++    try t.expect(large > 800 and large < 1200);
++}
++
++test "the orders the kernel follows, and no other" {
++    try std.testing.expectEqual(Order{ .parts = 1, .stored = false }, try Order.of(.{ .parts = 1, .scheme = 0 }, 6144));
++    try std.testing.expectEqual(Order{ .parts = 2, .stored = true }, try Order.of(.{ .parts = 2, .scheme = 1 }, 6144));
++    try std.testing.expectEqual(Order{ .parts = 4, .stored = false }, try Order.of(.{ .parts = 4, .scheme = 2 }, 6144));
++    for ([_][2]c_int{ .{ 2, 4 }, .{ 2, 0 }, .{ 1, 1 }, .{ 0, 0 }, .{ 5, 1 } }) |x|
++        try std.testing.expectError(error.EngramX8UnknownOrder, Order.of(.{ .parts = x[0], .scheme = x[1] }, 6144));
++}
++
++test "a twin stands in for its own matrix at 2-16 rows" {
++    const t: Twin = .{ .w = 4096, .n = 12800, .k = 6144, .codes = 8192, .linear = undefined };
++    try std.testing.expect(t.standsFor(4096, 2, 12800, 6144) and t.standsFor(4096, 16, 12800, 6144));
++    try std.testing.expect(!t.standsFor(4096, 1, 12800, 6144) and !t.standsFor(4096, 17, 12800, 6144));
++    try std.testing.expect(!t.standsFor(4352, 4, 12800, 6144) and !t.standsFor(4096, 4, 25600, 6144) and !t.standsFor(4096, 4, 12800, 5120));
++    try std.testing.expectEqual(@as(u64, 12800 * 6144 + 400 * 192 * 4), Twin.bytes(12800, 6144));
++}
+diff --git a/zig/src/families/deepseek_v41/engram_x8_load.zig b/zig/src/families/deepseek_v41/engram_x8_load.zig
+new file mode 100644
+index 0000000000..026446d6c6
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_x8_load.zig
+@@ -0,0 +1,44 @@
++//! TF_DSV41_ENGRAM_X8's copies (engram_x8.zig), made once the weights are up; the weights own their memory.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const Weights = @import("cuda_weights.zig").Weights;
++
++const x8 = dk.engram_x8;
++const log = std.log.scoped(.dsv41);
++
++/// Every engram.wkv this rank holds, packed; the order of its sums asked, and its bytes compared with the GEMM's, at
++/// every row count: an unknown order or another byte stops the boot here, not a window later.
++pub fn install(d: *const cuda.Driver, k: *const dk.Kernels, weights: *Weights, rank: u32) !void {
++    const pb = k.plain_blas orelse return error.EngramX8NeedsCublasLt;
++    const f = try k.engramX8();
++    var added: usize = 0;
++    var it = weights.map.iterator();
++    while (it.next()) |e| if (std.mem.endsWith(u8, e.key_ptr.*, ".engram.wkv.plain")) {
++        const t = e.value_ptr;
++        if (t.kind != .bf16) return error.EngramX8NeedsBf16; // TF_DSV41_ENGRAM_WKV_FP8 holds it in another form
++        const n = t.shape[0];
++        const kk = t.shape[1];
++        try weights.bufs.ensureUnusedCapacity(weights.gpa, 1);
++        const buf = try cuda.DeviceBuffer.alloc(d, x8.Twin.bytes(n, kk));
++        weights.bufs.appendAssumeCapacity(buf);
++        weights.bytes += buf.len;
++        added += buf.len;
++        const twin = try x8.pack(d, f, .borrowed(d, null), t.ptr, n, kk, buf.ptr);
++        var parts: [x8.rows_max - x8.rows_min + 1]i32 = undefined;
++        for (&parts, x8.rows_min..) |*p, m| {
++            const split = try (try pb.planned(.{ .m = m, .n = n, .k = kk, .x_rs = kk, .y_rs = n, .out_dt = .bf16 })).split();
++            const order = x8.Order.of(split, kk) catch |err| {
++                log.err("TF_DSV41_ENGRAM_X8: at {d} rows cuBLASLt cuts k in {d} with reduction scheme {d}, which the kernel does not follow", .{ m, split.parts, split.scheme });
++                return err;
++            };
++            p.* = order.parts;
++        }
++        try pb.compareTwin(d, weights.gpa, twin);
++        try pb.addTwin(twin);
++        if (rank == 0) log.info("engram x8: {s} also in 8 bits, every value exact, the same bytes out at 2-16 rows; parts of k at 2-16 rows as cuBLASLt cuts it: {any}", .{ e.key_ptr.*, parts });
++    };
++    if (added == 0) return error.EngramX8NoMatrix;
++    if (rank == 0) log.info("engram x8: +{d} MiB (TF_DSV41_ENGRAM_X8=1)", .{added >> 20});
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 5cf239041a..ea4c89b8fc 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 133, 77, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 134, 77, 45, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index a3fa31bab9..53d64dfd4d 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -11,6 +11,7 @@ pub const replay = @import("kernels_replay.zig");
+ pub const ops = @import("kernels_ops.zig");
+ pub const release = @import("kernels_release.zig");
+ pub const plain_blas = @import("plain_blas.zig");
++pub const engram_x8 = @import("engram_x8.zig");
+ /// sampling.cu (its own module, loaded by the keyed sampler)
+ pub const sampling = @import("sampling_kernels.zig");
+ 
+@@ -154,6 +155,11 @@ pub const Kernels = struct {
+         return k;
+     }
+ 
++    /// TF_DSV41_ENGRAM_X8's two kernels (router_gemv's module).
++    pub fn engramX8(k: *const Kernels) !engram_x8.Functions {
++        return .resolve(k.mods[11]);
++    }
++
+     /// TF_DSV41_PF_MOE_FP8=1: load optional x3gm_fp8 fatbin (sm_89+ / sm_121 FP8 QMMA.16832 routed MoE prefill).
+     pub fn loadX3gmFp8(k: *Kernels, d: *const cuda.Driver, optin: u32) !void {
+         if (!try exl3.gmFp8()) return;
+@@ -276,6 +282,7 @@ test {
+     _ = kv_glue;
+     _ = release;
+     _ = @import("release_split.zig");
++    _ = engram_x8;
+     std.testing.refAllDecls(@import("kernels_replay_release.zig"));
+     _ = @import("kernels_shapes.zig");
+ }
+diff --git a/zig/src/families/deepseek_v41/plain_blas.zig b/zig/src/families/deepseek_v41/plain_blas.zig
+index 0c6597a3aa..5c8087e49f 100644
+--- a/zig/src/families/deepseek_v41/plain_blas.zig
++++ b/zig/src/families/deepseek_v41/plain_blas.zig
+@@ -4,13 +4,14 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const lt_mod = cuda.cublaslt;
++const engram_x8 = @import("engram_x8.zig");
+ 
+ pub const PlainBlas = struct {
+     const capacity = 256;
+     const max_streams = 4;
+     pub const workspace_bytes: usize = 8 * 1024 * 1024;
+ 
+-    const Key = struct {
++    pub const Key = struct {
+         m: u64,
+         n: u64,
+         k: u64,
+@@ -35,6 +36,8 @@ pub const PlainBlas = struct {
+     entries: [capacity]Entry = undefined,
+     len: usize = 0,
+     next_evict: usize = 0,
++    /// TF_DSV41_ENGRAM_X8: matrices also held in 8 bits, which a window of 2-16 rows reads instead, for the same bytes
++    twins: std.ArrayList(engram_x8.Twin) = .empty,
+ 
+     pub fn init(d: *const cuda.Driver) !*PlainBlas {
+         const pb = try std.heap.page_allocator.create(PlainBlas);
+@@ -53,6 +56,7 @@ pub const PlainBlas = struct {
+         pb.n_streams = 0;
+         pb.len = 0;
+         pb.next_evict = 0;
++        pb.twins = .empty;
+         // Tiny warmup on scratch inside ws[0] so cuBLASLt initializes its context before any graph capture.
+         if (lt_mod.Gemm.init(&pb.lt, pb.handle, .{
+             .ta = .t,
+@@ -78,12 +82,56 @@ pub const PlainBlas = struct {
+ 
+     pub fn deinit(pb: *PlainBlas) void {
+         for (pb.entries[0..pb.len]) |*e| e.gemm.deinit();
++        pb.twins.deinit(std.heap.page_allocator);
+         for (&pb.ws) |*b| b.free();
+         _ = pb.lt.api.cublasLtDestroy(pb.handle);
+         pb.lt.close();
+         std.heap.page_allocator.destroy(pb);
+     }
+ 
++    /// From here on `run` reads `t` in its matrix's place where it stands for it.
++    pub fn addTwin(pb: *PlainBlas, t: engram_x8.Twin) !void {
++        try pb.twins.append(std.heap.page_allocator, t);
++    }
++
++    /// Before `t` serves: its bytes against the GEMM's own at every row count it takes, on this device with this library.
++    /// How the library joins the parts of k it says (engram_x8.Order); in which order it adds inside a part it does not, and a
++    /// change of that shows in about 1 of 14,000 BF16 values. So each row count is compared on 16 rows or more: 200,000 values.
++    pub fn compareTwin(pb: *PlainBlas, d: *const cuda.Driver, gpa: std.mem.Allocator, t: engram_x8.Twin) !void {
++        const most = engram_x8.rows_max;
++        const s: cuda.Stream = .borrowed(d, null);
++        const n: usize = @intCast(t.n);
++        const k: usize = @intCast(t.k);
++        const hx = try gpa.alloc(u16, 2 * most * k);
++        defer gpa.free(hx);
++        var r: u64 = 0x9e3779b97f4a7c15;
++        for (hx) |*v| v.* = engram_x8.probe(&r);
++        var x = try cuda.DeviceBuffer.allocVia(d, 2 * hx.len, null);
++        defer x.free();
++        try x.upload(0, std.mem.sliceAsBytes(hx));
++        var y = try cuda.DeviceBuffer.allocVia(d, 2 * 2 * most * n, null); // the GEMM's rows, then the twin's
++        defer y.free();
++        const hy = try gpa.alloc(u16, 2 * most * n);
++        defer gpa.free(hy);
++        for (engram_x8.rows_min..most + 1) |m| {
++            const gemm = try pb.planned(.{ .m = m, .n = n, .k = k, .x_rs = k, .y_rs = n, .out_dt = .bf16 });
++            const order: engram_x8.Order = try .of(try gemm.split(), k);
++            var from: usize = 0;
++            while (from < most) : (from += m) {
++                try y.fill32(0x7fc1_7fc1, null);
++                const xp = x.ptr + 2 * from * k;
++                try gemm.run(1.0, t.w, xp, 0.0, y.ptr, pb.ws[0].ptr, pb.ws[0].len, s.handle);
++                try t.run(s, xp, y.ptr + 2 * most * n, m, k, n, order);
++                try s.synchronize();
++                try y.download(0, std.mem.sliceAsBytes(hy));
++                for (hy[0 .. most * n], hy[most * n ..], 0..) |a, b, i| if (a != b or (a & 0x7f80 == 0x7f80) != (i >= m * n)) {
++                    std.log.scoped(.dsv41).err("TF_DSV41_ENGRAM_X8: at {d} rows output {d} is {x:0>4} from cuBLASLt and {x:0>4} from the 8-bit kernel: not started", .{ m, i, a, b });
++                    return error.EngramX8OtherBytes;
++                };
++            }
++        }
++    }
++
+     pub fn workspaceFor(pb: *PlainBlas, stream: cuda.Stream) !cuda.DeviceBuffer {
+         for (pb.streams[0..pb.n_streams], 0..) |h, i| {
+             if (h == stream.handle) return pb.ws[i];
+@@ -108,25 +156,31 @@ pub const PlainBlas = struct {
+ 
+     fn runTyped(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, out_dt: lt_mod.DataType) !void {
+         const ws = try pb.workspaceFor(stream);
+-        const key: Key = .{ .m = m, .n = n, .k = k, .x_rs = x_rs, .y_rs = y_rs, .out_dt = out_dt };
++        const gemm = try pb.planned(.{ .m = m, .n = n, .k = k, .x_rs = x_rs, .y_rs = y_rs, .out_dt = out_dt });
++        if (out_dt == .bf16) for (pb.twins.items) |*t| {
++            if (t.standsFor(w, m, n, k)) return t.run(stream, x, out, m, x_rs, y_rs, try engram_x8.Order.of(try gemm.split(), k));
++        };
++        return gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
++    }
++
++    /// The plan of a shape, made the first time it is asked for; valid until the next call.
++    pub fn planned(pb: *PlainBlas, key: Key) !*const lt_mod.Gemm {
+         for (pb.entries[0..pb.len]) |*e| {
+-            if (std.meta.eql(e.key, key)) {
+-                return e.gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
+-            }
++            if (std.meta.eql(e.key, key)) return &e.gemm;
+         }
+         const gemm = try lt_mod.Gemm.init(&pb.lt, pb.handle, .{
+             .ta = .t,
+             .tb = .n,
+-            .m = n,
+-            .n = m,
+-            .k = k,
++            .m = key.n,
++            .n = key.m,
++            .k = key.k,
+             .a = .bf16,
+             .b = .bf16,
+-            .c = out_dt,
+-            .lda = k,
+-            .ldb = x_rs,
+-            .ldc = y_rs,
+-        }, ws.len);
++            .c = key.out_dt,
++            .lda = key.k,
++            .ldb = key.x_rs,
++            .ldc = key.y_rs,
++        }, workspace_bytes);
+         const slot = if (pb.len < capacity) blk: {
+             const idx = pb.len;
+             pb.len += 1;
+@@ -138,6 +192,6 @@ pub const PlainBlas = struct {
+             break :blk idx;
+         };
+         pb.entries[slot] = .{ .key = key, .gemm = gemm };
+-        return pb.entries[slot].gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
++        return &pb.entries[slot].gemm;
+     }
+ };
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index e842a49313..4e59dba30e 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -279,6 +279,7 @@ pub const Served = struct {
+             "TF_DSV41_KV_SPLIT_EARLY",
+             "TF_DSV41_KV_SPLIT_HISTORY",
+             "TF_DSV41_ENGRAM_WKV_SHARD",
++            "TF_DSV41_ENGRAM_X8",
+             "TF_TP_ROCE_CHUNKED_KB",
+             "TF_TP_MAILBOX_MAX_KB",
+             "TF_DSV41_INDEX_BUDGET_MIB",
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 2ad4634129..610507b797 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -140,6 +140,11 @@ pub fn engramWkvFp8(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_ENGRAM_WKV_FP8", get("TF_DSV41_ENGRAM_WKV_FP8"), false);
+ }
+ 
++/// TF_DSV41_ENGRAM_X8 (unset / 0 off, 1 on): engram.wkv also held in 8 bits, exact, for windows of 2-16 rows.
++pub fn engramX8(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_ENGRAM_X8", get("TF_DSV41_ENGRAM_X8"), false);
++}
++
+ /// The decode R1 set (ATTN_SPLIT=4 and seven switches at 1), or TF_DSV41_R1 (wins): R1 runs whole or not at all.
+ pub fn r1(get: Get) !bool {
+     if (get("TF_DSV41_R1")) |v| return @import("sys").environment.value(bool, "TF_DSV41_R1", v, false);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 89fcab5184..ce4abc9824 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -40,6 +40,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_L2PF_ENGRAM_LATE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (defer L1/L14 .x prefetch until after engram.wkv GEMM)" },
+     .{ .name = "TF_DSV41_ENGRAM_WKV_SHARD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (shard engram.wkv output rows across TP ranks; default 1)" },
+     .{ .name = "TF_DSV41_ENGRAM_WKV_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (opt-in: quantize engram.wkv to FP8 E4M3 + per-row FP32 scale on upload; default 0)" },
++    .{ .name = "TF_DSV41_ENGRAM_X8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (engram.wkv also held in 8 bits, every weight and every output byte unchanged, for windows of 2-16 rows; default 0)" },
+     .{ .name = "TF_DSV41_DRAFT_ALPHA", .scope = .dsv41, .kind = .positive_real, .forms = "a positive finite proposal base-logit scale (default 1.0)" },
+     .{ .name = "TF_DSV41_DRAFT_BETA", .scope = .dsv41, .kind = .real, .forms = "a finite proposal Markov-bias scale >= 0 (default 1.0)" },
+     .{ .name = "TF_DSV41_DRAFT_ALPHA_TAIL", .scope = .dsv41, .kind = .positive_real, .forms = "a positive finite tail (step>=1) proposal base-logit scale (default TF_DSV41_DRAFT_ALPHA)" },
+diff --git a/zig/tests/cuda/deepseek_v41/engram_bits.zig b/zig/tests/cuda/deepseek_v41/engram_bits.zig
+new file mode 100644
+index 0000000000..d6e2bb6732
+--- /dev/null
++++ b/zig/tests/cuda/deepseek_v41/engram_bits.zig
+@@ -0,0 +1,224 @@
++//! `engram-bits SHARD OFFSET [IMAGE ...]`: TF_DSV41_ENGRAM_X8 on against off, byte for byte, on one real engram.wkv,
++//! both ranks' halves. The served call (PlainBlas.run) at 1-17 rows into buffers filled with NaN, 20 repeats a row
++//! count, two inputs in turn; then spoiled runs and the IMAGEs (x8-*.fatbin, the kernel built wrong on purpose), each
++//! of which must be caught; then the time of both at each row count.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const dsv41 = @import("dsv41_kernels");
++const check = @import("../check.zig");
++const switch_bits = @import("switch_bits.zig");
++
++const x8 = dsv41.engram_x8;
++const Buf = cuda.DeviceBuffer;
++
++const outputs = 25600;
++const K = 6144;
++const N = outputs / 2; // a rank's half of the outputs
++const repeats = 20;
++const rows_most = x8.rows_max + 1; // one more than the twin takes: that window stays on the GEMM, as does one row
++
++const Side = struct {
++    gpu: check.Gpu,
++    pb: *dsv41.plain_blas.PlainBlas,
++    s: cuda.Stream,
++    w: Buf,
++    x: [2]Buf,
++    y: Buf,
++
++    /// What stands in the matrix's place from here on: `twin`, or with null nothing, the GEMM (`one` made room for it).
++    fn place(t: Side, twin: ?x8.Twin) void {
++        t.pb.twins.clearRetainingCapacity();
++        if (twin) |v| t.pb.twins.appendAssumeCapacity(v);
++    }
++    /// The served product of `m` rows of input `in` into a NaN-filled buffer, with `twin` in place; every byte of it.
++    fn product(t: Side, m: usize, in: usize, twin: ?x8.Twin) ![]u8 {
++        try t.y.fill32(0x7fc1_7fc1, null);
++        t.place(twin);
++        try t.pb.run(t.s, t.x[in].ptr, t.w.ptr, t.y.ptr, m, N, K, K, N);
++        return t.bytes();
++    }
++    fn bytes(t: Side) ![]u8 {
++        try t.s.synchronize();
++        return check.download(t.gpu, t.y);
++    }
++    /// The bits `mask` of `b`'s byte `at` turned over.
++    fn flip(t: Side, b: Buf, at: usize, mask: u8) !void {
++        var v: [1]u8 = undefined;
++        try t.s.synchronize();
++        try b.download(at, &v);
++        v[0] ^= mask;
++        try b.upload(at, &v);
++    }
++    fn median(t: Side, m: usize, twin: ?x8.Twin) !f64 {
++        var a = try cuda.Event.init(t.gpu.d, true);
++        defer a.deinit();
++        var b = try cuda.Event.init(t.gpu.d, true);
++        defer b.deinit();
++        var ms: [repeats]f64 = undefined;
++        t.place(twin);
++        for (&ms) |*v| {
++            try a.record(t.s);
++            try t.pb.run(t.s, t.x[0].ptr, t.w.ptr, t.y.ptr, m, N, K, K, N);
++            try b.record(t.s);
++            try b.synchronize();
++            v.* = try cuda.Event.elapsedMs(a, b);
++        }
++        return check.median(&ms);
++    }
++};
++
++/// The shard's F16 values as the server holds them: BF16, which must keep each one.
++fn half(gpu: check.Gpu, shard: []const u8, offset: u64) ![]u16 {
++    const f = try std.Io.Dir.cwd().openFile(gpu.io, shard, .{});
++    defer f.close(gpu.io);
++    const h = try gpu.gpa.alloc(u16, N * K);
++    errdefer gpu.gpa.free(h);
++    if (try f.readPositionalAll(gpu.io, std.mem.sliceAsBytes(h), offset) != 2 * N * K) return error.ShortRead;
++    const table = try gpu.gpa.alloc(u16, 1 << 16);
++    defer gpu.gpa.free(table);
++    const kept = try gpu.gpa.alloc(bool, 1 << 16);
++    defer gpu.gpa.free(kept);
++    for (table, kept, 0..) |*t, *ok, i| {
++        const v: f32 = @as(f16, @bitCast(@as(u16, @intCast(i))));
++        t.* = switch_bits.bf16(v);
++        ok.* = !std.math.isNan(v) and @as(u32, t.*) << 16 == @as(u32, @bitCast(v));
++    }
++    var lost: usize = 0;
++    for (h) |*v| {
++        lost += @intFromBool(!kept[v.*]);
++        v.* = table[v.*];
++    }
++    try check.expect(lost == 0, "{d} F16 values change when served as BF16", .{lost});
++    return h;
++}
++
++const Broken = struct { name: []const u8, module: cuda.Module, linear: cuda.Function };
++
++/// Needs one image and cuBLASLt, not the family's whole set, so it also runs on a card older than the server takes.
++pub fn run(gpu: check.Gpu, shard: []const u8, offset: []const u8, wrong: []const [:0]const u8) !void {
++    const at = try std.fmt.parseInt(u64, offset, 10);
++    var broken: std.ArrayList(Broken) = .empty;
++    defer broken.deinit(gpu.gpa);
++    defer for (broken.items) |*b| b.module.unload();
++    for (wrong) |path| {
++        const image = try std.Io.Dir.cwd().readFileAllocOptions(gpu.io, path, gpu.gpa, .limited(1 << 26), .@"8", null);
++        defer gpu.gpa.free(image);
++        const m = try cuda.Module.load(gpu.d, image);
++        try broken.append(gpu.gpa, .{ .name = std.fs.path.basename(path), .module = m, .linear = (try x8.Functions.resolve(m)).linear });
++    }
++    var image = try cuda.Module.load(gpu.d, dsv41.images.router_gemv);
++    defer image.unload();
++    const pb = try dsv41.plain_blas.PlainBlas.init(gpu.d);
++    defer pb.deinit();
++    for (0..2) |rank| try one(gpu, pb, try x8.Functions.resolve(image), shard, at + rank * 2 * N * K, rank, broken.items);
++}
++
++fn one(gpu: check.Gpu, pb: *dsv41.plain_blas.PlainBlas, f: x8.Functions, shard: []const u8, offset: u64, rank: usize, broken: []const Broken) !void {
++    const gpa = gpu.gpa;
++    var s = try cuda.Stream.init(gpu.d, false);
++    defer s.deinit();
++    const h = try half(gpu, shard, offset);
++    defer gpa.free(h);
++    var w = try Buf.fromHost(gpu.d, std.mem.sliceAsBytes(h));
++    defer w.free();
++    var codes = try Buf.alloc(gpu.d, x8.Twin.bytes(N, K));
++    defer codes.free();
++    const twin = try x8.pack(gpu.d, f, s, w.ptr, N, K, codes.ptr);
++    check.pass("engram x8: half {d}, all {d} values come back from 8 bits", .{ rank, N * K });
++    // the server's own comparison at boot: the good kernel starts, none of the wrong ones does
++    try pb.compareTwin(gpu.d, gpa, twin);
++    for (broken) |b| {
++        var t = twin;
++        t.linear = b.linear;
++        if (pb.compareTwin(gpu.d, gpa, t)) |_| return check.expect(false, "{s}: the comparison at boot lets this wrong kernel start", .{b.name}) else |e| if (e != error.EngramX8OtherBytes) return e;
++        std.debug.print("REFUSED AT BOOT {s} on half {d}\n", .{ b.name, rank });
++    }
++    // a value with five significant bits must be refused
++    const kept = h[N * K / 2 + 77];
++    h[N * K / 2 + 77] = 0x3f88; // 1.0625
++    var w5 = try Buf.fromHost(gpu.d, std.mem.sliceAsBytes(h));
++    defer w5.free();
++    h[N * K / 2 + 77] = kept;
++    var spare = try Buf.alloc(gpu.d, codes.len);
++    defer spare.free();
++    if (x8.pack(gpu.d, f, s, w5.ptr, N, K, spare.ptr)) |_| return check.expect(false, "a matrix with a five-bit value was packed", .{}) else |e| if (e != error.EngramX8NotExact) return e;
++
++    var rng: switch_bits.Rng = .{};
++    const hx = try gpa.alloc(u16, rows_most * K);
++    defer gpa.free(hx);
++    var x: [2]Buf = undefined;
++    for (&x) |*b| {
++        for (hx) |*v| v.* = switch_bits.bf16(rng.draw(0.5));
++        b.* = try Buf.fromHost(gpu.d, std.mem.sliceAsBytes(hx));
++    }
++    defer for (&x) |*b| b.free();
++    var y = try Buf.alloc(gpu.d, 2 * rows_most * N);
++    defer y.free();
++    if (pb.twins.items.len != 0) return error.TwinAlreadyThere;
++    try pb.addTwin(twin);
++    defer pb.twins.clearRetainingCapacity();
++    const t: Side = .{ .gpu = gpu, .pb = pb, .s = s, .w = w, .x = x, .y = y };
++
++    var what: [96]u8 = undefined;
++    for (1..rows_most + 1) |m| {
++        var want: [2][]u8 = undefined;
++        for (&want, 0..) |*b, in| {
++            b.* = try t.product(m, in, null);
++            for (std.mem.bytesAsSlice(u16, b.*), 0..) |v, i| {
++                if ((v & 0x7f80 == 0x7f80) != (i >= m * N)) return check.expect(false, "{d} rows: output {d} of the GEMM is {x:0>4}", .{ m, i, v });
++            }
++        }
++        defer for (want) |b| gpa.free(b);
++        for (0..repeats) |r| {
++            const got = try t.product(m, r % 2, twin);
++            defer gpa.free(got);
++            try check.sameBytes(try std.fmt.bufPrint(&what, "engram x8, half {d}, {d} rows, repeat {d}", .{ rank, m, r }), got, want[r % 2]);
++        }
++    }
++    for (broken) |b| {
++        var caught: usize = 0;
++        for (1..rows_most + 1) |m| {
++            const want = try t.product(m, 0, null);
++            defer gpa.free(want);
++            var bad = twin;
++            bad.linear = b.linear;
++            const got = try t.product(m, 0, bad);
++            defer gpa.free(got);
++            const differs = !std.mem.eql(u8, want, got);
++            // where the GEMM must run, a wrong kernel in the twin's place changes nothing
++            if (m < x8.rows_min or m > x8.rows_max) try check.expect(!differs, "{d} rows: {s} ran where the GEMM must", .{ m, b.name });
++            caught += @intFromBool(differs);
++        }
++        try check.expect(caught > 0, "{s}: a kernel built wrong gave the right bytes, so this test proves nothing about that fault", .{b.name});
++        std.debug.print("CAUGHT {s} on half {d}: {d} of {d} row counts\n", .{ b.name, rank, caught, x8.rows_max - x8.rows_min + 1 });
++    }
++    for ([_]usize{ 4, 6 }) |m| {
++        const want = try t.product(m, 0, null);
++        defer gpa.free(want);
++        const split = try (try pb.planned(.{ .m = m, .n = N, .k = K, .x_rs = K, .y_rs = N, .out_dt = .bf16 })).split();
++        inline for (.{ "a code's exponent", "a block's scale", "an input's bit", "a row fewer", "another order of sums" }, 0..) |name, i| {
++            const spoil = [_]?struct { Buf, usize, u8 }{ .{ codes, 200 * K + 1234, 0x40 }, .{ codes, N * K + 4 * 4321 + 3, 1 }, .{ x[0], 2 * (3 * K + 100) + 1, 1 }, null, null };
++            if (spoil[i]) |b| try t.flip(b[0], b[1], b[2]);
++            const got = switch (i) {
++                0...2 => try t.product(m, 0, twin),
++                3 => try t.product(m - 1, 0, twin),
++                else => other: {
++                    try y.fill32(0x7fc1_7fc1, null);
++                    try twin.run(s, x[0].ptr, y.ptr, m, K, N, if (split.parts == 1) .{ .parts = 2, .stored = true } else .{ .parts = 1, .stored = false });
++                    break :other try t.bytes();
++                },
++            };
++            defer gpa.free(got);
++            if (spoil[i]) |b| try t.flip(b[0], b[1], b[2]);
++            try check.expect(!std.mem.eql(u8, want, got), "{d} rows, {s}: a spoiled run passed, so this test proves nothing", .{ m, name });
++        }
++    }
++    check.pass("engram x8 = the served GEMM: half {d}, 1-{d} rows, {d} repeats each on two inputs in turn, {d} broken kernels and five spoiled runs caught", .{ rank, rows_most, repeats, broken.len });
++    for (1..rows_most + 1) |m| {
++        const split = try (try pb.planned(.{ .m = m, .n = N, .k = K, .x_rs = K, .y_rs = N, .out_dt = .bf16 })).split();
++        const off = try t.median(m, null);
++        const on = try t.median(m, twin);
++        std.debug.print("RESULT engram x8 half {d}, {d} rows: GEMM {d:.3} ms (k in {d}, scheme {d}), 8 bits {d:.3} ms\n", .{ rank, m, off, split.parts, split.scheme, on });
++    }
++}
+diff --git a/zig/tests/cuda/deepseek_v41/switch_bits.zig b/zig/tests/cuda/deepseek_v41/switch_bits.zig
+index b419cbcabb..2eb5627720 100644
+--- a/zig/tests/cuda/deepseek_v41/switch_bits.zig
++++ b/zig/tests/cuda/deepseek_v41/switch_bits.zig
+@@ -35,7 +35,8 @@ pub const Rng = struct {
+     }
+ };
+ 
+-pub fn bf16(x: f32) u16 { // round to nearest, ties to even
++pub fn bf16(x: f32) u16 { // round to nearest, ties to even; a NaN gives the one torch writes (the sum below would overflow)
++    if (std.math.isNan(x)) return 0x7fc0;
+     const b: u32 = @bitCast(x);
+     return @intCast((b + 0x7fff + ((b >> 16) & 1)) >> 16);
+ }
+diff --git a/zig/tests/cuda/dsv41_main.zig b/zig/tests/cuda/dsv41_main.zig
+index 48f00e4dad..45c3f4284c 100644
+--- a/zig/tests/cuda/dsv41_main.zig
++++ b/zig/tests/cuda/dsv41_main.zig
+@@ -18,6 +18,7 @@ const combine_add = @import("deepseek_v41/combine_add.zig");
+ const stream_rb_bench = @import("deepseek_v41/stream_rb_bench.zig");
+ const lin2_bench = @import("deepseek_v41/lin2_bench.zig");
+ const switch_bits = @import("deepseek_v41/switch_bits.zig");
++const engram_bits = @import("deepseek_v41/engram_bits.zig");
+ const scores_b_bench = @import("deepseek_v41/scores_b_bench.zig");
+ const x3ld_epi_bench = @import("deepseek_v41/x3ld_epi_bench.zig");
+ const topk_b_bench = @import("deepseek_v41/topk_b_bench.zig");
+@@ -44,6 +45,8 @@ const usage =
+     \\  lin2 [reps]        TF_DSV41_LIN2's two-tile linears against the originals: bits at 17-32 rows, time (synthetic data)
+     \\  switch-bits <dir> [image ...]  TF_DSV41_LIN2_CLUSTER (1-32 rows) and TF_DSV41_MHC_PROJ_MIN_ROWS on against off on
+     \\                     one layer's real tensors: every output byte; images: kernels built wrong that must be caught
++    \\  engram-bits <shard> <offset> [image ...]  TF_DSV41_ENGRAM_X8: engram.wkv (F16 [25600, 6144] at a byte offset) in 8 bits against
++    \\                     the served BF16 GEMM, both ranks' halves: values, output bytes at 1-17 rows, time
+     \\  scores-b <aot dir> [--reps N]   _scores_b against _scores (Triton AOT set): bits and time, mixed 131K / short rows
+     \\  topk-b <aot dir> [--reps N]     TF_DSV41_INDEX_BOUND's top-k twins (topk_b.cu, _dtopk_b) against topk_cuda.cu /
+     \\                                  _dtopk: every output byte and time, mixed 154K / short rows (fatbins + AOT set)
+@@ -84,6 +87,10 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
+     // Triton AOT kernels only: no fatbins needed
+     if (std.mem.eql(u8, cmd, "stream-rb")) return stream_rb_bench.run(gpu, rest);
+     if (std.mem.eql(u8, cmd, "scores-b")) return scores_b_bench.run(gpu, rest);
++    if (std.mem.eql(u8, cmd, "engram-bits")) {
++        if (rest.len < 2) return error.MissingArgument;
++        return engram_bits.run(gpu, rest[0], rest[1], rest[2..]);
++    }
+     var k = try dsv41.Kernels.load(gpu.ctx);
+     defer k.deinit();
+     if (std.mem.eql(u8, cmd, "symbols")) {

@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:18:36 -0500
+Subject: [PATCH 247/247] dsv41 0247: tests of the two-step draft head
+
+The served program is the same.
+---
+ zig/src/families/deepseek_v41/catalog_geometry.zig   | 5 ++---
+ zig/src/families/deepseek_v41/kernels_ops.zig        | 1 +
+ zig/src/families/deepseek_v41/launch_bounds_test.zig | 2 +-
+ 3 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 2604f60a8c..b002054fa7 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -2,7 +2,6 @@
+ const dk = @import("dsv41_kernels");
+ const cuda = @import("cuda");
+ const catalog = @import("catalog.zig");
+-const glue_ops = @import("kernels_glue_ops.zig");
+ fn note(f: cuda.Function, threads: u32, shared: u32, cluster: u32) void {
+     const e = &catalog.entries[@intFromPtr(f.handle.?) - 1];
+     e.threads = @max(e.threads, threads);
+@@ -73,8 +72,8 @@ pub fn operators(f: dk.ops.Functions) void {
+     };
+     inline for (.{ "ds_head2_again", "ds_head2_pack" }) |name| if (@field(f, name)) |fun| note(fun, 256, 0, 1);
+     if (f.ds_head2_turn) |fun| note(fun, 128, 0, 1);
+-    if (f.ds_head2_scan8) |fun| note(fun, 256, 8 * glue_ops.head2_row_shared, 1);
+-    if (f.ds_head2_scan16) |fun| note(fun, 256, 16 * glue_ops.head2_row_shared, 1);
++    if (f.ds_head2_scan8) |fun| note(fun, 256, 8 * dk.ops.head2_row_shared, 1);
++    if (f.ds_head2_scan16) |fun| note(fun, 256, 16 * dk.ops.head2_row_shared, 1);
+     if (f.ds_cands_merge) |fun| note(fun, 512, 0, 1);
+     if (f.ds_cands_merge_markov) |fun| note(fun, 512, 0, 1);
+     if (f.engram_fuse_dec) |fun| note(fun, 128, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 02cbdfea58..77099da38c 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -8,6 +8,7 @@ pub const Head2 = glue_ops.Head2;
+ pub const head2_k = glue_ops.head2_k;
+ pub const head2_word = glue_ops.head2_word;
+ pub const head2_slice = glue_ops.head2_slice;
++pub const head2_row_shared = glue_ops.head2_row_shared;
+ const fitShared = @import("cuda").qlinear.block.experts.fitShared;
+ 
+ fn dim(x: usize) u32 {
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index 59e6b14625..a2496b381e 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,7 +112,7 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 80), checked);
++    try t.expectEqual(@as(usize, 85), checked); // 80 and the five kernels of TF_DSV41_DS_HEAD2
+ }
+ 
+ test "DeepSeek bounds: a dense selection past 45 entries a thread launches topk_wide, its candidate blocks topk_b" {

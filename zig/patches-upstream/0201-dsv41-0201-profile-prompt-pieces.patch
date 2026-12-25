@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:41:50 +0000
+Subject: [PATCH] dsv41 0201: TF_DSV41_PROFILE keeps a prompt's pieces apart by
+ size and position
+
+A read beside a writer runs in 512-row pieces, a read alone in 2,048-row ones; the profile added them together. The
+file gains "prefill_by_rows": one entry a (piece size, 32K of context, encoder or replay) with its rows, wall and GPU
+milliseconds and calls. The existing keys are unchanged. Without TF_DSV41_PROFILE nothing runs that did not run before.
+---
+ .../families/deepseek_v41/forward_prefill.zig |   4 +-
+ .../deepseek_v41/forward_prefill_finish.zig   |   6 +-
+ zig/src/families/deepseek_v41/profile.zig     |  69 ++++++--
+ .../families/deepseek_v41/profile_rows.zig    | 153 ++++++++++++++++++
+ zig/src/families/deepseek_v41/run.zig         |   6 +-
+ zig/src/families/deepseek_v41/state_test.zig  |   2 +
+ 6 files changed, 223 insertions(+), 17 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/profile_rows.zig
+
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index ad075fdf75..4fad529dc7 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -384,7 +384,7 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
+         std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
+     }
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
+-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(na + nb), false);
++    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(na + nb), start, false);
+     // the commit: both micro-batches' rows as one segment, the carries from B's last rows (its roles in the workspace)
+     const both = ia.ptr[0 .. na + nb];
+     f.ids = both;
+@@ -496,7 +496,7 @@ fn segmentPart(f: *Forward, ids: []const u32, head: bool, part: block_prefill.Pa
+         std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
+     };
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
+-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(n), false);
++    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(n), start, false);
+     if (big) try commitRoles(f, n, 0, K4.tag, n) else try commit(f, n);
+     // replay.encode: the stash's ids follow its rows (a segment that does not continue it starts it over)
+     if (replay) f.slot.ced.extend(start, ids);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_finish.zig b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+index da7051079b..8457cbd5e1 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_finish.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+@@ -66,7 +66,7 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
+     st.taps_rows = 0;
+     f.runner.glue = .{ .ctx = f, .run = glueFn };
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, segs[0].start, cs);
+-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(all.items.len), false);
++    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(all.items.len), segs[0].start, false);
+     // each slot keeps its segment (carries, Engram tail, position, stash ids)
+     for (segs, row0) |sg, r0| {
+         try sw.run(sw.ctx, sg.slot);
+@@ -166,7 +166,7 @@ pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
+     st.taps_rows = 0;
+     f.runner.glue = .{ .ctx = f, .run = glueFn };
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, segs[0].start, cs);
+-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(m.ids.len), true);
++    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(m.ids.len), segs[0].start, true);
+     for (segs, row0, out[0..slots.len]) |sg, r0, *o| {
+         try sw.run(sw.ctx, sg.slot);
+         f.slot.pending = null;
+@@ -213,7 +213,7 @@ pub fn finish(f: *Forward) !void {
+     st.moe = 0;
+     f.runner.glue = .{ .ctx = f, .run = glueFn };
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, t.r0, cs);
+-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(t.m), true);
++    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(t.m), t.r0, true);
+     f.last_rows = 0;
+     // TF_DSV41_PF_4K: the prompt is prefilled, its workspace goes back (TF_DSV41_STREAM_LAZY: and its stream scratch)
+     try k4Release(f);
+diff --git a/zig/src/families/deepseek_v41/profile.zig b/zig/src/families/deepseek_v41/profile.zig
+index b403b6214b..7ae7db41de 100644
+--- a/zig/src/families/deepseek_v41/profile.zig
++++ b/zig/src/families/deepseek_v41/profile.zig
+@@ -4,6 +4,7 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const calls = @import("block_calls.zig");
+ const run = @import("run.zig");
++const split = @import("profile_rows.zig");
+ 
+ pub const Profile = struct {
+     gpa: std.mem.Allocator,
+@@ -21,6 +22,9 @@ pub const Profile = struct {
+     /// the open window is a prefill segment (beginPrefill): its times go to `pf`
+     prefill: bool = false,
+     pf: Totals = .{},
++    /// the last prefill window's calls (`prefillRows` files them) and every segment's by its size and position
++    seg: split.Segment = .{},
++    splits: split.Splits = .{},
+ 
+     pub const Totals = struct {
+         calls: std.StringArrayHashMapUnmanaged(Total) = .empty,
+@@ -51,8 +55,8 @@ pub const Profile = struct {
+             }
+         }.f,
+         .prefillRows = struct {
+-            fn f(ptr: *anyopaque, rows: u64, tail: bool) void {
+-                self(ptr).prefillRows(rows, tail);
++            fn f(ptr: *anyopaque, rows: u64, start: u64, tail: bool) anyerror!void {
++                return self(ptr).prefillRows(rows, start, tail);
+             }
+         }.f,
+         .before = struct {
+@@ -107,9 +111,10 @@ pub const Profile = struct {
+         p.prefill = true;
+     }
+ 
+-    /// The rows the last prefill window covered (`tail`: a CED decoder replay's).
+-    pub fn prefillRows(p: *Profile, rows: u64, tail: bool) void {
++    /// The rows the last prefill window covered, from prompt row `start` (`tail`: a CED decoder replay's).
++    pub fn prefillRows(p: *Profile, rows: u64, start: u64, tail: bool) !void {
+         if (tail) p.pf.tail_rows += rows else p.pf.rows += rows;
++        try p.splits.add(p.gpa, rows, start, tail, &p.seg);
+     }
+ 
+     /// Before a call: its start event on the stream.
+@@ -133,6 +138,8 @@ pub const Profile = struct {
+         if (p.prefill) {
+             p.pf.wall_ns += wall;
+             p.pf.windows += 1;
++            p.seg.reset();
++            p.seg.wall_ns = wall;
+         } else {
+             p.wall_ns += wall;
+             p.windows += 1;
+@@ -149,25 +156,35 @@ pub const Profile = struct {
+             g.value_ptr.calls += 1;
+             g.value_ptr.ns += ns;
+             if (p.prefill) p.pf.gpu_ns += ns else p.gpu_ns += ns;
++            if (p.prefill) try p.seg.add(p.gpa, g.key_ptr.*, ns);
+         }
+         p.prefill = false;
+     }
+ 
++    /// The totals as one JSON object.
++    fn write(p: *const Profile, w: *std.Io.Writer) !void {
++        try w.print("{{\"windows\": {d}, \"wall_ms\": {d:.3}, \"gpu_ms\": {d:.3}, \"calls\": {{", .{ p.windows, @as(f64, @floatFromInt(p.wall_ns)) / 1e6, @as(f64, @floatFromInt(p.gpu_ns)) / 1e6 });
++        for (p.totals.keys(), p.totals.values(), 0..) |k, v, i| try w.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (i == 0) "" else ", ", k, v.calls, @as(f64, @floatFromInt(v.ns)) / 1e6 });
++        try w.print("}}, \"prefill\": {{\"segments\": {d}, \"rows\": {d}, \"tail_rows\": {d}, \"wall_ms\": {d:.3}, \"gpu_ms\": {d:.3}, \"calls\": {{", .{ p.pf.windows, p.pf.rows, p.pf.tail_rows, @as(f64, @floatFromInt(p.pf.wall_ns)) / 1e6, @as(f64, @floatFromInt(p.pf.gpu_ns)) / 1e6 });
++        for (p.pf.calls.keys(), p.pf.calls.values(), 0..) |k, v, i| try w.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (i == 0) "" else ", ", k, v.calls, @as(f64, @floatFromInt(v.ns)) / 1e6 });
++        try w.print("}}}}, \"prefill_by_rows\": ", .{});
++        try p.splits.write(w);
++        try w.print("}}\n", .{});
++    }
++
+     /// Writes the totals (JSON) and frees everything.
+     pub fn close(p: *Profile, io: std.Io) void {
+         var w: std.Io.Writer.Allocating = .init(p.gpa);
+         defer w.deinit();
+-        w.writer.print("{{\"windows\": {d}, \"wall_ms\": {d:.3}, \"gpu_ms\": {d:.3}, \"calls\": {{", .{ p.windows, @as(f64, @floatFromInt(p.wall_ns)) / 1e6, @as(f64, @floatFromInt(p.gpu_ns)) / 1e6 }) catch {};
+-        for (p.totals.keys(), p.totals.values(), 0..) |k, v, i| w.writer.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (i == 0) "" else ", ", k, v.calls, @as(f64, @floatFromInt(v.ns)) / 1e6 }) catch {};
+-        w.writer.print("}}, \"prefill\": {{\"segments\": {d}, \"rows\": {d}, \"tail_rows\": {d}, \"wall_ms\": {d:.3}, \"gpu_ms\": {d:.3}, \"calls\": {{", .{ p.pf.windows, p.pf.rows, p.pf.tail_rows, @as(f64, @floatFromInt(p.pf.wall_ns)) / 1e6, @as(f64, @floatFromInt(p.pf.gpu_ns)) / 1e6 }) catch {};
+-        for (p.pf.calls.keys(), p.pf.calls.values(), 0..) |k, v, i| w.writer.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (i == 0) "" else ", ", k, v.calls, @as(f64, @floatFromInt(v.ns)) / 1e6 }) catch {};
+-        w.writer.print("}}}}}}\n", .{}) catch {};
++        p.write(&w.writer) catch |e| std.log.err("profile: {s} is incomplete ({t})", .{ p.path, e });
+         if (std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p.path, .data = w.written() })) |_| {
+             std.log.info("profile: {s} written ({d} windows, {d} prefill segments)", .{ p.path, p.windows, p.pf.windows });
+         } else |e| std.log.err("profile: {s} not written ({t})", .{ p.path, e });
+         for (p.events.items) |*e| e.deinit();
+         p.events.deinit(p.gpa);
+         p.open.deinit(p.gpa);
++        p.splits.deinit(p.gpa);
++        p.seg.calls.deinit(p.gpa);
+         for (p.totals.keys()) |k| p.gpa.free(k);
+         p.totals.deinit(p.gpa);
+         for (p.pf.calls.keys()) |k| p.gpa.free(k);
+@@ -181,3 +198,37 @@ fn nowNs() u64 {
+     _ = std.c.clock_gettime(.MONOTONIC, &ts);
+     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+ }
++
++test "the profile's file is one JSON object: the decode calls, the prefill's sums, and the prefill by piece size" {
++    const gpa = std.testing.allocator;
++    var p: Profile = .{ .gpa = gpa, .d = undefined, .path = "" };
++    defer {
++        p.totals.deinit(gpa);
++        p.pf.calls.deinit(gpa);
++        p.seg.calls.deinit(gpa);
++        p.splits.deinit(gpa);
++    }
++    try p.totals.put(gpa, "fused", .{ .calls = 40, .ns = 2_000_000 });
++    for ([_][2]u64{ .{ 2048, 0 }, .{ 512, 40960 } }) |x| {
++        p.seg.reset();
++        try p.seg.add(gpa, "rot", x[0] * 1000);
++        p.seg.wall_ns = x[0] * 1100;
++        const g = try p.pf.calls.getOrPutValue(gpa, "rot", .{});
++        g.value_ptr.calls += 1;
++        g.value_ptr.ns += x[0] * 1000;
++        p.pf.windows += 1;
++        try p.prefillRows(x[0], x[1], false);
++    }
++    var w: std.Io.Writer.Allocating = .init(gpa);
++    defer w.deinit();
++    try p.write(&w.writer);
++    const j = try std.json.parseFromSlice(std.json.Value, gpa, w.written(), .{});
++    defer j.deinit();
++    const o = j.value.object;
++    try std.testing.expectEqual(@as(i64, 40), o.get("calls").?.object.get("fused").?.object.get("calls").?.integer);
++    try std.testing.expectEqual(@as(i64, 2560), o.get("prefill").?.object.get("rows").?.integer);
++    const by = o.get("prefill_by_rows").?.array.items;
++    try std.testing.expectEqual(@as(usize, 2), by.len);
++    try std.testing.expectEqual(@as(i64, 512), by[1].object.get("size").?.integer);
++    try std.testing.expectEqual(@as(i64, 32768), by[1].object.get("at").?.integer);
++}
+diff --git a/zig/src/families/deepseek_v41/profile_rows.zig b/zig/src/families/deepseek_v41/profile_rows.zig
+new file mode 100644
+index 0000000000..316112b851
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/profile_rows.zig
+@@ -0,0 +1,153 @@
++//! TF_DSV41_PROFILE's prefill segments apart by size and position: one bucket a (rows, 32K of context, pass), as JSON.
++
++const std = @import("std");
++
++pub const Total = struct { calls: u64 = 0, ns: u64 = 0 };
++pub const Calls = std.StringArrayHashMapUnmanaged(Total);
++
++/// One segment's calls summed by name (`names`: borrowed, they outlive the splits), its wall and GPU time.
++pub const Segment = struct {
++    calls: Calls = .empty,
++    wall_ns: u64 = 0,
++    gpu_ns: u64 = 0,
++
++    pub fn reset(s: *Segment) void {
++        s.calls.clearRetainingCapacity();
++        s.wall_ns = 0;
++        s.gpu_ns = 0;
++    }
++
++    pub fn add(s: *Segment, gpa: std.mem.Allocator, name: []const u8, ns: u64) !void {
++        const g = try s.calls.getOrPut(gpa, name);
++        if (!g.found_existing) g.value_ptr.* = .{};
++        g.value_ptr.calls += 1;
++        g.value_ptr.ns += ns;
++        s.gpu_ns += ns;
++    }
++};
++
++/// The sizes a planned piece has; another count is filed under the next one up, marked as partial.
++pub const sizes = [_]u64{ 128, 256, 512, 1024, 2048, 4096 };
++pub const span: u64 = 32768;
++
++pub const Key = struct {
++    /// index into `sizes`; sizes.len: more rows than the largest
++    size: u8,
++    /// the count is the size itself, not a shorter piece
++    full: bool,
++    /// the 32K of context the segment starts in
++    at: u32,
++    /// CED's decoder replay, not the encoder's pass
++    tail: bool,
++
++    pub fn of(rows: u64, start: u64, tail: bool) Key {
++        for (sizes, 0..) |s, i| if (rows <= s) return .{ .size = @intCast(i), .full = rows == s, .at = @intCast(start / span), .tail = tail };
++        return .{ .size = sizes.len, .full = false, .at = @intCast(start / span), .tail = tail };
++    }
++};
++
++pub const Bucket = struct { segments: u64 = 0, rows: u64 = 0, wall_ns: u64 = 0, gpu_ns: u64 = 0, calls: Calls = .empty };
++
++pub const Splits = struct {
++    by: std.AutoArrayHashMapUnmanaged(Key, Bucket) = .empty,
++
++    pub fn deinit(s: *Splits, gpa: std.mem.Allocator) void {
++        for (s.by.values()) |*b| b.calls.deinit(gpa);
++        s.by.deinit(gpa);
++    }
++
++    pub fn add(s: *Splits, gpa: std.mem.Allocator, rows: u64, start: u64, tail: bool, seg: *const Segment) !void {
++        const g = try s.by.getOrPut(gpa, .of(rows, start, tail));
++        if (!g.found_existing) g.value_ptr.* = .{};
++        const b = g.value_ptr;
++        for (seg.calls.keys(), seg.calls.values()) |k, v| {
++            const c = try b.calls.getOrPut(gpa, k);
++            if (!c.found_existing) c.value_ptr.* = .{};
++            c.value_ptr.calls += v.calls;
++            c.value_ptr.ns += v.ns;
++        }
++        b.segments += 1;
++        b.rows += rows;
++        b.wall_ns += seg.wall_ns;
++        b.gpu_ns += seg.gpu_ns;
++    }
++
++    /// `[{"size": 512, "full": true, "at": 0, "pass": "encoder", "segments": ..}, ..]`, in order of first use.
++    pub fn write(s: *const Splits, w: *std.Io.Writer) !void {
++        try w.writeAll("[");
++        for (s.by.keys(), s.by.values(), 0..) |k, *b, i| {
++            try w.print("{s}{{\"size\": {d}, \"full\": {}, \"at\": {d}, \"pass\": \"{s}\", \"segments\": {d}, \"rows\": {d}, \"wall_ms\": {d:.3}, \"gpu_ms\": {d:.3}, \"calls\": {{", .{
++                if (i == 0) "" else ", ",             if (k.size < sizes.len) sizes[k.size] else 0, k.full,
++                @as(u64, k.at) * span,                if (k.tail) "replay" else "encoder",          b.segments,
++                b.rows,                               ms(b.wall_ns),                                ms(b.gpu_ns),
++            });
++            for (b.calls.keys(), b.calls.values(), 0..) |n, v, j| try w.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (j == 0) "" else ", ", n, v.calls, ms(v.ns) });
++            try w.writeAll("}}");
++        }
++        try w.writeAll("]");
++    }
++};
++
++fn ms(ns: u64) f64 {
++    return @as(f64, @floatFromInt(ns)) / 1e6;
++}
++
++const t = std.testing;
++
++test "segments of two sizes, two positions and the replay are kept apart, and their sums are the whole" {
++    const gpa = t.allocator;
++    var s: Splits = .{};
++    defer s.deinit(gpa);
++    var seg: Segment = .{};
++    defer seg.calls.deinit(gpa);
++    // (rows, start, replay, gateup ns, down ns): 2,048 twice in the first 32K, once past it, 512 beside a writer, a last piece
++    const xs = [_][5]u64{ .{ 2048, 0, 0, 500, 300 }, .{ 2048, 30720, 0, 700, 100 }, .{ 2048, 32768, 0, 900, 50 }, .{ 512, 0, 0, 200, 150 }, .{ 1337, 34816, 0, 400, 80 }, .{ 127, 36000, 1, 30, 20 } };
++    var rows: u64 = 0;
++    var ns: u64 = 0;
++    for (xs) |x| {
++        seg.reset();
++        try seg.add(gpa, "gateup2", x[3]);
++        try seg.add(gpa, "down2", x[4]);
++        try seg.add(gpa, "down2", x[4]);
++        seg.wall_ns = x[3] + 2 * x[4] + 10;
++        try s.add(gpa, x[0], x[1], x[2] == 1, &seg);
++        rows += x[0];
++        ns += x[3] + 2 * x[4];
++    }
++    try t.expectEqual(@as(usize, 5), s.by.count());
++    const first = s.by.get(.of(2048, 0, false)).?;
++    try t.expectEqual(@as(u64, 2), first.segments);
++    try t.expectEqual(@as(u64, 4096), first.rows);
++    try t.expectEqual(@as(u64, 1200), first.calls.get("gateup2").?.ns);
++    try t.expectEqual(Total{ .calls = 4, .ns = 800 }, first.calls.get("down2").?);
++    try t.expectEqual(@as(u64, 2020), first.wall_ns);
++    // a 1,337-row last piece is not counted with the full 2,048-row ones of the same stretch
++    const part = s.by.get(.{ .size = 4, .full = false, .at = 1, .tail = false }).?;
++    try t.expectEqual(@as(u64, 1337), part.rows);
++    try t.expectEqual(@as(u64, 127), s.by.get(.of(100, 40000, true)).?.rows);
++    var r2: u64 = 0;
++    var n2: u64 = 0;
++    for (s.by.values()) |b| {
++        r2 += b.rows;
++        n2 += b.gpu_ns;
++    }
++    try t.expectEqual(rows, r2);
++    try t.expectEqual(ns, n2);
++    var w: std.Io.Writer.Allocating = .init(gpa);
++    defer w.deinit();
++    try s.write(&w.writer);
++    const j = try std.json.parseFromSlice(std.json.Value, gpa, w.written(), .{});
++    defer j.deinit();
++    try t.expectEqual(@as(usize, 5), j.value.array.items.len);
++    try t.expectEqual(@as(i64, 32768), j.value.array.items[1].object.get("at").?.integer);
++    try t.expectEqualStrings("replay", j.value.array.items[4].object.get("pass").?.string);
++}
++
++test "no segment: an empty list" {
++    var s: Splits = .{};
++    defer s.deinit(t.allocator);
++    var w: std.Io.Writer.Allocating = .init(t.allocator);
++    defer w.deinit();
++    try s.write(&w.writer);
++    try t.expectEqualStrings("[]", w.written());
++}
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 7a83097ee8..7fb7c1ffea 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -17,7 +17,7 @@ pub const Timer = struct {
+     pub const VTable = struct {
+         begin: *const fn (ptr: *anyopaque) void,
+         beginPrefill: *const fn (ptr: *anyopaque) void,
+-        prefillRows: *const fn (ptr: *anyopaque, rows: u64, tail: bool) void,
++        prefillRows: *const fn (ptr: *anyopaque, rows: u64, start: u64, tail: bool) anyerror!void,
+         before: *const fn (ptr: *anyopaque, s: cuda.Stream, c: *const calls.Call) anyerror!void,
+         after: *const fn (ptr: *anyopaque, s: cuda.Stream) anyerror!void,
+         end: *const fn (ptr: *anyopaque, s: cuda.Stream) anyerror!void,
+@@ -30,8 +30,8 @@ pub const Timer = struct {
+     pub fn beginPrefill(t: Timer) void {
+         t.vtable.beginPrefill(t.ptr);
+     }
+-    pub fn prefillRows(t: Timer, rows: u64, tail: bool) void {
+-        t.vtable.prefillRows(t.ptr, rows, tail);
++    pub fn prefillRows(t: Timer, rows: u64, start: u64, tail: bool) !void {
++        return t.vtable.prefillRows(t.ptr, rows, start, tail);
+     }
+     pub fn before(t: Timer, s: cuda.Stream, c: *const calls.Call) !void {
+         return t.vtable.before(t.ptr, s, c);
+diff --git a/zig/src/families/deepseek_v41/state_test.zig b/zig/src/families/deepseek_v41/state_test.zig
+index 825f18d979..c8e05b6615 100644
+--- a/zig/src/families/deepseek_v41/state_test.zig
++++ b/zig/src/families/deepseek_v41/state_test.zig
+@@ -21,6 +21,8 @@ test {
+     _ = @import("mhc_pfdec_test.zig");
+     _ = @import("kv_glue_emit_test.zig");
+     _ = @import("pf4k_test.zig");
++    _ = @import("profile_rows.zig");
++    _ = @import("profile.zig");
+     _ = @import("pftbo_test.zig");
+     _ = @import("pfovl_test.zig");
+     _ = @import("streamrb_test.zig");

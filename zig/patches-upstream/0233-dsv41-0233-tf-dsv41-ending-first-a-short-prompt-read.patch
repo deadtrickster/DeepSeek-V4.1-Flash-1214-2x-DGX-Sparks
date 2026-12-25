@@ -1,0 +1,665 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:22:49 -0500
+Subject: [PATCH 233/247] dsv41 0233: TF_DSV41_ENDING_FIRST, a short prompt
+ reads before a longer one goes on; TF_DSV41_PF_GROUP_COMPANY
+
+A prompt that can end its reading in a round goes first. The same rows are read, in another order. PF_GROUP_COMPANY (smaller groups while others wait)
+is off and not served.
+---
+ docs/environment-names.md                     |   2 +
+ docs/environment.md                           |   2 +
+ zig/src/core/lane_rounds.zig                  |  10 +
+ zig/src/core/lane_rounds_test.zig             | 114 ++++++++++
+ zig/src/families/deepseek_v41/kv/sched.zig    |  43 +++-
+ .../deepseek_v41/kv/sched_crash_test.zig      | 194 ++++++++++++++++++
+ .../deepseek_v41/pfgroup_forward_test.zig     |  33 +++
+ zig/src/families/deepseek_v41/sched_host.zig  |  17 +-
+ .../platform/environment_deepseek_test.zig    |   2 +
+ zig/src/platform/environment_dsv41_rules.zig  |   2 +
+ 10 files changed, 413 insertions(+), 6 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 2ab2a0a185..e4d83dbe6a 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -404,6 +404,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_DRAFT_TIMED` | tool, test | other |
+ | `TF_DSV41_DSPARK_BLOCK` | tool, test | other |
+ | `TF_DSV41_DSPARK_WIDE_UPTO` | tool, test | other |
++| `TF_DSV41_ENDING_FIRST` | tool, test | other |
+ | `TF_DSV41_ENGRAM_AIO` | tool, test | other |
+ | `TF_DSV41_ENGRAM_CACHE` | tool, test | other |
+ | `TF_DSV41_ENGRAM_CPU` | tool, test | other |
+@@ -524,6 +525,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_PF_DENSE_TABLE` | tool, test | loads |
+ | `TF_DSV41_PF_GROUP` | tool, test | other |
+ | `TF_DSV41_PF_GROUP_SIDE` | tool, test | other |
++| `TF_DSV41_PF_GROUP_COMPANY` | tool, test | other |
+ | `TF_DSV41_PF_OVERLAP` | tool, test | other |
+ | `TF_DSV41_PF_OVERLAP_SITE` | tool, test | other |
+ | `TF_DSV41_PF_TBO` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index df7bcafd2e..01510f7658 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -678,6 +678,8 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_MHC_SITE_ROWS` | a whole count 0 or 256..4096, a multiple of 16 (default 0) |
+ | `TF_DSV41_PF_GROUP` | a whole count 0 or 2..4 (default 0): while one prompt is read and nothing else runs, this many pieces of 2,048 rows go through a layer together: attention, KV store, index and mHC a piece at a time as before, the routed experts once for all, so their weights leave memory once. The same bits with the same expert kernels. Takes about 1.3 GiB while such a prompt is read (4 pieces; 1.0 with `TF_DSV41_PF_MOE_FP8=1`); if that would leave less than `TF_DSV41_PF_WS_FLOOR_GIB` on a rank, the pieces run one at a time. Needs `TF_DSV41_PREFILL=replay` and `TF_DSV41_GM_V2=1`; not with `TF_DSV41_PF_4K`, `TF_DSV41_PF_TBO` or `TF_DSV41_PF_OVERLAP` |
+ | `TF_DSV41_PF_GROUP_SIDE` | 0 or 1 (default 0). 1: a group's exchanges travel on the side stream while another piece of the group computes; the same calls on the same bytes in another order, about 20 MiB more while such a prompt is read. Needs `TF_DSV41_PF_GROUP`, `TF_DSV41_BRANCHES=1` and two ranks |
++| `TF_DSV41_ENDING_FIRST` | 0 or 1 (default 0). 1: while a waiting prompt can end its reading within a round, no longer one gets rows beside it, so a short request's first word does not wait for up to two pieces of a long prompt. The same rows are read, in another order. At most 4 reading turns in a row: the next one gives the oldest prompt half its rows, so short requests without end cannot hold a long prompt back. Refused with TF_DSV41_PREFILL_OLDEST_PCT |
++| `TF_DSV41_PF_GROUP_COMPANY` | a whole count of rows (default 0: off), with TF_DSV41_PF_GROUP: after another request was in beside a prompt that is read, the prompt goes on in groups of half the size for so many rows, and the queue is looked at when the card is through with each. A request that comes then waits for half a group. A prompt that never had company is read as without it |
+ | `TF_DSV41_PF_TBO_GM_SMS` | a whole count 0 or 8..48 (default 0) |
+ | `TF_DSV41_STREAM_RB` | a whole count 0 / 1 / 2 / 4 (default 0) |
+ | `TF_DSV41_MHC_PFDEC` | a whole count 0..64 (default 0) |
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index 64231c5d2b..5ad94df3c9 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -62,6 +62,8 @@ pub const Rounds = struct {
+         /// Around the round's pieces while a stream writes: the family may stop a piece between its layers for writing
+         /// rounds, and accounts them and the slices before them itself; null after the pieces. `after` gets the rest.
+         turns: ?*const fn (ctx: *anyopaque, t: ?Turns) void = null,
++        /// The last request left and none waits: no round comes until the next request (null: nothing to do). Once, on the engine thread.
++        rest: ?*const fn (ctx: *anyopaque) void = null,
+     };
+     pub const Turns = @import("lane_turns.zig").Turns;
+ };
+@@ -338,6 +340,7 @@ pub fn run(h: *LaneHost, rd: Rounds) void {
+ }
+ 
+ fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
++    var rested = true; // `rest` is told once after the last round, not at every turn of the idle wait
+     while (true) {
+         @import("lane_host_backlog.zig").step(h); // holds precede activity: waits are idle
+         var activity = @import("lane_activity.zig").Work.enter(h);
+@@ -361,6 +364,12 @@ fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
+             continue;
+         }
+         const work = h.admitted.items.len > 0 or (h.queued.items.len > 0 and h.admitted.items.len < h.info_.lanes);
++        if (!work and !rested) {
++            h.unlock();
++            rested = true;
++            if (rd.vtable.rest) |f| f(rd.ctx);
++            continue;
++        }
+         if (memory and !work and @import("lane_host_memory.zig").ready(h)) {
+             h.unlock();
+             @import("lane_host_memory.zig").answer(h);
+@@ -378,6 +387,7 @@ fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
+             continue;
+         }
+         h.unlock();
++        rested = false;
+         const did = round(h, rd);
+         status.noteLive(h);
+         if (!did) {
+diff --git a/zig/src/core/lane_rounds_test.zig b/zig/src/core/lane_rounds_test.zig
+index 91e6397884..00f8fe6a85 100644
+--- a/zig/src/core/lane_rounds_test.zig
++++ b/zig/src/core/lane_rounds_test.zig
+@@ -630,3 +630,117 @@ test "fair-share accounting: a piece's GPU time is charged to piece_s, not to th
+     try std.testing.expectEqual(@as(usize, 40), b1.tokens);
+     try std.testing.expectEqual(@as(usize, 12), b2.tokens);
+ }
++
++test "a round planner: when the last client leaves mid-prompt and nobody asks again, the planner hears it once, after the stream has left" {
++    const gpa = std.testing.allocator;
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(gpa);
++    var target: lanes.fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, target.pieceBackend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
++    const Plan = struct {
++        key: ?usize = null,
++        n: u64 = 0,
++        done: u64 = 0,
++        /// at this row the engine waits until the test's client has left
++        hold: u64 = 60,
++        reading: std.Io.Event = .unset,
++        left_now: std.Io.Event = .unset,
++        rests: std.atomic.Value(u32) = .init(0),
++        held_at_rest: bool = false,
++        fn self(ctx: *anyopaque) *@This() {
++            return @ptrCast(@alignCast(ctx));
++        }
++        fn beginAdmit(_: *anyopaque) void {}
++        fn admit(ctx: *anyopaque, ask: api.Rounds.Ask, _: *[]const u8) api.Rounds.Verdict {
++            const p = self(ctx);
++            p.key = ask.key;
++            p.n = ask.prompt.len;
++            p.done = 0;
++            return .admit;
++        }
++        fn admitted(_: *anyopaque) anyerror!void {}
++        fn arm(_: *anyopaque, _: usize) void {}
++        fn began(_: *anyopaque, _: usize, _: bool) void {}
++        fn plan(ctx: *anyopaque, pieces: *std.ArrayList(api.Rounds.Piece), finals: *std.ArrayList(usize)) anyerror!void {
++            const p = self(ctx);
++            pieces.clearRetainingCapacity();
++            finals.clearRetainingCapacity();
++            const key = p.key orelse return;
++            if (p.done == p.n - 1) return;
++            const end = @min(p.done + 3, p.n - 1);
++            try pieces.append(gpa, .{ .key = key, .start = p.done, .end = end, .save = false });
++            p.done = end;
++            if (end == p.n - 1) try finals.append(gpa, key);
++            if (end == p.hold) {
++                p.reading.set(std.testing.io);
++                p.left_now.waitUncancelable(std.testing.io);
++            }
++        }
++        fn left(ctx: *anyopaque, _: usize) void {
++            self(ctx).key = null;
++        }
++        fn after(_: *anyopaque, _: f64, _: f64) void {}
++        fn rest(ctx: *anyopaque) void {
++            const p = self(ctx);
++            if (p.key != null) p.held_at_rest = true;
++            _ = p.rests.fetchAdd(1, .release);
++        }
++        fn waitRests(p: *@This(), n: u32) !void {
++            for (0..5_000) |_| { // 5 s; no request is sent meanwhile
++                if (p.rests.load(.acquire) >= n) return;
++                std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
++            }
++            return error.NeverRested;
++        }
++    };
++    var pl: Plan = .{};
++    host.rounds = .{ .ctx = &pl, .vtable = &.{ .begin_admit = Plan.beginAdmit, .admit = Plan.admit, .admitted = Plan.admitted, .arm = Plan.arm, .began = Plan.began, .plan = Plan.plan, .left = Plan.left, .after = Plan.after, .rest = Plan.rest } };
++    const Box = struct {
++        done: std.Io.Event = .unset,
++        reason: ?Reason = null,
++        fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
++            const b: *@This() = @ptrCast(@alignCast(ctx));
++            switch (e.*) {
++                .finished => |f| {
++                    b.reason = f.reason;
++                    b.done.set(std.testing.io);
++                },
++                else => {},
++            }
++        }
++    };
++    const long: [600]u32 = @splat(7);
++    const short = [_]u32{ 3, 1, 4, 1 };
++    var b1: Box = .{};
++    var b2: Box = .{};
++    const r1: Request = .{ .prompt = &long, .max_tokens = 4 };
++    const r2: Request = .{ .prompt = &short, .max_tokens = 4 };
++    const e = host.engine();
++    try host.start();
++    {
++        errdefer host.stop();
++        errdefer pl.left_now.set(std.testing.io);
++        try e.submit(1, &r1, .{ .ctx = &b1, .event = Box.event });
++        pl.reading.waitUncancelable(std.testing.io);
++        try std.testing.expectEqual(@as(u32, 0), pl.rests.load(.acquire));
++        e.cancel(1);
++        pl.left_now.set(std.testing.io);
++        b1.done.waitUncancelable(std.testing.io);
++        try pl.waitRests(1);
++        std.Io.sleep(std.testing.io, .fromMilliseconds(350), .awake) catch {}; // the idle loop's turns say it no second time
++        try std.testing.expectEqual(@as(u32, 1), pl.rests.load(.acquire));
++        // and the server goes on: the next request is served, then it rests again
++        try e.submit(2, &r2, .{ .ctx = &b2, .event = Box.event });
++        b2.done.waitUncancelable(std.testing.io);
++        try pl.waitRests(2);
++    }
++    host.stop();
++    try std.testing.expectEqual(@as(?Reason, .cancelled), b1.reason);
++    try std.testing.expectEqual(@as(?Reason, .length), b2.reason);
++    try std.testing.expect(!pl.held_at_rest);
++    try std.testing.expectEqual(@as(u32, 2), pl.rests.load(.acquire));
++}
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index 2db1c3aafd..999f71bb5a 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -171,11 +171,15 @@ pub const Settings = struct {
+     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
+     /// TF_DSV41_PF_GROUP: a round's rows while one prompt is read and no other request is in, or in turns (0: `rows`)
+     alone_rows: u64 = 0,
++    /// TF_DSV41_PF_GROUP_COMPANY: after another request was in beside a prompt, groups of half the size for so many of its rows
++    company_rows: u64 = 0,
+     decode_rows: u64 = 512, // TF_DSV41_PREFILL_DECODE_ROWS: cap rows/round while decoders are active (0: uncapped)
+     turns: bool = false, // TF_DSV41_LAYER_TURNS: a piece beside decoders is cut between layers, so it takes the full rows
+     debt_bound: bool = false, // TF_DSV41_DEBT_BOUND: a new decoder is owed the last piece alone
+     oldest_pct: u64 = 0, // TF_DSV41_PREFILL_OLDEST_PCT: reserve for the oldest prefill, 0 disables it
+     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
++    /// TF_DSV41_ENDING_FIRST: while a waiting prompt can end its reading within a round, no longer one gets rows beside it
++    ending_first: bool = false,
+     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
+     long_prompt: u64 = 32768, // TF_DSV41_LONG_PROMPT / TF_DSV41_PREFILL_CONCURRENT (0: no limit)
+     concurrent: u64 = 1,
+@@ -195,6 +199,9 @@ pub const Settings = struct {
+             s.oldest_pct = pct;
+         }
+         if (try envInt("TF_DSV41_BATCH_SHORT")) |v| s.short = v;
++        if (try envInt("TF_DSV41_PF_GROUP_COMPANY")) |v| s.company_rows = v;
++        s.ending_first = try @import("sys").environment.read(bool, "TF_DSV41_ENDING_FIRST", false);
++        if (s.ending_first and s.oldest_pct != 0) return error.BadSettings; // the oldest's reserve is what it takes away
+         if (try envFloat("TF_DSV41_PREFILL_SHARE")) |v| s.share = v;
+         if (try envInt("TF_DSV41_LONG_PROMPT")) |v| s.long_prompt = v;
+         if (try envInt("TF_DSV41_PREFILL_CONCURRENT")) |v| s.concurrent = v;
+@@ -282,6 +289,8 @@ pub const Seq = struct {
+     cached: u64 = 0, // the tokens its saved prefix gave it at admission
+     save_at: ?u64, // the replay point still to snapshot at
+     decoding: bool = false,
++    /// rows it still reads in smaller groups, for the next request that comes (Settings.company_rows)
++    company: u64 = 0,
+     long: bool = false,
+     price: ?Price = null,
+     /// its NVMe entry failed to restore: this round's plan stands, its pieces do not run, it starts over after it
+@@ -351,6 +360,9 @@ pub const Round = struct {
+     }
+ };
+ 
++/// Reading turns in a row in which TF_DSV41_ENDING_FIRST may keep the rows from an older, longer prompt; the next one gives it half.
++pub const most_put_off: u32 = 4;
++
+ pub const Planner = struct {
+     gpa: std.mem.Allocator,
+     s: Settings,
+@@ -359,6 +371,7 @@ pub const Planner = struct {
+     rows_now: ?u64 = null, // the rows of the last prefill round (adaptive rows)
+     counts: Counts = .{},
+     mem_since: std.AutoHashMapUnmanaged(usize, f64) = .empty, // a request the floor holds back: since when (seconds)
++    put_off: u32 = 0, // reading turns in a row in which TF_DSV41_ENDING_FIRST kept a longer prompt waiting (most_put_off)
+ 
+     pub fn init(gpa: std.mem.Allocator, s: Settings) Planner {
+         return .{ .gpa = gpa, .s = s, .fair = .{ .share = s.share } };
+@@ -515,27 +528,40 @@ pub const Planner = struct {
+         const turned = decoding and p.s.turns and !ending;
+         if (decoding and p.s.decode_rows > 0 and !turned) budget = @min(budget, p.s.decode_rows);
+         // a whole group for the one request there is, or beside decoders in turns; not when memory has cut the rows
+-        if (!cut_by_memory and (turned or (p.seqs.items.len == 1 and waiting.items.len == 1))) budget = @max(budget, p.s.alone_rows);
++        if (!cut_by_memory and (turned or (p.seqs.items.len == 1 and waiting.items.len == 1))) budget = @max(budget, if (!turned and waiting.items[0].company > 0) p.s.alone_rows / 2 else p.s.alone_rows);
+         // Reserve a minimum for the oldest prompt when eligible. Spend slack
+         // on the usual shortest-first pass, including on that arrival itself.
+         // A session cut may make even a very long prompt need only a few rows.
+         var oldest: ?*Seq = null;
+         var reserved: u64 = 0;
+-        if (p.s.oldest_pct != 0 and waiting.items.len > 1 and budget != 0) {
++        // TF_DSV41_ENDING_FIRST: a short request's reading takes two rounds (to its save point, then its last rows): the rest of
++        // both would go to the long prompt, and the short one's first word would wait for it. The rows put off are read after it.
++        // The rules above say how many rows the round has, this one whose they are.
++        var first_only = p.s.ending_first and allow and waiting.items.len > 1 and waiting.items[0].n - 1 - waiting.items[0].done <= budget;
++        // the bound: after `most_put_off` such rounds in a row the oldest prompt gets half a round
++        const due = first_only and p.put_off >= most_put_off;
++        const pct = if (due) 50 else p.s.oldest_pct;
++        if (pct != 0 and waiting.items.len > 1 and budget != 0) {
+             var first = waiting.items[0];
+             for (waiting.items[1..]) |candidate| {
+                 if (candidate.submitted < first.submitted) first = candidate;
+             }
+             if (first != waiting.items[0] and (allow or first.n - 1 - first.done <= p.s.short)) {
+-                const fraction: u64 = @intCast(@as(u128, budget) * p.s.oldest_pct / 100);
++                const fraction: u64 = @intCast(@as(u128, budget) * pct / 100);
+                 const share = @min(budget, @max(grid, fraction / grid * grid));
+                 reserved = pieceEnd(first.done, first.target(), share, grid) - first.done;
+                 oldest = first;
++                if (due) first_only = false; // else the oldest is the one that ends now: nobody older waits
+             }
+         }
++        var held = false;
+         for (waiting.items) |x| {
+             const left = x.n - 1 - x.done;
+             if (budget == 0) break;
++            if (first_only and left > budget) {
++                held = true;
++                continue;
++            }
+             if (decoding and p.fair.rounds == 0) continue;
+             if (left > p.s.short and !allow) continue;
+             if (x == oldest) reserved = 0;
+@@ -549,9 +575,14 @@ pub const Planner = struct {
+             try out.append(p.gpa, .{ .key = x.key, .start = x.done, .end = end, .save = save, .run = !x.damaged });
+             // a piece is at least one grid step and may overrun the budget: saturating to 0 ends the round
+             budget -|= end - x.done;
++            x.company -|= end - x.done;
+             x.done = end;
+             if (save) x.save_at = null;
+         }
++        if (allow) p.put_off = if (held) p.put_off + 1 else 0; // a round without a turn to read neither counts nor clears
++        if (p.seqs.items.len > 1) for (waiting.items) |x| {
++            x.company = p.s.company_rows;
++        };
+         for (p.seqs.items) |*x| if (!x.decoding and x.done == x.n - 1) {
+             if (!x.damaged) try finals.append(p.gpa, x.key);
+             x.decoding = true;
+@@ -576,6 +607,12 @@ pub const Planner = struct {
+         return rows;
+     }
+ 
++    /// The one prompt there is had company lately: another request may come at any moment, and the queue is worth a look only
++    /// when the card is through with the round, or one that comes meanwhile waits for the whole next group too.
++    pub fn watchful(p: *const Planner) bool {
++        return p.s.alone_rows > 0 and p.seqs.items.len == 1 and !p.seqs.items[0].decoding and p.seqs.items[0].company > 0;
++    }
++
+     /// A request left the slots (finished, cancelled, failed).
+     pub fn ended(p: *Planner, key: usize) void {
+         _ = p.mem_since.remove(key);
+diff --git a/zig/src/families/deepseek_v41/kv/sched_crash_test.zig b/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
+index 81f36a6351..0c4eec3c3d 100644
+--- a/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
++++ b/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
+@@ -183,3 +183,197 @@ test "TF_DSV41_LAYER_TURNS: a slice is paid in whole rounds, one at least, and t
+     try std.testing.expect(!p.turn(0.25, w)); // the writers ended inside the turn: no further cut
+     try std.testing.expectEqual(@as(u32, 0), rounds);
+ }
++
++/// The measured case (MEASURED 2026-12-24): a 97,345-token prompt is read, a step of 573 new tokens on 20,272 kept ones comes.
++fn stepBeside(p: *sched.Planner, long_done: u64) !void {
++    try p.seqs.append(p.gpa, seqOf(1, 97_345, long_done, 0));
++    var short = seqOf(2, 20_845, 20_272, 1);
++    short.save_at = sched.snapshotPoint(20_845);
++    try p.seqs.append(p.gpa, short);
++}
++
++test "TF_DSV41_ENDING_FIRST: a short request reads to its end before the long prompt gets a row, and the long one loses none" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const s: sched.Settings = .{ .rows = 2048, .alone_rows = 8192, .decode_rows = 1024 };
++    // today: 573 - 1 rows of its own, and 1,488 and 2,032 of the long prompt's before its first word
++    var off = sched.Planner.init(arena.allocator(), s);
++    try stepBeside(&off, 8192);
++    const a = try planOnce(&off);
++    try std.testing.expectEqualSlices(sched.Piece, &.{ .{ .key = 2, .start = 20_272, .end = 20_832, .save = true }, .{ .key = 1, .start = 8192, .end = 9680, .save = false } }, a.pieces);
++    try std.testing.expectEqual(@as(usize, 0), a.finals.len);
++    const b = try planOnce(&off);
++    try std.testing.expectEqualSlices(sched.Piece, &.{ .{ .key = 2, .start = 20_832, .end = 20_844, .save = false }, .{ .key = 1, .start = 9680, .end = 11_712, .save = false } }, b.pieces);
++    try std.testing.expectEqualSlices(usize, &.{2}, b.finals);
++    // on: its own rows alone
++    var on_s = s;
++    on_s.ending_first = true;
++    var on = sched.Planner.init(arena.allocator(), on_s);
++    try stepBeside(&on, 8192);
++    const c = try planOnce(&on);
++    try std.testing.expectEqualSlices(sched.Piece, a.pieces[0..1], c.pieces);
++    const d = try planOnce(&on);
++    try std.testing.expectEqualSlices(sched.Piece, b.pieces[0..1], d.pieces);
++    try std.testing.expectEqualSlices(usize, &.{2}, d.finals);
++    // it writes: the long prompt goes on where it stood, beside it; it leaves: whole groups to the end, every row once
++    var at: u64 = 8192;
++    for (0..40) |i| {
++        if (i == 3) on.ended(2);
++        const r = try planOnce(&on);
++        for (r.pieces) |x| {
++            try std.testing.expectEqual(@as(usize, 1), x.key);
++            try std.testing.expectEqual(at, x.start);
++            try std.testing.expect(x.end - x.start <= @as(u64, if (i < 3) 1024 else 8192));
++            at = x.end;
++        }
++        on.after(0.1, 0.2);
++    }
++    try std.testing.expectEqual(@as(u64, 97_344), at);
++}
++
++test "TF_DSV41_ENDING_FIRST: two short requests share a round; beside a writer it holds too; two long prompts and one alone are planned as before" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const s: sched.Settings = .{ .rows = 2048, .alone_rows = 8192, .decode_rows = 1024, .sessions = false, .ending_first = true };
++    var p = sched.Planner.init(arena.allocator(), s);
++    try p.seqs.append(p.gpa, seqOf(1, 97_000, 0, 0));
++    try p.seqs.append(p.gpa, seqOf(2, 601, 0, 1));
++    try p.seqs.append(p.gpa, seqOf(3, 1401, 0, 2));
++    const both = try planOnce(&p);
++    try std.testing.expectEqualSlices(sched.Piece, &.{ .{ .key = 2, .start = 0, .end = 600, .save = false }, .{ .key = 3, .start = 0, .end = 1400, .save = false } }, both.pieces);
++    try std.testing.expectEqualSlices(usize, &.{ 2, 3 }, both.finals);
++    // a chat writes: 1,024 rows a round, and a request of 700 has them to itself
++    var w = sched.Planner.init(arena.allocator(), s);
++    var chat = seqOf(4, 100, 99, 0);
++    chat.decoding = true;
++    try w.seqs.append(w.gpa, chat);
++    try w.seqs.append(w.gpa, seqOf(1, 97_000, 0, 0));
++    try w.seqs.append(w.gpa, seqOf(2, 701, 0, 1));
++    try std.testing.expectEqualSlices(sched.Piece, &.{.{ .key = 2, .start = 0, .end = 700, .save = false }}, (try planOnce(&w)).pieces);
++    // nobody can end in a round, or nobody else is there: the switch changes nothing
++    for ([_]usize{ 1, 2 }) |n| {
++        var plans: [2][]sched.Piece = undefined;
++        for (&plans, [_]bool{ false, true }) |*r, on| {
++            var x = s;
++            x.ending_first = on;
++            var q = sched.Planner.init(arena.allocator(), x);
++            for (0..n) |k| try q.seqs.append(q.gpa, seqOf(k + 1, 97_000 - 7000 * k, 0, 0));
++            r.* = (try planOnce(&q)).pieces;
++        }
++        try std.testing.expectEqualSlices(sched.Piece, plans[0], plans[1]);
++    }
++}
++
++test "TF_DSV41_ENDING_FIRST: short requests without end put a long prompt off for at most 4 reading turns in a row" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    // four slots, one the long prompt's: in the others a step of 573 new tokens (two rounds each) follows the last at once.
++    // with a chat that writes a round reads 1,024 rows, and half of them is 512
++    for ([_]bool{ false, true }) |writer| {
++        var p = sched.Planner.init(arena.allocator(), .{ .rows = 2048, .alone_rows = 8192, .decode_rows = 1024, .ending_first = true });
++        if (writer) {
++            var chat = seqOf(9000, 100, 99, 0);
++            chat.decoding = true;
++            try p.seqs.append(p.gpa, chat);
++        }
++        try p.seqs.append(p.gpa, seqOf(1, 97_345, 0, 1));
++        const slots: usize = 4;
++        const half: u64 = if (writer) 512 else 1024;
++        var key: usize = 100;
++        var at: u64 = 0;
++        var off: u32 = 0;
++        var most: u32 = 0;
++        var turns: u32 = 0;
++        while (at < 97_344) : (turns += 1) {
++            try std.testing.expect(turns < 5 * (97_344 / half + 1)); // it ends, whatever comes
++            while (p.seqs.items.len < slots) : (key += 1) {
++                var step = seqOf(key, 20_845, 20_272, @floatFromInt(key));
++                step.save_at = sched.snapshotPoint(20_845);
++                try p.seqs.append(p.gpa, step);
++            }
++            const r = try planOnce(&p);
++            var got: u64 = 0;
++            for (r.pieces) |x| if (x.key == 1) {
++                try std.testing.expectEqual(at, x.start);
++                got += x.end - x.start;
++                at = x.end;
++            };
++            off = if (got == 0) off + 1 else 0;
++            most = @max(most, off);
++            if (off == 0 and at < 97_344) try std.testing.expect(got >= half);
++            for (r.finals) |k| if (k != 1) p.ended(k); // one word, and the next step comes
++            p.after(0, 0.2); // a turn to read in every round
++        }
++        try std.testing.expectEqual(@as(u32, 4), most);
++    }
++}
++
++test "TF_DSV41_PF_GROUP_COMPANY: groups of half the size for so many rows after another request was in, whole ones for a prompt that never had one" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const s: sched.Settings = .{ .rows = 2048, .alone_rows = 8192, .decode_rows = 1024, .sessions = false, .ending_first = true, .company_rows = 10_000 };
++    var p = sched.Planner.init(arena.allocator(), s);
++    try p.seqs.append(p.gpa, seqOf(1, 97_000, 0, 0));
++    for (1..4) |k| {
++        try std.testing.expectEqual(@as(u64, 8192 * k), (try planOnce(&p)).pieces[0].end);
++        try std.testing.expect(!p.watchful());
++    }
++    // a request comes, reads, writes and leaves
++    try p.seqs.append(p.gpa, seqOf(2, 601, 0, 1));
++    try std.testing.expectEqualSlices(usize, &.{2}, (try planOnce(&p)).finals);
++    try std.testing.expect(!p.watchful());
++    p.ended(2);
++    try std.testing.expect(p.watchful());
++    // 10,000 rows in halves: three of 4,096; then whole groups again
++    var at: u64 = 3 * 8192;
++    for ([_]u64{ 4096, 4096, 4096, 8192, 8192 }, 0..) |rows, i| {
++        const r = try planOnce(&p);
++        try std.testing.expectEqualSlices(sched.Piece, &.{.{ .key = 1, .start = at, .end = at + rows, .save = false }}, r.pieces);
++        at += rows;
++        try std.testing.expectEqual(i < 2, p.watchful());
++    }
++    // groups off: nothing to halve, nothing to wait for
++    var off = s;
++    off.alone_rows = 0;
++    var q = sched.Planner.init(arena.allocator(), off);
++    try q.seqs.append(q.gpa, seqOf(1, 97_000, 0, 0));
++    q.seqs.items[0].company = 5000;
++    try std.testing.expectEqual(@as(u64, 2048), (try planOnce(&q)).pieces[0].end);
++    try std.testing.expect(!q.watchful());
++}
++
++test "TF_DSV41_LAYER_TURNS with TF_DSV41_ENDING_FIRST and TF_DSV41_PF_GROUP_COMPANY: turns set the round's rows, the short request gets them, groups are halved only for a prompt alone" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const s: sched.Settings = .{ .rows = 2048, .alone_rows = 8192, .decode_rows = 1024, .turns = true, .ending_first = true, .company_rows = 8192 };
++    var p = sched.Planner.init(arena.allocator(), s);
++    var chat = seqOf(4, 100, 99, 0);
++    chat.decoding = true;
++    try p.seqs.append(p.gpa, chat);
++    try p.seqs.append(p.gpa, seqOf(1, 97_345, 0, 1));
++    // beside the chat, in turns: whole groups, company or not
++    for (0..2) |k| {
++        try std.testing.expectEqualSlices(sched.Piece, &.{.{ .key = 1, .start = 8192 * k, .end = 8192 * (k + 1), .save = false }}, (try planOnce(&p)).pieces);
++        p.after(0, 0.1);
++    }
++    // a step comes: two rounds of its own, no row of the long prompt's in them
++    var step = seqOf(2, 20_845, 20_272, 2);
++    step.save_at = sched.snapshotPoint(20_845);
++    try p.seqs.append(p.gpa, step);
++    try std.testing.expectEqualSlices(sched.Piece, &.{.{ .key = 2, .start = 20_272, .end = 20_832, .save = true }}, (try planOnce(&p)).pieces);
++    p.after(0, 0.1);
++    const last = try planOnce(&p);
++    try std.testing.expectEqualSlices(sched.Piece, &.{.{ .key = 2, .start = 20_832, .end = 20_844, .save = false }}, last.pieces);
++    try std.testing.expectEqualSlices(usize, &.{2}, last.finals);
++    p.after(0, 0.1);
++    // two write: whole groups in turns again
++    try std.testing.expectEqual(@as(u64, 3 * 8192), (try planOnce(&p)).pieces[0].end);
++    p.after(0, 0.1);
++    // both leave: 8,192 rows in halves, then whole groups
++    p.ended(4);
++    p.ended(2);
++    for ([_]u64{ 7, 8, 10 }) |k| {
++        try std.testing.expectEqual(4096 * k, (try planOnce(&p)).pieces[0].end);
++        p.after(0.1, 0);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/pfgroup_forward_test.zig b/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
+index 4513f652b4..ca5c689c5e 100644
+--- a/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
++++ b/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
+@@ -242,3 +242,36 @@ test "TF_DSV41_PF_GROUP: a group that fails half-way leaves the slot where it st
+     try testing.expect(b.st.k4ws.buf == null);
+     try testing.expectEqual(mock.allocated, mock.freed);
+ }
++
++test "TF_DSV41_PF_GROUP: a client that leaves an otherwise idle server: the planner's rest gives the workspace back; without one the slot waits as before" {
++    const b = try testing.allocator.create(Bench);
++    defer testing.allocator.destroy(b);
++    try b.init(false);
++    defer b.deinit();
++    var gt: @import("target.zig").GpuTarget = .{ .f = &b.f, .defer_release = true };
++    var h = @import("sched_host.zig").SchedHost.init(testing.allocator, testing.io, &gt, .{});
++    defer h.deinit();
++    const rounds = h.rounds();
++    const rest = rounds.vtable.rest orelse return error.NoRest;
++    try b.read();
++    const held = b.st.k4ws.buf orelse return error.NoWorkspace;
++    // the client left: the lane host's release only marks the slot, the next round's admissions would empty it
++    try gt.target().releaseChecked(0);
++    try testing.expect(mock.live[held.ptr / 256]);
++    // no round comes
++    rest(rounds.ctx);
++    try testing.expect(b.st.k4ws.buf == null);
++    try testing.expect(!mock.live[held.ptr / 256]);
++    try testing.expect(gt.target().available(0));
++    try testing.expectEqual(@as(u64, 0), b.f.slot.pos);
++    // a slot that holds no workspace is emptied where it always was: after the next round's admissions are decided
++    b.at(700);
++    try gt.target().releaseChecked(0);
++    rest(rounds.ctx);
++    try testing.expect(!gt.target().available(0));
++    try testing.expectEqual(@as(u64, 700), b.f.slot.pos);
++    try rounds.vtable.admitted(rounds.ctx);
++    try testing.expect(gt.target().available(0));
++    try testing.expectEqual(mock.allocated, mock.freed);
++    try testing.expectEqual(@as(usize, 0), mock.double_free + mock.early_free);
++}
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index 3e82b76ca0..8dfb4b0a4f 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -65,7 +65,7 @@ pub const SchedHost = struct {
+         return .{ .ctx = h, .vtable = if (h.p.s.turns) &turned else &uncut };
+     }
+ 
+-    const uncut: api.Rounds.VTable = .{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after, .sync = sync };
++    const uncut: api.Rounds.VTable = .{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after, .sync = sync, .rest = rest };
+     const turned: api.Rounds.VTable = blk: {
+         var v = uncut;
+         v.turns = turnsFn;
+@@ -74,7 +74,7 @@ pub const SchedHost = struct {
+ 
+     pub fn describe(h: *const SchedHost, buf: []u8) []const u8 {
+         const s = h.p.s;
+-        return std.fmt.bufPrint(buf, "prompts in pieces of {d} rows between decode rounds (short {d}, share {d}, long > {d} tokens {d} at a time{s})", .{ s.rows, s.short, s.share, s.long_prompt, s.concurrent, if (s.floor != null) ", memory floor and adaptive rows" else "" }) catch "prompts in pieces";
++        return std.fmt.bufPrint(buf, "prompts in pieces of {d} rows between decode rounds (short {d}, share {d}, long > {d} tokens {d} at a time{s}{s}{s})", .{ s.rows, s.short, s.share, s.long_prompt, s.concurrent, if (s.floor != null) ", memory floor and adaptive rows" else "", if (s.ending_first) ", a prompt that can end in a round reads first" else "", if (s.alone_rows > 0 and s.company_rows > 0) ", groups of half the size for a while after company" else "" }) catch "prompts in pieces";
+     }
+ 
+     fn self(ctx: *anyopaque) *SchedHost {
+@@ -183,6 +183,14 @@ pub const SchedHost = struct {
+         h.spills_due = true;
+     }
+ 
++    /// The last request left and no round comes. A prompt that left before its end still holds the prefill workspace (1.5 GiB
++    /// with TF_DSV41_PF_GROUP): its slot is emptied now, by the operations `admitted` would send. Else the slots wait for it.
++    fn rest(ctx: *anyopaque) void {
++        const h = self(ctx);
++        const ws = &@import("forward_prefill.zig").state(h.gt.f).k4ws;
++        if (ws.buf != null and !ws.kept) h.gt.settleReleases();
++    }
++
+     fn arm(ctx: *anyopaque, key: usize) void {
+         const h = self(ctx);
+         const a = h.admits.get(key) orelse return;
+@@ -218,7 +226,10 @@ pub const SchedHost = struct {
+     }
+ 
+     fn after(ctx: *anyopaque, piece_s: f64, decode_s: f64) void {
+-        self(ctx).p.after(piece_s, decode_s);
++        const h = self(ctx);
++        h.p.after(piece_s, decode_s);
++        // rank 0's launches run ahead of its card by a part of a group; a failure is told again by the next piece
++        if (h.p.watchful()) h.gt.f.runner.stream.synchronize() catch |e| std.log.warn("round sync failed: {t}", .{e});
+     }
+ 
+     /// The lane host lends its writing rounds for a round's pieces, or takes them back.
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index a67fefbb13..e74f5ff958 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -100,6 +100,8 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_PF_GROUP_SIDE", "1" },
+         .{ "TF_DSV41_LAYER_TURNS", "250" },
+         .{ "TF_DSV41_DEBT_BOUND", "1" },
++        .{ "TF_DSV41_ENDING_FIRST", "1" },
++        .{ "TF_DSV41_PF_GROUP_COMPANY", "32768" },
+         .{ "TF_DSV41_INDEX_BOUND", "1" },
+         .{ "TF_DSV41_INDEX_TP_SHARD", "1" },
+         .{ "TF_DSV41_X3LD_EPI", "1" },
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index a8238652eb..80f47ffddc 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -142,6 +142,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREFILL_DECODE_ROWS", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit row count (cap prefill rows per round while decoders are active; 0 disables)" },
+     .{ .name = "TF_DSV41_PREFILL_OLDEST_PCT", .scope = .dsv41, .kind = .u64, .trim = " ", .max = 100, .forms = "an integer percentage from 0 to 100 (minimum share for the oldest prefill, 0 disables)" },
+     .{ .name = "TF_DSV41_INDEX_BUDGET_MIB", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 1, .max = 4096, .forms = "a whole MiB count from 1 to 4096" },
++    .{ .name = "TF_DSV41_PF_GROUP_COMPANY", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit row count (after another request was in beside a prompt, groups of half the size for so many of its rows; 0: off)" },
++    .{ .name = "TF_DSV41_ENDING_FIRST", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1: while a waiting prompt can end its reading within a round, no longer one gets rows beside it)" },
+     .{ .name = "TF_DSV41_BATCH_SHORT", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit token count" },
+     .{ .name = "TF_DSV41_LONG_PROMPT", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 1, .forms = "a whole token count of at least 1" },
+     .{ .name = "TF_DSV41_PREFILL_CONCURRENT", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit prompt count" },

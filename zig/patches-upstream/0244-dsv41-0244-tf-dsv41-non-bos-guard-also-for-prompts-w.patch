@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:03:13 -0500
+Subject: [PATCH 244/247] dsv41 0244: TF_DSV41_NON_BOS_GUARD also for prompts
+ with pictures read in layer turns
+
+The positions went to a buffer nobody read.
+---
+ .../deepseek_v41/block_prefill_moe.zig        |  1 +
+ .../deepseek_v41/cuda_non_bos_guard.zig       | 17 ++++-
+ .../deepseek_v41/forward_prefill_glue.zig     |  3 +-
+ .../deepseek_v41/non_bos_guard_cuda_test.zig  | 63 ++++++++++++++++---
+ 4 files changed, 74 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index bb1293c37d..115d2f444d 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -33,6 +33,7 @@ pub fn moeSplit(s: *Seg, L: u32) !void {
+     const xi = try e.buf("w.out.img", .{}, .bf16, &.{ ni, D });
+     const xt: Arg = if (nt > 0) try e.buf("w.out.txt", .{}, .bf16, &.{ nt, D }) else try e.empty(.bf16);
+     try e.glue("image_split", &.{ x, xi, xt });
++    try @import("cuda_non_bos_guard.zig").splitPositions(e, L, nt);
+     const pi = try e.buf("L.moe16.img", .{}, .bf16, &.{ ni, D });
+     try s.moeRows(L, ni, xi, "bias_vl", pi, false);
+     var pt = try e.empty(.bf16);
+diff --git a/zig/src/families/deepseek_v41/cuda_non_bos_guard.zig b/zig/src/families/deepseek_v41/cuda_non_bos_guard.zig
+index cb17215e25..0f3fe0861a 100644
+--- a/zig/src/families/deepseek_v41/cuda_non_bos_guard.zig
++++ b/zig/src/families/deepseek_v41/cuda_non_bos_guard.zig
+@@ -58,8 +58,21 @@ pub fn route(e: anytype, layer: u32, pos_role: []const u8, offset: i64) !void {
+     e.out.items[index].name = "tf_dsv41_router_gemv_v2.route_guard";
+ }
+ 
++/// The buffer a prompt with images keeps its text rows' positions in.
++pub const text_role = "w.guard.text_pos";
++/// The "image_split" argument that names it. The call that fills the buffer carries it, so that whoever gives a program's
++/// roles other names (turns.zig, block_prefill_emit.zig ownCalls) names it alike for the fill and for the routes.
++pub const split_arg = 3;
++
++/// An "image_split" just emitted before layer `layer`'s text rows: the buffer their positions go to. Off, or on another layer: untouched.
++pub fn splitPositions(e: anytype, layer: u32, rows: i64) !void {
++    if (!e.o.non_bos_guard or !guard.affected(layer) or rows == 0) return;
++    try e.appendLast(&.{try e.buf(text_role, .{}, .i64, &.{rows})});
++}
++
+ /// The image split preserves order within text rows; position 0 remains 0 even if preceding rows are images.
+-pub fn textPositions(f: anytype, r: anytype) !void {
++/// `to`: the device address of the split's own buffer (`split_arg`).
++pub fn textPositions(f: anytype, to: u64) !void {
+     const positions = try f.gpa.alloc(i64, f.ids.len);
+     defer f.gpa.free(positions);
+     var n: usize = 0;
+@@ -67,5 +80,5 @@ pub fn textPositions(f: anytype, r: anytype) !void {
+         positions[n] = @intCast(f.slot.pending.?.start + i);
+         n += 1;
+     };
+-    if (n > 0) try f.upload(r.addressOf("w.guard.text_pos") orelse return error.Unbound, std.mem.sliceAsBytes(positions[0..n]));
++    if (n > 0) try f.upload(to, std.mem.sliceAsBytes(positions[0..n]));
+ }
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index 25ec2dabe1..a7a0778cb4 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -211,7 +211,8 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
+     if (eql(u8, step, "zeros")) return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t));
+     if (eql(u8, step, "image_keep")) return (try hooks.vision()).keep(f, r, c);
+     if (eql(u8, step, "image_split") or eql(u8, step, "image_merge")) {
+-        if (f.opts.non_bos_guard and eql(u8, step, "image_split") and r.addressOf("w.guard.text_pos") != null) try @import("cuda_non_bos_guard.zig").textPositions(f, r);
++        const g = @import("cuda_non_bos_guard.zig");
++        if (eql(u8, step, "image_split") and x.len > g.split_arg) try g.textPositions(f, try r.tensorAddr(x[g.split_arg].arg.t));
+         return (try hooks.vision()).split(f, r, c, eql(u8, step, "image_merge"));
+     }
+     if (eql(u8, step, "gm_ticket_again")) return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t)); // vision.moe's text call: the same layer
+diff --git a/zig/src/families/deepseek_v41/non_bos_guard_cuda_test.zig b/zig/src/families/deepseek_v41/non_bos_guard_cuda_test.zig
+index 5a3806584d..ef39c0f67f 100644
+--- a/zig/src/families/deepseek_v41/non_bos_guard_cuda_test.zig
++++ b/zig/src/families/deepseek_v41/non_bos_guard_cuda_test.zig
+@@ -119,23 +119,18 @@ test "non-BOS CUDA: image compaction keeps absolute text positions across prompt
+             @memcpy(std.mem.sliceAsBytes(f.values[0..f.count]), bytes);
+         }
+     };
+-    const Runner = struct {
+-        pub fn addressOf(_: @This(), role: []const u8) ?u64 {
+-            return if (std.mem.eql(u8, role, "w.guard.text_pos")) 256 else null;
+-        }
+-    };
+     const v = @import("image_opts.zig").VBASE;
+     for ([_]u64{ 0, 17, 2048 }) |start| {
+         const ids = [_]u32{ 5, v, v + 1, 6 };
+         const before = ids;
+         var f: Fake = .{ .ids = &ids, .slot = .{ .pending = .{ .start = start } } };
+-        try adapter.textPositions(&f, Runner{});
++        try adapter.textPositions(&f, 256);
+         try t.expectEqual(@as(usize, 2), f.count);
+         try t.expectEqualSlices(i64, &.{ @intCast(start), @intCast(start + 3) }, f.values[0..f.count]);
+         try t.expectEqualSlices(u32, &before, &ids);
+     }
+     var leading_image: Fake = .{ .ids = &.{ v, 5, 6 }, .slot = .{ .pending = .{ .start = 0 } } };
+-    try adapter.textPositions(&leading_image, Runner{});
++    try adapter.textPositions(&leading_image, 256);
+     try t.expectEqualSlices(i64, &.{ 1, 2 }, leading_image.values[0..leading_image.count]);
+ }
+ 
+@@ -304,3 +299,57 @@ test "non-BOS CUDA: in a group of a prompt's pieces every member's routes read t
+     }
+     for (guarded) |n| try t.expectEqual(@as(usize, 3), n); // layers 15, 16, 18; 20's experts run in the replay
+ }
++
++/// Every guarded text route of a program, and whether the last "image_split" before it fills the very buffer it reads.
++fn splitFeedsRoutes(cs: []const calls.Call) !struct { routes: usize, fed: usize } {
++    var routes: usize = 0;
++    var fed: usize = 0;
++    var filled: ?[]const u8 = null;
++    for (cs) |c| {
++        if (std.mem.eql(u8, c.name, "glue.image_split")) filled = if (c.args.len > 3) c.args[3].arg.t.role.buf else null;
++        if (!std.mem.startsWith(u8, c.name, "tf_dsv41_router_gemv_v2.route")) continue;
++        const b = c.args[2].arg.t.role.weight;
++        if (std.mem.indexOf(u8, b, "bias_vl") != null or !guard.affected(try layerOf(c))) continue;
++        try t.expectEqualStrings("tf_dsv41_router_gemv_v2.route_guard", c.name);
++        routes += 1;
++        fed += @intFromBool(filled != null and std.mem.eql(u8, filled.?, c.args[adapter.position_arg].arg.t.role.buf));
++    }
++    return .{ .routes = routes, .fed = fed };
++}
++
++test "non-BOS CUDA: a prompt with pictures fills the positions its text routes read, whatever its roles are called" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: @import("config.zig").Config = .{};
++    const bp = @import("block_prefill.zig");
++    var w = try widths(a);
++    for (0..40) |L| try w.gm.put(a, @intCast(L), .{ (1 << 3) | (1 << 4), (1 << 3) | (1 << 4) });
++    var enc: [21]u32 = undefined;
++    for (&enc, 0..) |*x, i| x.* = @intCast(i);
++    const o: block.Options = .{ .gm_v2 = .one, .branches = true, .limit = 1 << 20, .rope_rows = (1 << 20) + 2048, .index_budget = 64 << 20, .taps = true, .non_bos_guard = true, .image_keep = true, .image_rows = 700 };
++    for ([_]i64{ 0, 4096 }) |start| {
++        const plain = try bp.emitReplay(a, &cfg, &w, o, &enc, 2048, start, .encoder);
++        const forms = [_][]const calls.Call{ plain, try @import("turns.zig").rename(a, plain), try bp.ownCalls(a, plain, "k4~") };
++        for (forms) |cs| {
++            const got = try splitFeedsRoutes(cs);
++            try t.expectEqual(@as(usize, 3), got.routes); // layers 15, 16, 18
++            try t.expectEqual(got.routes, got.fed);
++        }
++        // the fault this is for: a fill by the plain name reaches no route of a renamed program
++        for (forms, [_]usize{ 3, 0, 0 }) |cs, by_name| {
++            var n: usize = 0;
++            for (cs) |c| if (std.mem.eql(u8, c.name, "tf_dsv41_router_gemv_v2.route_guard")) {
++                n += @intFromBool(std.mem.eql(u8, c.args[adapter.position_arg].arg.t.role.buf, adapter.text_role));
++            };
++            try t.expectEqual(by_name, n);
++        }
++    }
++    // the switch off, and a segment of nothing but image rows: the split as it was
++    var off = o;
++    off.non_bos_guard = false;
++    var all = o;
++    all.image_rows = 2048;
++    for ([_]block.Options{ off, all }) |x| for (try bp.emitReplay(a, &cfg, &w, x, &enc, 2048, 0, .encoder)) |c|
++        if (std.mem.eql(u8, c.name, "glue.image_split")) try t.expectEqual(@as(usize, 3), c.args.len);
++}

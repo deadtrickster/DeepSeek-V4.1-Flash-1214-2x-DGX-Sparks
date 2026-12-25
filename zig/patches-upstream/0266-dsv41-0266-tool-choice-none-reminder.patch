@@ -1,12 +1,15 @@
-From cf2285292b41dd7c87748e3c0024bc6aa73c40be Mon Sep 17 00:00:00 2001
+From 8f08d64be3eaa1a96ac3e65b3af717a488a408b2 Mon Sep 17 00:00:00 2001
 From: Iliia Khaprov <i.khaprov@gmail.com>
 Date: Thu, 24 Dec 2026 21:03:51 +0100
-Subject: [PATCH] dsv41: 0138 tool_choice none adds a no-call reminder
+Subject: [PATCH] dsv41: 0138 tool_choice none adds a no-call reminder instead
+ of a grammar
 
-Under tool_choice none the tools stay in the prompt (#272), so the model
-still wrote a call, which the reply then cut, leaving an empty answer. A
+The grammar that kept the answer off the DSML opener made the model spell
+the call with a placeholder token, which leaked into the content. A
 latest_reminder after the last message tells the model calls are off. It
-sits past every kept prefix, so the session cache stays warm.
+sits past every kept prefix, so the session cache stays warm (#272).
+
+(cherry picked from commit cf2285292b41dd7c87748e3c0024bc6aa73c40be)
 ---
  zig/src/server/deepseek_request.zig     | 15 +++++++++++++++
  zig/src/server/openai.zig               |  2 ++
@@ -84,4 +87,5 @@ index 4598da446..ecfe7857c 100644
      var arena = std.heap.ArenaAllocator.init(a);
      defer arena.deinit();
 -- 
-2.53.0
+2.43.0
+

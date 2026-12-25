@@ -1,0 +1,354 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:55:52 -0500
+Subject: [PATCH 258/263] dsv41 0258: TF_DSV41_NON_BOS_GUARD also takes
+ DeepSeek's published router rows
+
+0230 knew only the rows of Mia-AiLab's packs, rounded to 16-bit floats. Now both forms, all 19 layers in one of them; anything else stops the start.
+---
+ docs/environment.md                           |  2 +-
+ zig/src/families/deepseek_v41/cuda_model.zig  |  4 +-
+ .../deepseek_v41/cuda_non_bos_guard.zig       | 33 ++++---
+ .../families/deepseek_v41/cuda_weights.zig    |  6 +-
+ zig/src/families/deepseek_v41/named.zig       | 39 ++++++++
+ .../families/deepseek_v41/non_bos_guard.zig   | 94 ++++++++++++++-----
+ .../deepseek_v41/non_bos_guard_cuda_test.zig  | 23 ++---
+ .../deepseek_v41/non_bos_guard_test.zig       | 28 ++++++
+ 8 files changed, 176 insertions(+), 53 deletions(-)
+
+diff --git a/docs/environment.md b/docs/environment.md
+index 0d59324800..0f64adc549 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -652,7 +652,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ENGRAM_WARM` | 0 or 1 |
+ | `TF_DSV41_BIAS32` | the path of a 61,440-byte file (unset or blank: off): the router's bias of the 40 layers in 32 bits as DeepSeek publishes it, in place of the pack's 16. **Replies change.** Only the published values are taken (SHA-256 in the code), and each must round to the pack's; the pack and the prepared images stay as they are. Both ranks alike |
+ | `TF_DSV41_BIAS32_COUNT` | a path (unset or blank: off): rank 0 picks every prompt row's experts a second time with the 16-bit bias and writes the counts there, a layer a line. Slow, for measuring only; needs `TF_DSV41_BIAS32`, refuses `TF_DSV41_NON_BOS_GUARD=1` |
+-| `TF_DSV41_NON_BOS_GUARD` | 0 or 1 (default 0). 1: the 22 experts of layers 15 to 37 that carry DeepSeek-V4.1-Flash-1214's begin-of-text token are closed to every other row, prompt, writing and draft check alike, at any length: without it a short prompt ("Hi") can break its reply. **Replies change.** A start checks the 19 layers' gates and refuses other weights. Both ranks alike. Port of TensorFold bff83f21cb |
++| `TF_DSV41_NON_BOS_GUARD` | 0 or 1 (default 0). 1: the 22 experts of layers 15 to 37 that carry DeepSeek-V4.1-Flash-1214's begin-of-text token are closed to every other row, prompt, writing and draft check alike, at any length: without it a short prompt ("Hi") can break its reply. **Replies change.** A start checks the 19 layers' gates and refuses other weights: all 19 must be DeepSeek's rows in one form, as published or rounded to 16-bit floats, and the log says which. Both ranks alike. Port of TensorFold bff83f21cb |
+ | `TF_DSV41_ROUTER_ROUND` | 0 or 1 (default 0). 1: the router launches of a writing round of 9 to 16 rows (three or four chats) run `router_round.cuh`'s kernel: the same sums in the same order a logit, the same bytes. The draft's router and rounds of other sizes keep theirs |
+ | `TF_DSV41_ROUTER_WIDE` | 0 or 1 (default 0). 1: a prompt's router launches of more than 16 rows run `router_wide.cuh`'s kernel: the same sums in the same order a logit, other rows and experts side by side, the same bytes. Not with `TF_DSV41_PF_ROUTER_TC=1` |
+ | `TF_DSV41_SESSION_DISK_THREAD` | 0 or 1 (default 0). 1: kept conversations are written to and read from the drive on a thread of their own, and the ranks wait for each other in short votes; a drive slower than the link's timeout on one rank is a pause, not PeerFailed, and a drive only one rank finds full drops the conversation on every rank. Not with `TF_DSV41_SESSION_RESIDENT_GIB` |
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 4a34434f4b..e457fc9586 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -338,8 +338,8 @@ pub const Model = struct {
+         try @import("router_bias32.zig").complete(m.weights.bias32 != null, m.weights.bias32_rows);
+         if (m.weights.bias32 != null) std.log.info("router bias: {d} layers in DeepSeek's own 32 bits, each value the pack's when rounded (TF_DSV41_BIAS32; replies change)", .{m.weights.bias32_rows});
+         try @import("bias_count_open.zig").open(a, io, &m.kernels, &m.weights, m.tcfg.rank);
+-        try @import("cuda_non_bos_guard.zig").complete(m.weights.non_bos_guard, m.weights.guarded_gates);
+-        if (m.weights.non_bos_guard) std.log.info("non-BOS guard: {d} experts of {d} layers closed to every row but position 0's, gates checked (TF_DSV41_NON_BOS_GUARD=1; replies change)", .{ @import("non_bos_guard.zig").spine.len, m.weights.guarded_gates });
++        if (try @import("cuda_non_bos_guard.zig").complete(m.weights.non_bos_guard, m.weights.guarded)) |rows|
++            std.log.info("non-BOS guard: {d} experts of {d} layers closed to every row but position 0's, gates checked: {s} (TF_DSV41_NON_BOS_GUARD=1; replies change)", .{ @import("non_bos_guard.zig").spine.len, @import("non_bos_guard.zig").gates.len, rows.words() });
+         if (try @import("serve_knobs.zig").engramX8(&@import("serve_knobs.zig").env)) try @import("engram_x8_load.zig").install(&m.driver, &m.kernels, &m.weights, m.tcfg.rank);
+         if (try @import("serve_knobs.zig").ixWpKernel(&@import("serve_knobs.zig").env)) try @import("ix_wp_load.zig").install(&m.driver, &m.kernels, &m.weights, gpa, m.tcfg.rank);
+         try @import("pfplain_load.zig").install(&m.driver, &m.kernels, &m.weights, &m.cfg, try @import("serve_knobs.zig").pfDensePlain(&@import("serve_knobs.zig").env), gpa, m.tcfg.rank);
+diff --git a/zig/src/families/deepseek_v41/cuda_non_bos_guard.zig b/zig/src/families/deepseek_v41/cuda_non_bos_guard.zig
+index 0f3fe0861a..a79cc6047b 100644
+--- a/zig/src/families/deepseek_v41/cuda_non_bos_guard.zig
++++ b/zig/src/families/deepseek_v41/cuda_non_bos_guard.zig
+@@ -22,22 +22,31 @@ pub fn bias(n: named.Named, out: *align(16) [2 * guard.experts]f32, key: []u8) !
+     return result;
+ }
+ 
+-/// True for a guarded layer's gate rows, once they are the published ones: the expert numbers mean nothing on others.
+-pub fn gate(n: named.Named) !bool {
+-    if (!std.mem.startsWith(u8, n.name, "L") or !std.mem.endsWith(u8, n.name, ".moe.gate")) return false;
+-    const dot = std.mem.indexOfScalar(u8, n.name, '.') orelse return false;
+-    const layer = std.fmt.parseInt(u32, n.name[1..dot], 10) catch return false;
+-    if (!guard.affected(layer)) return false;
++/// A guarded layer's gate rows go into `seen` once they are DeepSeek's in the form the layers before them had: the expert numbers
++/// mean nothing on others. Any other tensor is left alone.
++pub fn gate(n: named.Named, seen: *guard.Checked) !void {
++    if (!std.mem.startsWith(u8, n.name, "L") or !std.mem.endsWith(u8, n.name, ".moe.gate")) return;
++    const dot = std.mem.indexOfScalar(u8, n.name, '.') orelse return;
++    const layer = std.fmt.parseInt(u32, n.name[1..dot], 10) catch return;
++    if (!guard.affected(layer)) return;
+     var sha: [32]u8 = undefined;
+     std.crypto.hash.sha2.Sha256.hash(n.bytes, &sha, .{});
+-    if (std.mem.readInt(u128, sha[0..16], .big) == guard.gateSha(layer).?) return true;
+-    std.log.scoped(.dsv41).warn("TF_DSV41_NON_BOS_GUARD=1: layer {d}'s router is not DeepSeek-V4.1-Flash-1214's as the guard knows it; its expert numbers do not hold for these weights", .{layer});
+-    return error.NonBosGuardOtherWeights;
++    const sum = std.mem.readInt(u128, sha[0..16], .big);
++    const before = seen.*;
++    seen.see(layer, sum) catch |e| {
++        const log = std.log.scoped(.dsv41);
++        if (guard.rowsOf(layer, sum)) |rows| {
++            log.warn("TF_DSV41_NON_BOS_GUARD=1: layer {d}'s router is {s}, the layers before it are {s}: no one pack holds both", .{ layer, rows.words(), before.some.rows.words() });
++        } else log.warn("TF_DSV41_NON_BOS_GUARD=1: layer {d}'s router is not DeepSeek-V4.1-Flash-1214's in either form the guard knows; its expert numbers do not hold for these weights", .{layer});
++        return e;
++    };
+ }
+ 
+-/// Every guarded layer's gate was seen and checked (a check that saw nothing is not a check).
+-pub fn complete(on: bool, gates: u32) !void {
+-    if (on and gates != guard.gates.len) return error.NonBosGuardGatesNotChecked;
++/// The form of the router rows once every guarded layer's were read and checked (a check that saw nothing is not a check);
++/// null with the guard off.
++pub fn complete(on: bool, seen: guard.Checked) !?guard.Rows {
++    if (!on) return null;
++    return seen.all() orelse error.NonBosGuardGatesNotChecked;
+ }
+ 
+ /// The guarded route's argument holding each row's position; 20 to 22 are prune, eps and the drafter's anchor_stride.
+diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/deepseek_v41/cuda_weights.zig
+index 9f68c533ff..f3ad044bb8 100644
+--- a/zig/src/families/deepseek_v41/cuda_weights.zig
++++ b/zig/src/families/deepseek_v41/cuda_weights.zig
+@@ -22,8 +22,8 @@ pub const Weights = struct {
+     bytes: usize = 0,
+     digest: bool = true,
+     non_bos_guard: bool = false,
+-    /// guarded layers whose gate rows were checked against the published weights (cuda_non_bos_guard.zig gate)
+-    guarded_gates: u32 = 0,
++    /// the guarded layers whose gate rows were checked against DeepSeek's, and in which form (cuda_non_bos_guard.zig gate)
++    guarded: @import("non_bos_guard.zig").Checked = .none,
+     /// TF_DSV41_BIAS32: the router's bias rows in 32 bits (router_bias32.zig), and how many took the pack's place
+     bias32: ?@import("router_bias32.zig").Table = null,
+     bias32_rows: u32 = 0,
+@@ -90,7 +90,7 @@ pub const Weights = struct {
+             var image: [2 * @import("non_bos_guard.zig").experts]f32 align(16) = undefined;
+             var key: [96]u8 = undefined;
+             const adapter = @import("cuda_non_bos_guard.zig");
+-            if (try adapter.gate(n)) w.guarded_gates += 1;
++            try adapter.gate(n, &w.guarded);
+             const own = if (w.bias32) |table| try table.replace(n) else null;
+             if (try adapter.bias(own orelse n, &image, &key)) |guarded| try w.transfer(d, &.{guarded});
+         };
+diff --git a/zig/src/families/deepseek_v41/named.zig b/zig/src/families/deepseek_v41/named.zig
+index 810548534e..0fb0613ae3 100644
+--- a/zig/src/families/deepseek_v41/named.zig
++++ b/zig/src/families/deepseek_v41/named.zig
+@@ -425,6 +425,45 @@ test "an F16 router bias and confidence head reach the forward as exactly widene
+     }
+ }
+ 
++test "TF_DSV41_NON_BOS_GUARD: the doubled bias of a pack with DeepSeek's own F32 bias, and of one that rounded it to F16" {
++    const guarded = @import("cuda_non_bos_guard.zig");
++    const a = testing.allocator;
++    // no 16-bit float holds these: 1/3 + i/1000 as a 32-bit one
++    var values: [384]f32 = undefined;
++    for (&values, 0..) |*v, i| v.* = 1.0 / 3.0 + @as(f32, @floatFromInt(i)) / 1000.0;
++    for ([_][]const u8{ "F32", "F16" }) |dtype| {
++        const wide = std.mem.eql(u8, dtype, "F32");
++        const size: usize = if (wide) 4 else 2;
++        var tmp = testing.tmpDir(.{});
++        defer tmp.cleanup();
++        const data = try @import("pack.zig").image(a, &.{.{ .name = "b", .dtype = dtype, .shape = &.{values.len} }});
++        defer a.free(data);
++        const body = data[data.len - size * values.len ..];
++        for (values, 0..) |v, i| if (wide) std.mem.writeInt(u32, body[4 * i ..][0..4], @bitCast(v), .little) else std.mem.writeInt(u16, body[2 * i ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little);
++        try tmp.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors", .data = data });
++        const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
++        defer a.free(dir);
++        var p = try Pack.open(a, testing.io, dir);
++        defer p.deinit();
++        var b: Builder = .{ .gpa = a, .io = testing.io, .pack = &p };
++        defer b.deinit();
++        var none: ?[]f32 = null;
++        try b.native("L35.moe.bias", rules.get("ffn.gate.bias").?, .{ .name = "b", .info = p.get("b").?, .slice = .whole, .bytes = size * values.len }, 0, 1, null, &none);
++        try testing.expectEqual(@as(usize, 384 * 4), b.out.items[0].bytes.len);
++        var image: [2 * 384]f32 align(16) = undefined;
++        var key: [96]u8 = undefined;
++        const pair = (try guarded.bias(b.out.items[0], &image, &key)).?;
++        try testing.expectEqualStrings("L35.moe.bias.non_bos", pair.name);
++        try testing.expectEqual(@as(usize, 2 * 384 * 4), pair.bytes.len);
++        for (values, 0..) |v, i| {
++            const own: f32 = if (wide) v else @as(f16, @floatCast(v));
++            try testing.expectEqual(own, image[i]); // position 0's row: every expert as the pack has it
++            const shut = i == 282 or i == 316 or i == 364; // layer 35's three
++            try testing.expectEqual(if (shut) @as(f32, -10000) else own, image[384 + i]);
++        }
++    }
++}
++
+ test "a float projection loads as fp32 holding bf16 values, twice its stored bytes" {
+     const a = testing.allocator;
+     var tmp = testing.tmpDir(.{});
+diff --git a/zig/src/families/deepseek_v41/non_bos_guard.zig b/zig/src/families/deepseek_v41/non_bos_guard.zig
+index bac691bdcc..954275e0ec 100644
+--- a/zig/src/families/deepseek_v41/non_bos_guard.zig
++++ b/zig/src/families/deepseek_v41/non_bos_guard.zig
+@@ -20,35 +20,81 @@ pub const spine = [_]Pair{
+     .{ .layer = 37, .expert = 290 },
+ };
+ 
+-/// Each guarded layer's gate rows (bf16, 384 x 5,120, as the engine holds them): the first half of their SHA-256.
+-/// The list above is no property the weights show at rest, so it is bound to the weights it was found on.
+-pub const gates = [_]struct { layer: u32, sha: u128 }{
+-    .{ .layer = 15, .sha = 0x621e40caa3b54d7208ec139a939a99e9 },
+-    .{ .layer = 16, .sha = 0xbc39630320630eb4e0da94a696b65fdc },
+-    .{ .layer = 18, .sha = 0x19f6731c21dc4b63434de96069141e47 },
+-    .{ .layer = 20, .sha = 0x8e1164e734acf80a44b8930c20d058d3 },
+-    .{ .layer = 21, .sha = 0x10527ac74d0f1901a4bd7d38557bd250 },
+-    .{ .layer = 22, .sha = 0xa24b3ea1b2132dc2a28afd21b79f9d38 },
+-    .{ .layer = 23, .sha = 0x13966c0a9500aeeacf6ce2f984e9bd44 },
+-    .{ .layer = 24, .sha = 0xdf254263abc03a728775575f783b9aba },
+-    .{ .layer = 25, .sha = 0xa0821c7dbc10af6a9a9f8ff702097a3f },
+-    .{ .layer = 26, .sha = 0xa3d61d570dcfd67d284d8a3527d84c16 },
+-    .{ .layer = 27, .sha = 0x5461fff1cefabe8791d3bbd0d9ebd903 },
+-    .{ .layer = 28, .sha = 0x2208ac96d1d471d788085527f306efbc },
+-    .{ .layer = 29, .sha = 0xf4341dbeae49b8b29fd3ea6c3866c69b },
+-    .{ .layer = 30, .sha = 0xbe2491f83d47a774db1f904c43d3c075 },
+-    .{ .layer = 31, .sha = 0xd0b5fb5fd6c7e1e77633e58d13d746cb },
+-    .{ .layer = 33, .sha = 0xe2376ae51bb756d03c746f5feb995d01 },
+-    .{ .layer = 34, .sha = 0xb942d96683f73c7e1057fcd4f419ba9d },
+-    .{ .layer = 35, .sha = 0x3cd9d42a1e41cef02abc4fd1da1ab8bf },
+-    .{ .layer = 37, .sha = 0x2f2db91b704c96fefbbfae09e65360e6 },
++/// The two forms DeepSeek-V4.1-Flash-1214's router rows are published in. Row n is expert n in both, and rounding the second
++/// to 16-bit floats gives the first in every number (read byte for byte, all 40 layers, 2026-12-24).
++pub const Rows = enum {
++    /// rounded to 16-bit floats: Mia-AiLab's EXL3 v3 packs
++    rounded,
++    /// DeepSeek's own bytes: its release, and packs that kept them (Plus-Ten)
++    published,
++
++    pub fn words(r: Rows) []const u8 {
++        return switch (r) {
++            .rounded => "DeepSeek's rows rounded to 16-bit floats",
++            .published => "DeepSeek's published rows",
++        };
++    }
++};
++
++/// Each guarded layer's gate rows (bf16, 384 x 5,120, as the engine holds them): the first half of their SHA-256 in either form.
++/// The experts above are no property the weights show at rest, so they are bound to the weights they were found on.
++pub const gates = [_]struct { layer: u32, rounded: u128, published: u128 }{
++    .{ .layer = 15, .rounded = 0x621e40caa3b54d7208ec139a939a99e9, .published = 0x1797c19afa3953b49513308c5a611278 },
++    .{ .layer = 16, .rounded = 0xbc39630320630eb4e0da94a696b65fdc, .published = 0xc638227fb13fc4a1fca3d75712e8d9be },
++    .{ .layer = 18, .rounded = 0x19f6731c21dc4b63434de96069141e47, .published = 0x6b2d3d0f29752e455cc0dcc0cc645d39 },
++    .{ .layer = 20, .rounded = 0x8e1164e734acf80a44b8930c20d058d3, .published = 0x87fefa0056ab93c668d04e408eec54ac },
++    .{ .layer = 21, .rounded = 0x10527ac74d0f1901a4bd7d38557bd250, .published = 0x9e5d9bf2f5b89c4b804fe13b4099b848 },
++    .{ .layer = 22, .rounded = 0xa24b3ea1b2132dc2a28afd21b79f9d38, .published = 0x06b5fb0f735d994a52df7ca074ad9597 },
++    .{ .layer = 23, .rounded = 0x13966c0a9500aeeacf6ce2f984e9bd44, .published = 0x0aff3dc7a88a36a93ddd3978597c52a6 },
++    .{ .layer = 24, .rounded = 0xdf254263abc03a728775575f783b9aba, .published = 0xeebb459b4dbcdf1aa5bdf8b62c611be8 },
++    .{ .layer = 25, .rounded = 0xa0821c7dbc10af6a9a9f8ff702097a3f, .published = 0xf95e07e1d5d05d952fe2d019a7b49202 },
++    .{ .layer = 26, .rounded = 0xa3d61d570dcfd67d284d8a3527d84c16, .published = 0x3e44db1df7b1dd4f0383cc07f0b389bd },
++    .{ .layer = 27, .rounded = 0x5461fff1cefabe8791d3bbd0d9ebd903, .published = 0x2b83cad5abb8c87105d0ae1d569ebbb4 },
++    .{ .layer = 28, .rounded = 0x2208ac96d1d471d788085527f306efbc, .published = 0x5ae53b0bcc6e51365a0f3bccc4c78526 },
++    .{ .layer = 29, .rounded = 0xf4341dbeae49b8b29fd3ea6c3866c69b, .published = 0xdf6ee72cb7355429eea69f870d54d56c },
++    .{ .layer = 30, .rounded = 0xbe2491f83d47a774db1f904c43d3c075, .published = 0xbe6e63d3a6df116f86a8e3c2dcbb4e5c },
++    .{ .layer = 31, .rounded = 0xd0b5fb5fd6c7e1e77633e58d13d746cb, .published = 0x9020dc2ba34637a99292883c1a088f60 },
++    .{ .layer = 33, .rounded = 0xe2376ae51bb756d03c746f5feb995d01, .published = 0x7b960bea1f8f22720261c81b7e76e891 },
++    .{ .layer = 34, .rounded = 0xb942d96683f73c7e1057fcd4f419ba9d, .published = 0x7f95ed049cdd05da2c6ddd069c6b701b },
++    .{ .layer = 35, .rounded = 0x3cd9d42a1e41cef02abc4fd1da1ab8bf, .published = 0xfdfb4479b6d9ecb2f940ed5c4551e56c },
++    .{ .layer = 37, .rounded = 0x2f2db91b704c96fefbbfae09e65360e6, .published = 0x0c12234f630674ae681a95cf4f6e8ade },
+ };
+ 
+-pub fn gateSha(layer: u32) ?u128 {
+-    for (gates) |g| if (g.layer == layer) return g.sha;
++/// Which form `sum` is guarded layer `layer`'s rows in; null: neither.
++pub fn rowsOf(layer: u32, sum: u128) ?Rows {
++    for (gates) |g| if (g.layer == layer) return if (sum == g.rounded) .rounded else if (sum == g.published) .published else null;
+     return null;
+ }
+ 
++/// The guarded layers whose gate rows a start has read so far. One pack holds one form, so all of them must.
++pub const Checked = union(enum) {
++    none,
++    some: struct { rows: Rows, layers: std.StaticBitSet(layers) },
++
++    /// Layer `layer`'s rows have the sum `sum`: refused when it is neither form's, or not the form of the layers before it.
++    pub fn see(c: *Checked, layer: u32, sum: u128) error{NonBosGuardOtherWeights}!void {
++        const rows = rowsOf(layer, sum) orelse return error.NonBosGuardOtherWeights;
++        switch (c.*) {
++            .none => {
++                c.* = .{ .some = .{ .rows = rows, .layers = .empty } };
++                c.some.layers.set(layer);
++            },
++            .some => |*s| {
++                if (s.rows != rows) return error.NonBosGuardOtherWeights;
++                s.layers.set(layer);
++            },
++        }
++    }
++
++    /// The form of a start that has read every guarded layer; null before that.
++    pub fn all(c: Checked) ?Rows {
++        return switch (c) {
++            .none => null,
++            .some => |s| if (s.layers.count() == gates.len) s.rows else null,
++        };
++    }
++};
++
+ pub fn parse(raw: ?[]const u8) !bool {
+     const text = raw orelse return false;
+     if (text.len == 0 or std.mem.eql(u8, text, "0")) return false;
+diff --git a/zig/src/families/deepseek_v41/non_bos_guard_cuda_test.zig b/zig/src/families/deepseek_v41/non_bos_guard_cuda_test.zig
+index ef39c0f67f..26131d3af9 100644
+--- a/zig/src/families/deepseek_v41/non_bos_guard_cuda_test.zig
++++ b/zig/src/families/deepseek_v41/non_bos_guard_cuda_test.zig
+@@ -245,23 +245,24 @@ test "non-BOS CUDA: the drafter's blocks keep every argument, its anchor stride
+     try t.expect(anchored > 0); // the 23-argument route upstream's port would have read as a guarded one
+ }
+ 
+-test "non-BOS CUDA: a start refuses gates that are not the published ones, and a start that checked none" {
++test "non-BOS CUDA: a start refuses gates that are not DeepSeek's, and a start that checked none or only some" {
+     const rows = try t.allocator.alignedAlloc(u8, .@"16", 384 * 5120 * 2);
+     defer t.allocator.free(rows);
+     @memset(rows, 0);
+     var n: @import("named.zig").Named = .{ .name = "L15.moe.gate", .kind = .bf16, .shape = .{ 384, 5120, 1, 1 }, .rank = 2, .bytes = rows };
+-    try t.expectError(error.NonBosGuardOtherWeights, adapter.gate(n));
++    var seen: guard.Checked = .none;
++    try t.expectError(error.NonBosGuardOtherWeights, adapter.gate(n, &seen));
++    try t.expectEqual(guard.Checked.none, seen);
+     n.name = "L14.moe.gate"; // no guarded layer: not read
+-    try t.expect(!try adapter.gate(n));
+-    try adapter.complete(false, 0);
+-    try adapter.complete(true, 19);
+-    for ([_]u32{ 0, 18, 20 }) |k| try t.expectError(error.NonBosGuardGatesNotChecked, adapter.complete(true, k));
+-    var layer_of: usize = 0;
+-    for (0..40) |L| {
+-        try t.expectEqual(guard.affected(@intCast(L)), guard.gateSha(@intCast(L)) != null);
+-        layer_of += @intFromBool(guard.affected(@intCast(L)));
++    try adapter.gate(n, &seen);
++    try t.expectEqual(guard.Checked.none, seen);
++    try t.expectEqual(@as(?guard.Rows, null), try adapter.complete(false, .none));
++    try t.expectError(error.NonBosGuardGatesNotChecked, adapter.complete(true, .none));
++    for (guard.gates) |g| {
++        try t.expectError(error.NonBosGuardGatesNotChecked, adapter.complete(true, seen));
++        try seen.see(g.layer, g.published);
+     }
+-    try t.expectEqual(guard.gates.len, layer_of);
++    try t.expectEqual(@as(?guard.Rows, .published), try adapter.complete(true, seen));
+ }
+ 
+ test "non-BOS CUDA: in a group of a prompt's pieces every member's routes read the positions its own rotary step reads" {
+diff --git a/zig/src/families/deepseek_v41/non_bos_guard_test.zig b/zig/src/families/deepseek_v41/non_bos_guard_test.zig
+index ef4c34c07d..aaa9533a42 100644
+--- a/zig/src/families/deepseek_v41/non_bos_guard_test.zig
++++ b/zig/src/families/deepseek_v41/non_bos_guard_test.zig
+@@ -62,3 +62,31 @@ test "non-BOS guard: absolute positions survive every prompt chunk seam and deco
+     try t.expect(!guard.useMasked(true, 15, 0));
+     try t.expect(guard.useMasked(true, 15, std.math.maxInt(u64)));
+ }
++
++test "non-BOS guard: a start whose 19 routers are all of one form is known by it, in any order; a mix or one other sum is refused" {
++    try t.expectEqual(@as(usize, 19), guard.gates.len);
++    for (0..guard.layers) |L| {
++        const listed = for (guard.gates) |g| {
++            if (g.layer == L) break true;
++        } else false;
++        try t.expectEqual(guard.affected(@intCast(L)), listed);
++    }
++    for ([_]guard.Rows{ .rounded, .published }) |form| for ([_]bool{ false, true }) |backwards| {
++        var seen: guard.Checked = .none;
++        for (0..guard.gates.len) |i| {
++            try t.expectEqual(@as(?guard.Rows, null), seen.all());
++            const g = guard.gates[if (backwards) guard.gates.len - 1 - i else i];
++            const own = if (form == .rounded) g.rounded else g.published;
++            const other = if (form == .rounded) g.published else g.rounded;
++            // one changed bit, another layer's sum, a layer without the guard, and after the first layer the other form
++            const next = guard.gates[(i + 1) % guard.gates.len];
++            for ([_]u128{ own ^ 1, own ^ (1 << 127), 0 }) |sum| try t.expectError(error.NonBosGuardOtherWeights, seen.see(g.layer, sum));
++            if (next.layer != g.layer) try t.expectError(error.NonBosGuardOtherWeights, seen.see(next.layer, own));
++            try t.expectError(error.NonBosGuardOtherWeights, seen.see(14, own));
++            if (i > 0) try t.expectError(error.NonBosGuardOtherWeights, seen.see(g.layer, other));
++            try seen.see(g.layer, own);
++            try seen.see(g.layer, own); // the same layer again is no further layer
++        }
++        try t.expectEqual(@as(?guard.Rows, form), seen.all());
++    };
++}

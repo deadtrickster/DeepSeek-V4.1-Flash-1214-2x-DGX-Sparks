@@ -1,0 +1,773 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:08:21 -0500
+Subject: [PATCH 250/263] dsv41 0250: TF_DSV41_ROUTER_OWN, each Spark routes
+ its own half of a prompt's rows
+
+The picks and weights, 56 bytes a row, travel behind the experts' input. The same kernel and inputs a row, the same bytes. The idea is the row-sharded
+reading of local-inference-lab/hyperflare-blackwell-recipes (Apache-2.0); no code of it is taken. Needs TF_DSV41_MHC_PF_SPLIT=1.
+**Not without 0255:** on a server with pictures on, the engine stops at the first text prompt.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/src/families/deepseek_v41/aot_needs.zig   |   1 +
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ .../families/deepseek_v41/block_prefill.zig   |   1 +
+ .../deepseek_v41/block_prefill_group_side.zig |  27 ++-
+ .../deepseek_v41/block_prefill_mhc.zig        |   8 +-
+ .../deepseek_v41/block_prefill_moe.zig        |  88 +++++---
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../families/deepseek_v41/mhc_pf_opt_test.zig | 192 ++++++++++++++++++
+ zig/src/families/deepseek_v41/mhc_split.zig   |   4 +
+ .../families/deepseek_v41/mhc_split_glue.zig  |  32 ++-
+ .../families/deepseek_v41/pfgroup_test.zig    |  21 +-
+ zig/src/families/deepseek_v41/rank_shared.zig |   2 +
+ zig/src/families/deepseek_v41/serve_knobs.zig |   3 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   6 +
+ .../deepseek_v41/turns_roles_test.zig         |   5 +-
+ .../deepseek_v41/turns_sched_test.zig         |   3 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 19 files changed, 356 insertions(+), 44 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index a8c760f543..4f4cc14544 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -578,6 +578,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_ROUND_PROF` | tool, test | logs |
+ | `TF_DSV41_NON_BOS_GUARD` | tool, test | other |
+ | `TF_DSV41_ROUTER_GROUP_ROT` | tool, test | other |
++| `TF_DSV41_ROUTER_OWN` | tool, test | other |
+ | `TF_DSV41_ROUTER_ROUND` | tool, test | other |
+ | `TF_DSV41_ROUTER_WIDE` | tool, test | other |
+ | `TF_DSV41_ROWS_CAP` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 25344f8dfa..ad3a84a45b 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -697,6 +697,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_MHC_PF_FUSED` | 0 or 1 |
+ | `TF_DSV41_MHC_PF_SPLIT` | 0 or 1 |
+ | `TF_DSV41_PF_ATTN_OWN` | 0 or 1 |
++| `TF_DSV41_ROUTER_OWN` | 0 or 1 |
+ | `TF_DSV41_PREFILL` | full or replay |
+ | `TF_DSV41_PROMPT_TAIL` | verify or prefill |
+ | `TF_DSV41_MHC_DEFER_AT` | 0 or off or exchange (case-insensitive) |
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+index a0f0c7410b..7a5b304dbf 100644
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -202,6 +202,7 @@ pub const Served = struct {
+         o.mhc_pf_fused = try knobs.mhcPfFused(&knobs.env);
+         o.mhc_pf_split = try knobs.mhcPfSplit(&knobs.env);
+         o.pf_attn_own = try knobs.pfAttnOwn(&knobs.env);
++        o.pf_router_own = try knobs.pfRouterOwn(&knobs.env);
+         if (o.pf_overlap > 0) o.branches = (try @import("branches.zig").settings()).on;
+         if (try knobs.indexBudget(&knobs.env)) |b| o.index_budget = b;
+         // TF_DSV41_MHC_PFDEC: its norm is `_finish_k` without COEF at the windows it covers
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 113d7bc9f7..2f42fc46c5 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -128,6 +128,8 @@ pub const Options = struct {
+     mhc_pf_split: bool = false,
+     /// TF_DSV41_PF_ATTN_OWN (0 / 1, default 0): with the split, attention projects its input for this rank's rows, the results gathered
+     pf_attn_own: bool = false,
++    /// TF_DSV41_ROUTER_OWN (0 / 1, default 0): with the split, this rank routes its own rows before the experts' input is gathered
++    pf_router_own: bool = false,
+     /// TF_DSV41_PF_TBO: CED encoder segments two at a time, the second a layer behind on the side stream (`branches`)
+     pf_tbo: bool = false,
+     /// TF_DSV41_PF_GROUP_SIDE: a group's exchanges on the side stream behind another member's work (`branches`, TP=2)
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index c70a2e9f39..021ee86249 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -76,6 +76,7 @@ pub const Seg = struct {
+     sent_moe: bool = false,
+     pend: i64 = 0, // TF_DSV41_PF_OVERLAP_SITE: the last exchange's k side pieces (marks 1..k); 0: none pending
+     mhc_cut: ?mhc_split.Cut = null, // TF_DSV41_MHC_PF_SPLIT: this segment's cut; the first sites still mix every row
++    routed: bool = false, // TF_DSV41_ROUTER_OWN: the site before this layer's experts has their picks already
+     mhc_active: bool = false, // from the first half-size exchange on: the streams hold this rank's rows alone
+ 
+     // -- TF_DSV41_PF_OVERLAP: the exchanges in row pieces, overlapped with their producers' next piece -------------
+diff --git a/zig/src/families/deepseek_v41/block_prefill_group_side.zig b/zig/src/families/deepseek_v41/block_prefill_group_side.zig
+index 63f231953f..6d3b3bb669 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_group_side.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_group_side.zig
+@@ -37,6 +37,10 @@ const kinds = [_]Kind{
+     twice("L.kv.own"),
+     twice("L.qn"),
+     twice("L.kv"),
++    // TF_DSV41_ROUTER_OWN: this rank's rows' picks and weights, then every row's
++    twice("L.mhc.routes"),
++    twice("L.pick"),
++    twice("L.wts"),
+ };
+ 
+ /// `role` and a second one in the group's workspace.
+@@ -51,6 +55,7 @@ const cost = struct {
+     const site = 600;
+     const attention = 3600;
+     const route = 1000;
++    const rotate = 1300;
+     const table = 1500;
+ };
+ 
+@@ -80,6 +85,11 @@ const Member = struct {
+     arrives: u64 = 0,
+ };
+ 
++/// Whether an exchange sends its argument `i` (what it does not send it receives, or lands in).
++fn sent(c: Call, i: usize) bool {
++    return i == 0 or (i == 4 and eql(u8, c.name, "glue.mhc_gather_out"));
++}
++
+ fn sends(c: Call) bool {
+     if (calls.isExchange(c)) return true;
+     for ([_][]const u8{ "glue.mhc_swap", "glue.mhc_gather_out", "glue.own_gather" }) |n| if (c.glue and eql(u8, c.name, n)) return true;
+@@ -116,11 +126,19 @@ fn names(x: calls.Arg, role: []const u8) bool {
+     };
+ }
+ 
++/// Whether the part routes its own rows (its time then holds the rotation's, as the round-one profile had it).
++fn routed(cs: []const Call) bool {
++    for (cs) |c| if (std.mem.startsWith(u8, c.name, "tf_dsv41_router_gemv_v2.")) return true;
++    return false;
++}
++
+ fn part(cs: []const Call, last: bool) Item {
+     var p: Item = .{ .cs = cs, .sends = false };
+     for (cs) |c| {
+         if (std.mem.startsWith(u8, c.name, "tf_dsv41_mhc_pf_v1.") or eql(u8, c.name, "_site")) p.time += cost.site;
+-        if (std.mem.startsWith(u8, c.name, "tf_dsv41_router_gemv_v2.")) p.time += cost.route;
++        // TF_DSV41_ROUTER_OWN: half the rows, at the site; the last part then has the rotation alone
++        if (std.mem.startsWith(u8, c.name, "tf_dsv41_router_gemv_v2.")) p.time += if (touches(c, "L.mhc.routes")) cost.route / 2 else cost.route;
++        if (eql(u8, c.name, "tf_dsv41_x3gm_v1.rot") and !routed(cs)) p.time += cost.rotate;
+         if (inHostOrder(c)) p.order.host = true;
+         if (eql(u8, c.name, "glue.engram_rows")) p.time += cost.table;
+         for ([_][]const u8{ "_kv_store", "_index_k", "_pool_norm", "glue.stage_in", "glue.stage_out", "glue.proj_carry", "glue.ced_stash", "glue.copy_rows" }) |n| {
+@@ -168,10 +186,11 @@ fn lives(a: std.mem.Allocator, items: []const Item) ![]Life {
+         const begins = try a.alloc(bool, items.len);
+         @memset(begins, false);
+         for (items, 0..) |x, i| if (x.sends) {
+-            for (x.cs[0].args[1..]) |y| if (names(y.arg, role)) {
+-                begins[i] = true;
++            var goes = false;
++            for (x.cs[0].args, 0..) |y, k_arg| if (names(y.arg, role)) {
++                if (sent(x.cs[0], k_arg)) goes = true else begins[i] = true;
+             };
+-            if (names(x.cs[0].args[0].arg, role)) {
++            if (goes) {
+                 var j = i;
+                 while (j > 0) {
+                     j -= 1;
+diff --git a/zig/src/families/deepseek_v41/block_prefill_mhc.zig b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+index ab386edd9c..02ba4aa55f 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_mhc.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+@@ -168,7 +168,13 @@ fn siteSharded(s: *Seg, L: u32, which: []const u8, mode: moe.Mode, cut: mhc_spli
+     }
+     // TF_DSV41_PF_ATTN_OWN: the attention projects these rows where they are
+     const own = std.mem.eql(u8, which, "hc_attn") and s.ownCut(L) != null;
+-    if (!own) try e.glue("mhc_gather_out", &.{ out_s_buf, try e.buf("w.out", .{}, .bf16, &.{ n, D }), try landing(e, cut), .{ .i = cut.h0 } });
++    if (!own) {
++        const moe_pf = @import("block_prefill_moe.zig");
++        // TF_DSV41_ROUTER_OWN: the experts' site: this rank's rows are routed here, and the routes go with them
++        const routes: ?[3]Arg = if (std.mem.eql(u8, which, "hc_ffn") and moe_pf.routesOwn(e)) try moe_pf.routeOwn(s, L, cut, out_s) else null;
++        try e.glue("mhc_gather_out", &.{ out_s_buf, try e.buf("w.out", .{}, .bf16, &.{ n, D }), try landing(e, cut), .{ .i = cut.h0 } });
++        if (routes) |r| try e.appendLast(&r);
++    }
+     e.coef = 1 - e.coef;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index e01945e129..d14e2da352 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const calls = @import("block_calls.zig");
+ const gm2pf = @import("gm2pf.zig");
++const mhc_split = @import("mhc_split.zig");
+ const prefill = @import("block_prefill.zig");
+ const E = prefill.E;
+ const Arg = calls.Arg;
+@@ -74,32 +75,13 @@ pub fn ticketOf(e: *E, again: bool) !Arg {
+     return ticket;
+ }
+ 
+-/// The MoE over `n` rows at `x` into `part`; `again`: the layer's second call (its own MoE ticket).
+-pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part: Arg, again: bool) !void {
++/// The router over `n` rows at `x`, the segment's from `first` on, into `pick` and `wts` (a row's experts and the shared slot).
++fn routeRows(s: *Seg, L: u32, x: Arg, n: i64, comptime bias: []const u8, pick: Arg, wts: Arg, first: i64) !void {
+     const e = s.e;
+-    // the call's own rows are the emitter's rows (the projections' M, their scratch): a plain n-row segment's MoE
+-    const seg_rows = e.n;
+-    e.n = n;
+-    defer e.n = seg_rows;
+-    if (e.o.format == .release_fp8) {
+-        const first = e.out.items.len;
+-        try @import("release_moe.zig").body(e, L, n, x, bias, part);
+-        if (s.multi != null) for (e.out.items[first..]) |*call| {
+-            if (std.mem.endsWith(u8, call.name, ".route_guard")) @constCast(call.args)[@import("cuda_non_bos_guard.zig").position_arg].arg.t.role = .{ .buf = "w.mpos64" };
+-        };
+-        return;
+-    }
+-    const routed_x = try Routed.of(e, L, n);
+-    const D = routed_x.D;
+-    const topk = routed_x.topk;
+-    const slots: i64 = topk + 1;
+-    const Et = routed_x.Et;
+-    const I = routed_x.I;
+-    const P = n * topk;
+-    const pick = try e.buf("L.pick", .{}, .i32, &.{ n, slots });
+-    const wts = try e.buf("L.wts", .{}, .f32, &.{ n, slots });
++    const r = try Routed.of(e, L, n);
++    const slots: i64 = r.topk + 1;
+     // the router a launch a CHUNK of rows; calls of <= 16 rows the narrow kernel (TF_DSV41_RG_NARROW 2)
+-    const logits = try e.buf("L.logits", .{}, .f32, &.{ n, Et });
++    const logits = try e.buf("L.logits", .{}, .f32, &.{ n, r.Et });
+     var c0: i64 = 0;
+     while (c0 < n) : (c0 += router_chunk) {
+         const m = @min(router_chunk, n - c0);
+@@ -109,10 +91,10 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+         } else 16;
+         const cfg: [2]i64 = if (n <= 16) .{ 2, 0 } else if (m > 16) .{ 8, 2 } else .{ 8, 1 };
+         try e.ext("tf_dsv41_router_gemv_v2.route", &.{
+-            if (whole) x else try rowsOf(e, x, .bf16, c0, m, D),        try e.weight("L{d}.moe.gate", .{L}, .bf16, &.{ Et, D }),
+-            try e.weight("L{d}.moe." ++ bias, .{L}, .f32, &.{Et}),      if (whole) pick else try rowsOf(e, pick, .i32, c0, m, slots),
+-            if (whole) wts else try rowsOf(e, wts, .f32, c0, m, slots), if (whole) logits else try rowsOf(e, logits, .f32, c0, m, Et),
+-            try e.buf("s.router.cnt", .{}, .i32, &.{128}),              .{ .i = topk },
++            if (whole) x else try rowsOf(e, x, .bf16, c0, m, r.D),      try e.weight("L{d}.moe.gate", .{L}, .bf16, &.{ r.Et, r.D }),
++            try e.weight("L{d}.moe." ++ bias, .{L}, .f32, &.{r.Et}),    if (whole) pick else try rowsOf(e, pick, .i32, c0, m, slots),
++            if (whole) wts else try rowsOf(e, wts, .f32, c0, m, slots), if (whole) logits else try rowsOf(e, logits, .f32, c0, m, r.Et),
++            try e.buf("s.router.cnt", .{}, .i32, &.{128}),              .{ .i = r.topk },
+             .{ .i = slots },                                            .{ .f = E.dec(e.cfg.routed_scale) },
+             .{ .i = tile },                                             .{ .i = cfg[0] },
+             .{ .i = cfg[1] },                                           .{ .b = true },
+@@ -129,8 +111,56 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+             last.args = more;
+         } else if (e.o.r1_sig) try e.appendLast(&.{.{ .list = &.{} }});
+         if (comptime std.mem.eql(u8, bias, "bias"))
+-            try @import("cuda_non_bos_guard.zig").route(e, L, if (e.o.image_rows != 0) "w.guard.text_pos" else if (s.multi != null) "w.mpos64" else "w.pos64", c0);
++            try @import("cuda_non_bos_guard.zig").route(e, L, if (e.o.image_rows != 0) "w.guard.text_pos" else if (s.multi != null) "w.mpos64" else "w.pos64", first + c0);
++    }
++}
++
++/// TF_DSV41_ROUTER_OWN: this rank's rows routed where the experts' site left them (`x`), before the input travels; the arguments
++/// the site's gather takes the routes along by: this rank's (picks, then weights), and where both ranks' rows go. Each row is
++/// routed by itself, so the picks are those of the whole segment's router. After Flare's row-sharded reading
++/// (local-inference-lab/hyperflare-blackwell-recipes, Apache-2.0).
++pub fn routeOwn(s: *Seg, L: u32, cut: mhc_split.Cut, x: Arg) ![3]Arg {
++    const e = s.e;
++    const m = cut.rows(e.o.rank);
++    const slots: i64 = @as(i64, e.cfg.expertsOf(L).topk) + 1;
++    const own = try e.buf("L.mhc.routes", .{}, .i32, &.{ 2, cut.big(), slots });
++    const pick = try e.view(own.t.role, .i32, &.{ m, slots }, &.{ slots, 1 }, 0);
++    const wts = try e.view(own.t.role, .f32, &.{ m, slots }, &.{ slots, 1 }, cut.big() * slots * 4);
++    try routeRows(s, L, x, m, "bias", pick, wts, cut.mine(e.o.rank)[0]);
++    s.routed = true;
++    return .{ own, try e.buf("L.pick", .{}, .i32, &.{ cut.n, slots }), try e.buf("L.wts", .{}, .f32, &.{ cut.n, slots }) };
++}
++
++/// Whether a split segment's rows are routed on their own rank: text alone, whose rows all take the one bias.
++pub fn routesOwn(e: *const E) bool {
++    return e.o.pf_router_own and e.o.image_rows == 0 and e.o.format != .release_fp8;
++}
++
++/// The MoE over `n` rows at `x` into `part`; `again`: the layer's second call (its own MoE ticket).
++pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part: Arg, again: bool) !void {
++    const e = s.e;
++    // the call's own rows are the emitter's rows (the projections' M, their scratch): a plain n-row segment's MoE
++    const seg_rows = e.n;
++    e.n = n;
++    defer e.n = seg_rows;
++    if (e.o.format == .release_fp8) {
++        const first = e.out.items.len;
++        try @import("release_moe.zig").body(e, L, n, x, bias, part);
++        if (s.multi != null) for (e.out.items[first..]) |*call| {
++            if (std.mem.endsWith(u8, call.name, ".route_guard")) @constCast(call.args)[@import("cuda_non_bos_guard.zig").position_arg].arg.t.role = .{ .buf = "w.mpos64" };
++        };
++        return;
+     }
++    const routed_x = try Routed.of(e, L, n);
++    const D = routed_x.D;
++    const topk = routed_x.topk;
++    const slots: i64 = topk + 1;
++    const Et = routed_x.Et;
++    const I = routed_x.I;
++    const P = n * topk;
++    const pick = try e.buf("L.pick", .{}, .i32, &.{ n, slots });
++    const wts = try e.buf("L.wts", .{}, .f32, &.{ n, slots });
++    if (s.routed) s.routed = false else try routeRows(s, L, x, n, bias, pick, wts, 0);
+     // the kit's fp16 weights, the shared slot masked, the routed slots' contiguous copies
+     const rs: i64 = if (n == 1) slots else topk;
+     const y_dtype = routed_x.y;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 8e8c077bcf..069b8385bd 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 160, 87, 45, 63 }, counts);
++    try t.expectEqual([4]usize{ 161, 87, 45, 63 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig b/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
+index 815c785673..0cc975c8d9 100644
+--- a/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
++++ b/zig/src/families/deepseek_v41/mhc_pf_opt_test.zig
+@@ -439,3 +439,195 @@ test "TF_DSV41_PF_ATTN_OWN: own rows projected where the site left them, the res
+         for (need.sizes.keys(), need.sizes.values()) |k, v| try testing.expect((plan.sizes.get(k) orelse 0) >= v);
+     }
+ }
++
++test "TF_DSV41_ROUTER_OWN: each rank routes its half where the site left it, at its own positions; the rest of a segment is the same" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    const layers = [_]u32{ 0, 1, 2, 3, 20 };
++    const guard = @import("cuda_non_bos_guard.zig");
++    for ([_]i64{ 512, 513, 1151, 2047, 2048 }) |n| for ([_]bool{ false, true }) |guarded| {
++        var sizes: [2]std.ArrayList(i64) = @splat(.empty);
++        for ([_]u32{ 0, 1 }) |rank| {
++            var o: block.Options = .{ .limit = 8192, .rope_rows = 8192 + 2048, .prefill_rows = 2048, .world = 2, .rank = rank, .gm_v2 = .one, .mhc_pf_fused = true, .mhc_pf_split = true, .pf_attn_own = true, .r1 = true, .non_bos_guard = guarded };
++            const off = try bp.emitReplay(a, &cfg, &w, o, &layers, n, 0, .encoder);
++            o.pf_router_own = true;
++            const on = try bp.emitReplay(a, &cfg, &w, o, &layers, n, 0, .encoder);
++            try testing.expectEqual(off.len, on.len);
++            const cut = mhc_split.Cut.of(n);
++            const lo = cut.mine(rank)[0];
++            const m = cut.rows(rank);
++            var routes: usize = 0;
++            var i: usize = 0;
++            while (i < off.len) : (i += 1) {
++                // off: gather, route; on: route, gather
++                if (!std.mem.startsWith(u8, on[i].name, "tf_dsv41_router_gemv_v2.")) {
++                    try testing.expectEqualDeep(off[i], on[i]);
++                    continue;
++                }
++                const r = on[i];
++                const was = off[i + 1];
++                const g = on[i + 1];
++                try testing.expectEqualStrings(was.name, r.name);
++                try testing.expectEqualStrings("glue.mhc_gather_out", off[i].name);
++                try testing.expectEqualStrings("glue.mhc_gather_out", g.name);
++                try testing.expectEqualDeep(off[i].args, g.args[0..4]);
++                // the input is what the gather sends of it, the routes' home is what it takes along, and they land where the router wrote
++                try testing.expectEqualStrings(g.args[0].arg.t.role.buf, r.args[0].arg.t.role.buf);
++                try testing.expectEqualSlices(i64, &.{ m, cfg.hidden }, r.args[0].arg.t.shape);
++                for ([_]usize{ 3, 4 }) |k| {
++                    try testing.expectEqualStrings(g.args[4].arg.t.role.buf, r.args[k].arg.t.role.buf);
++                    try testing.expectEqualDeep(was.args[k].arg, g.args[k + 2].arg);
++                    try testing.expectEqual(m, r.args[k].arg.t.shape[0]);
++                }
++                const slots = was.args[8].arg.i;
++                try testing.expectEqual(@as(i64, 0), r.args[3].arg.t.offset);
++                try testing.expectEqual(cut.big() * slots * 4, r.args[4].arg.t.offset);
++                // gate, bias and every setting of the launch as before
++                for ([_]usize{ 1, 2 }) |k| try testing.expectEqualDeep(was.args[k], r.args[k]);
++                for (7..20) |k| try testing.expectEqualDeep(was.args[k], r.args[k]);
++                if (std.mem.endsWith(u8, r.name, ".route_guard")) {
++                    const p = r.args[guard.position_arg].arg.t;
++                    try testing.expectEqualStrings(was.args[guard.position_arg].arg.t.role.buf, p.role.buf);
++                    try testing.expectEqual(lo * 8, p.offset);
++                    try testing.expectEqual(m, p.shape[0]);
++                }
++                try sizes[rank].appendSlice(a, g.args[4].arg.t.shape);
++                routes += 1;
++                i += 1;
++            }
++            try testing.expectEqual(layers.len - 1, routes);
++            try testing.expectEqual(if (guarded) count(off, "tf_dsv41_router_gemv_v2.route_guard") else 0, count(on, "tf_dsv41_router_gemv_v2.route_guard"));
++        }
++        try testing.expectEqualSlices(i64, sizes[0].items, sizes[1].items); // both ranks send alike
++    };
++    // rows that are not split, and a prompt with pictures (two biases): nothing changes
++    var o: block.Options = .{ .limit = 8192, .rope_rows = 8192 + 2048, .prefill_rows = 2048, .world = 2, .rank = 1, .gm_v2 = .one, .mhc_pf_fused = true, .mhc_pf_split = true };
++    for ([_][2]i64{ .{ 511, 0 }, .{ 2048, 700 } }) |c| {
++        o.image_rows = c[1];
++        o.pf_router_own = false;
++        const off = try bp.emitReplay(a, &cfg, &w, o, &layers, c[0], 0, .encoder);
++        o.pf_router_own = true;
++        try testing.expectEqualDeep(off, try bp.emitReplay(a, &cfg, &w, o, &layers, c[0], 0, .encoder));
++    }
++}
++
++/// Two ranks' memories of one layout, host bytes standing for device memory: a gather reads the peer's at the same place.
++const Pair = struct {
++    const Collective = @import("tp").collective.Collective;
++    const cuda = @import("cuda");
++    var mem: [2][]align(16) u8 = undefined;
++    ranks: [2]u32 = .{ 0, 1 },
++    vt: Collective.VTable = undefined,
++
++    fn rankOf(p: *anyopaque) u32 {
++        return @as(*const u32, @ptrCast(@alignCast(p))).*;
++    }
++    fn worldOf(_: *anyopaque) u32 {
++        return 2;
++    }
++    fn inside(at: u64, bytes: usize, rank: usize) ![]u8 {
++        const o = at -% @intFromPtr(mem[rank].ptr);
++        if (o > mem[rank].len or bytes > mem[rank].len - o) return error.Invalid;
++        return mem[rank][@intCast(o)..][0..bytes];
++    }
++    fn gather(p: *anyopaque, send: u64, recv: u64, n: usize, t: @import("tp").collective.DType, _: cuda.abi.Stream) @import("tp").collective.Error!void {
++        const me = rankOf(p);
++        const bytes = n * t.size();
++        for (0..2) |r| {
++            const src = inside(send - @intFromPtr(mem[me].ptr) + @intFromPtr(mem[r].ptr), bytes, r) catch return error.Invalid;
++            @memmove(inside(recv + r * bytes, bytes, me) catch return error.Invalid, src);
++        }
++    }
++    fn copy(dst: cuda.abi.DevicePtr, src: cuda.abi.DevicePtr, n: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        for (0..2) |r| if (inside(dst, n, r)) |to| {
++            @memmove(to, inside(src, n, r) catch return 1);
++            return 0;
++        } else |_| {};
++        return 1;
++    }
++};
++
++test "TF_DSV41_ROUTER_OWN: the gather leaves every row's input, picks and weights at its place on both ranks, and nothing past them" {
++    const run = @import("run.zig");
++    const glue = @import("mhc_split_glue.zig");
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const D: i64 = 40; // wide enough that a landing buffer of inputs holds the routes, as 5,120 is
++    const S: i64 = 7;
++    for ([_]i64{ 512, 513, 1151 }) |n| {
++        const cut = mhc_split.Cut.of(n);
++        const big = cut.big();
++        const names = [_][]const u8{ "out_s", "out", "tmp", "routes", "pick", "wts" };
++        const sizes = [_]i64{ big * D * 2, n * D * 2, 2 * big * D * 2, 2 * big * S * 4, n * S * 4, n * S * 4 };
++        var at: [names.len]usize = undefined;
++        var end: usize = 0;
++        for (sizes, &at) |z, *o| {
++            o.* = end;
++            end = std.mem.alignForward(usize, end + @as(usize, @intCast(z)) + 64, 16); // 64 bytes nobody may write behind each
++        }
++        for (&Pair.mem) |*m| {
++            m.* = try a.alignedAlloc(u8, .@"16", end);
++            @memset(m.*, 0xAA);
++        }
++        const input = struct {
++            fn at_(row: i64, col: i64) u16 {
++                return @truncate(@as(u64, @intCast(row * 211 + col)));
++            }
++        }.at_;
++        // what each rank's site and router leave: its own rows, from the front of its buffers
++        for (0..2) |r| {
++            const m = Pair.mem[r];
++            const lo = cut.mine(@intCast(r))[0];
++            for (0..@intCast(cut.rows(@intCast(r)))) |i| {
++                const row = lo + @as(i64, @intCast(i));
++                for (0..D) |c| std.mem.writeInt(u16, m[at[0] + (i * D + c) * 2 ..][0..2], input(row, @intCast(c)), .little);
++                for (0..S) |c| {
++                    std.mem.writeInt(i32, m[at[3] + (i * S + c) * 4 ..][0..4], @intCast(row * 8 + @as(i64, @intCast(c))), .little);
++                    std.mem.writeInt(i32, m[at[3] + (@as(usize, @intCast(big * S)) + i * S + c) * 4 ..][0..4], @intCast(-(row * 8 + @as(i64, @intCast(c))) - 1), .little);
++                }
++            }
++        }
++        var d = @import("load_mock.zig").init();
++        d.api.cuMemcpyDtoDAsync_v2 = Pair.copy;
++        var p: Pair = .{};
++        p.vt.rank = Pair.rankOf;
++        p.vt.world = Pair.worldOf;
++        p.vt.all_gather = Pair.gather;
++        const t = struct {
++            fn of(name: []const u8, dt: calls.Dt, shape: []const i64, stride: []const i64) calls.Named {
++                return .{ .arg = .{ .t = .{ .role = .{ .buf = name }, .dt = dt, .shape = shape, .stride = stride } } };
++            }
++        }.of;
++        const args = [_]calls.Named{
++            t("out_s", .bf16, &.{ big, D }, &.{ D, 1 }),
++            t("out", .bf16, &.{ n, D }, &.{ D, 1 }),
++            if (cut.even()) .{ .arg = .{ .t = .{ .role = .empty, .dt = .bf16, .shape = &.{0}, .stride = &.{1} } } } else t("tmp", .bf16, &.{ 2, big, D }, &.{ big * D, D, 1 }),
++            .{ .arg = .{ .i = cut.h0 } },
++            t("routes", .i32, &.{ 2, big, S }, &.{ big * S, S, 1 }),
++            t("pick", .i32, &.{ n, S }, &.{ S, 1 }),
++            t("wts", .f32, &.{ n, S }, &.{ S, 1 }),
++        };
++        for (0..2) |r| {
++            var rn: run.Runner = .{ .gpa = a, .d = &d, .stream = .{ .d = &d, .handle = null }, .kernels = undefined, .triton = undefined, .weights = undefined };
++            for (names, at) |name, o| try rn.addrs.put(a, name, @intFromPtr(Pair.mem[r].ptr) + o);
++            var f: @import("forward.zig").Forward = undefined;
++            f.comm = .{ .ptr = &p.ranks[r], .vtable = &p.vt };
++            try glue.gatherOut(&f, &rn, &.{ .triton = false, .glue = true, .name = "glue.mhc_gather_out", .args = &args });
++        }
++        for (Pair.mem) |m| {
++            for (0..@intCast(n)) |row| {
++                for (0..D) |c| try testing.expectEqual(input(@intCast(row), @intCast(c)), std.mem.readInt(u16, m[at[1] + (row * D + c) * 2 ..][0..2], .little));
++                for (0..S) |c| {
++                    const v: i32 = @intCast(row * 8 + c);
++                    try testing.expectEqual(v, std.mem.readInt(i32, m[at[4] + (row * S + c) * 4 ..][0..4], .little));
++                    try testing.expectEqual(-v - 1, std.mem.readInt(i32, m[at[5] + (row * S + c) * 4 ..][0..4], .little));
++                }
++            }
++            for (sizes, at) |z, o| for (m[o + @as(usize, @intCast(z)) ..][0..64]) |b| try testing.expectEqual(@as(u8, 0xAA), b);
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/mhc_split.zig b/zig/src/families/deepseek_v41/mhc_split.zig
+index c11e4ba9e7..3f4367f8dc 100644
+--- a/zig/src/families/deepseek_v41/mhc_split.zig
++++ b/zig/src/families/deepseek_v41/mhc_split.zig
+@@ -23,6 +23,10 @@ pub fn attnOwn(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_PF_ATTN_OWN", get("TF_DSV41_PF_ATTN_OWN"), false);
+ }
+ 
++pub fn routerOwn(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_ROUTER_OWN", get("TF_DSV41_ROUTER_OWN"), false);
++}
++
+ /// Folds the two switches into the TP bootstrap family digest; returns `base` unchanged when both are off.
+ pub fn combineAgreement(base: ?[32]u8, get: Get) ?[32]u8 {
+     return foldFlag(foldFlag(base, name, get("TF_DSV41_MHC_PF_SPLIT")), attn_own_name, get("TF_DSV41_PF_ATTN_OWN"));
+diff --git a/zig/src/families/deepseek_v41/mhc_split_glue.zig b/zig/src/families/deepseek_v41/mhc_split_glue.zig
+index 09f92b27dd..47f0fad87c 100644
+--- a/zig/src/families/deepseek_v41/mhc_split_glue.zig
++++ b/zig/src/families/deepseek_v41/mhc_split_glue.zig
+@@ -46,10 +46,11 @@ pub fn swap(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+     }
+ }
+ 
+-/// glue.mhc_gather_out(out_s, out, tmp, h0): gathers normed output shards into `out [n, D]` (zero-copy when even).
++/// glue.mhc_gather_out(out_s, out, tmp, h0[, routes, pick, wts]): gathers normed output shards into `out [n, D]` (zero-copy when
++/// even); TF_DSV41_ROUTER_OWN: then the rows' picks and weights, `routes` [2, big, slots] into `pick` and `wts` [n, slots].
+ pub fn gatherOut(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+     const x = c.args;
+-    if (x.len < 4) return error.BadGlue;
++    if (x.len != 4 and x.len != 7) return error.BadGlue;
+     const shard = x[0].arg.t;
+     const out = x[1].arg.t;
+     const tmp = x[2].arg.t;
+@@ -65,7 +66,7 @@ pub fn gatherOut(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+     const count: usize = @intCast(big * D);
+     if (cut.even()) {
+         try f.comm.allGather(s_addr, o_addr, count, .bf16, r.stream.handle);
+-        return;
++        return if (x.len == 7) gatherRoutes(f, r, cut, x[4].arg.t, x[5].arg.t, x[6].arg.t, 0);
+     }
+     const t_addr = try r.tensorAddr(tmp);
+     const row_bytes: usize = @intCast(2 * D);
+@@ -74,6 +75,31 @@ pub fn gatherOut(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+     const r1_bytes: usize = @intCast((n - cut.h0) * 2 * D);
+     try copy(r, o_addr, t_addr, r0_bytes);
+     try copy(r, o_addr + r0_bytes, t_addr + @as(usize, @intCast(big)) * row_bytes, r1_bytes);
++    // the landing buffer is free again: its two copies stand before these on the stream
++    if (x.len == 7) try gatherRoutes(f, r, cut, x[4].arg.t, x[5].arg.t, x[6].arg.t, t_addr);
++}
++
++/// Both ranks' picks and weights, four bytes a value; uneven halves land at `tmp` first (`gatherOut`: 2 x big x D bf16 there).
++fn gatherRoutes(f: *Forward, r: *run.Runner, cut: mhc_split.Cut, own: calls.Tensor, pick: calls.Tensor, wts: calls.Tensor, tmp: u64) !void {
++    const slots: i64 = pick.shape[1];
++    const count: usize = @intCast(cut.big() * slots);
++    if (pf_glue.numel(own) != 2 * count or pick.shape[0] != cut.n or wts.shape[0] != cut.n or wts.shape[1] != slots) return error.BadGlue;
++    if (pick.stride[0] != slots or wts.stride[0] != slots) return error.BadGlue;
++    const row: usize = @intCast(4 * slots);
++    const r0: usize = @as(usize, @intCast(cut.h0)) * row;
++    const r1: usize = @as(usize, @intCast(cut.n - cut.h0)) * row;
++    const from = try r.tensorAddr(own);
++    for ([_]calls.Tensor{ pick, wts }, 0..) |to, i| {
++        const src = from + i * count * 4;
++        const dst = try r.tensorAddr(to);
++        if (cut.even()) {
++            try f.comm.allGather(src, dst, count, .i32, r.stream.handle);
++            continue;
++        }
++        try f.comm.allGather(src, tmp, count, .i32, r.stream.handle);
++        try copy(r, dst, tmp, r0);
++        try copy(r, dst + r0, tmp + count * 4, r1);
++    }
+ }
+ 
+ /// glue.own_gather(part, out, tmp, h0): TF_DSV41_PF_ATTN_OWN, both ranks' rows of one projection (bf16) into
+diff --git a/zig/src/families/deepseek_v41/pfgroup_test.zig b/zig/src/families/deepseek_v41/pfgroup_test.zig
+index 4461da2689..3da359ebec 100644
+--- a/zig/src/families/deepseek_v41/pfgroup_test.zig
++++ b/zig/src/families/deepseek_v41/pfgroup_test.zig
+@@ -66,6 +66,7 @@ const effects = [_]Effect{
+     .{ .name = "_fused", .w = &.{17} },
+     .{ .name = "glue.exchange", .w = &.{1} },
+     .{ .name = "tf_dsv41_router_gemv_v2.route", .w = &.{ 3, 4, 5, 6 } },
++    .{ .name = "tf_dsv41_router_gemv_v2.route_guard", .w = &.{ 3, 4, 5, 6 } },
+     .{ .name = "glue.gm_picks", .w = &.{ 2, 3 } },
+     .{ .name = "tf_dsv41_x3gm_v1.rot", .w = &.{ 5, 6, 11, 12 } },
+     .{ .name = "glue.swiglu", .w = &.{2} },
+@@ -93,7 +94,8 @@ const effects = [_]Effect{
+     .{ .name = "tf_dsv41_mhc_pf_v1.fused", .w = &.{ 11, 12, 13, 14, 15 }, .rw = &.{1} },
+     .{ .name = "tf_dsv41_mhc_pf_v1.post", .rw = &.{1} },
+     .{ .name = "glue.mhc_swap", .w = &.{1} },
+-    .{ .name = "glue.mhc_gather_out", .w = &.{ 1, 2 } },
++    // 5, 6: TF_DSV41_ROUTER_OWN, the picks and weights of both ranks' rows
++    .{ .name = "glue.mhc_gather_out", .w = &.{ 1, 2, 5, 6 } },
+     .{ .name = "glue.own_gather", .w = &.{ 1, 2 } },
+     // TF_DSV41_INDEX_TP_SHARD: every rank's rows of a selection, the last rank's share padded
+     .{ .name = "glue.select_gather", .w = &.{1} },
+@@ -242,7 +244,10 @@ pub const Machine = struct {
+                         const share = @import("block_prefill_select.zig").Shard.of(at.n, 2, m.rank).?;
+                         break :blk (share.hi - share.lo) * row;
+                     } else @as(i64, @intCast(buffers.extent(t)));
+-                    const v = m.read(r, t.offset, upto, at);
++                    // this rank's picks, then its weights, each padded to the larger half (block_prefill_moe.routeOwn)
++                    const two = i == 4 and std.mem.eql(u8, c.name, "glue.mhc_gather_out");
++                    const own = @import("mhc_split.zig").Cut.of(at.n).rows(m.rank) * t.shape[t.shape.len - 1] * 4;
++                    const v = if (two) m.read(r, t.offset, own, at) ^ std.math.rotl(u64, m.read(r, t.offset + @divExact(upto, 2), own, at), 1) else m.read(r, t.offset, upto, at);
+                     h.update(std.mem.asBytes(&v));
+                     // a carry's copy stands at the commit in the one and in the layer in the other: the next member's read of it is compared
+                     if (!carries(c)) try m.log.append(m.a, .{ .member = at.member, .name = c.name, .arg = i, .role = r, .v = v });
+@@ -860,6 +865,13 @@ pub fn halves(o: block.Options, rank: u32, fused: bool, own: bool) block.Options
+     x.pf_attn_own = own;
+     return x;
+ }
++/// With TF_DSV41_ROUTER_OWN, and the greeting guard, whose routes read each row's position.
++pub fn routed(o: block.Options) block.Options {
++    var x = o;
++    x.pf_router_own = true;
++    x.non_bos_guard = true;
++    return x;
++}
+ 
+ test "TF_DSV41_PF_GROUP split and hidden: a group with a short last member writes past no buffer planned for the full one" {
+     // nothing checks a buffer's end at run time (run.Runner.tensorAddr): a role larger here than planned writes over its neighbour
+@@ -869,7 +881,7 @@ test "TF_DSV41_PF_GROUP split and hidden: a group with a short last member write
+     const w = try widths(wa.allocator());
+     const last = (1 << 20) - 4 * 2048 - 2;
+     var seen: usize = 0;
+-    for ([_]block.Options{ beside, halves(served, 0, true, true), halves(served, 1, true, true), halves(beside, 0, true, false), halves(beside, 0, true, true), halves(beside, 1, true, true), halves(beside, 1, false, true) }) |o| {
++    for ([_]block.Options{ beside, halves(served, 0, true, true), halves(served, 1, true, true), halves(beside, 0, true, false), halves(beside, 0, true, true), halves(beside, 1, true, true), halves(beside, 1, false, true), routed(halves(served, 1, true, true)), routed(halves(beside, 0, true, true)), routed(halves(beside, 1, true, false)) }) |o| {
+         var arena = std.heap.ArenaAllocator.init(testing.allocator);
+         defer arena.deinit();
+         const a = arena.allocator();
+@@ -911,6 +923,7 @@ test "TF_DSV41_PF_GROUP_SIDE leaves every byte the segments leave one after anot
+         };
+         for ([_]u32{ 0, 1 }) |rank| for ([_]bool{ false, true }) |on| {
+             try testing.expect(try sameAsSingly(halves(beside, rank, on, on), cse, true, false, null));
++            try testing.expect(try sameAsSingly(routed(halves(beside, rank, on, on)), cse, true, on, null));
+         };
+     }
+ }
+@@ -946,7 +959,7 @@ test "TF_DSV41_PF_GROUP_SIDE: no call touches what is on its way; both ranks sen
+     const a = arena.allocator();
+     const cfg: Config = .{};
+     const w = try widths(a);
+-    for (cases) |cse| for ([_]block.Options{ beside, halves(beside, 0, true, false), halves(beside, 0, true, true), halves(beside, 0, false, false) }) |o| {
++    for (cases) |cse| for ([_]block.Options{ beside, halves(beside, 0, true, false), halves(beside, 0, true, true), halves(beside, 0, false, false), routed(halves(beside, 0, true, true)), routed(halves(beside, 0, false, false)) }) |o| {
+         const cs = try group.emitGroup(a, &cfg, &w, o, false, &enc, cse.rows, cse.start);
+         var plain_o = o;
+         plain_o.pf_group_side = false;
+diff --git a/zig/src/families/deepseek_v41/rank_shared.zig b/zig/src/families/deepseek_v41/rank_shared.zig
+index 491226898e..fe946fa82b 100644
+--- a/zig/src/families/deepseek_v41/rank_shared.zig
++++ b/zig/src/families/deepseek_v41/rank_shared.zig
+@@ -16,6 +16,7 @@ pub const names = [_]Name{
+     .{ .name = "TF_DSV41_MHC_PF_SPLIT" },
+     .{ .name = "TF_DSV41_MHC_PF_FUSED" },
+     .{ .name = "TF_DSV41_PF_ATTN_OWN" },
++    .{ .name = "TF_DSV41_ROUTER_OWN" },
+     // the length of a slice is read on rank 0 alone (turns.zig)
+     .{ .name = "TF_DSV41_LAYER_TURNS", .compare = .on },
+     .{ .name = "TF_DSV41_ROUTER_WIDE" },
+@@ -69,6 +70,7 @@ const wanted = [_]struct { [:0]const u8, []const u8 }{
+     .{ "TF_DSV41_MHC_PF_SPLIT", "1" },
+     .{ "TF_DSV41_MHC_PF_FUSED", "1" },
+     .{ "TF_DSV41_PF_ATTN_OWN", "1" },
++    .{ "TF_DSV41_ROUTER_OWN", "1" },
+     .{ "TF_DSV41_LAYER_TURNS", "250" },
+     .{ "TF_DSV41_ROUTER_WIDE", "1" },
+     .{ "TF_DSV41_LAYER_HASH_UPPER", "1" },
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 1a6c5c2d4b..f19bb01c95 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -101,6 +101,9 @@ pub const mhcPfSplit = @import("mhc_split.zig").enabled;
+ /// TF_DSV41_PF_ATTN_OWN (0 / 1, default 0): with the split, attention projects its input for this rank's rows (block_prefill_attn.ownCut).
+ pub const pfAttnOwn = @import("mhc_split.zig").attnOwn;
+ 
++/// TF_DSV41_ROUTER_OWN (0 / 1, default 0): with the split, a rank routes its own rows and the picks travel (block_prefill_moe.routeOwn).
++pub const pfRouterOwn = @import("mhc_split.zig").routerOwn;
++
+ /// TF_DSV41_GM_GU2 (0 / 1, with TF_DSV41_GM_V2=1): a 4,096-row segment's routed gate / up at x3gm's 128-member tile.
+ pub fn gmGu2(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_GM_GU2", get("TF_DSV41_GM_GU2"), false);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index dafc7ecc42..f3fa6d3c7e 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -186,6 +186,12 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+         return error.BadKnob;
+     }
+     if (f.opts.pf_attn_own) std.log.scoped(.dsv41).info("attn: a split segment projects its own rows and gathers the results (TF_DSV41_PF_ATTN_OWN)", .{});
++    f.opts.pf_router_own = try @import("serve_knobs.zig").pfRouterOwn(&env);
++    if (f.opts.pf_router_own and (!f.opts.mhc_pf_split or try @import("sys").environment.read(bool, "TF_DSV41_PF_ROUTER_TC", false))) {
++        std.log.scoped(.dsv41).err("TF_DSV41_ROUTER_OWN=1 needs TF_DSV41_MHC_PF_SPLIT=1 (the rows it routes) and TF_DSV41_PF_ROUTER_TC=0 (a library's product, not shown to give a row the same bytes in a smaller launch)", .{});
++        return error.BadKnob;
++    }
++    if (f.opts.pf_router_own) std.log.scoped(.dsv41).info("router: a split segment routes its own rows, the picks travel with the experts' input (TF_DSV41_ROUTER_OWN)", .{});
+     if (f.opts.mhc_site_rows > 0) std.log.scoped(.dsv41).info("mhc: prefill boundary sites in pieces of about {d} rows", .{f.opts.mhc_site_rows});
+     if (f.opts.gm_gu2 and f.opts.gm_v2 != .one) {
+         std.log.scoped(.dsv41).err("TF_DSV41_GM_GU2=1 needs TF_DSV41_GM_V2=1 (x3gm v2's one plan a block)", .{});
+diff --git a/zig/src/families/deepseek_v41/turns_roles_test.zig b/zig/src/families/deepseek_v41/turns_roles_test.zig
+index cf8cbac30e..283b18b9f5 100644
+--- a/zig/src/families/deepseek_v41/turns_roles_test.zig
++++ b/zig/src/families/deepseek_v41/turns_roles_test.zig
+@@ -81,7 +81,7 @@ test "layer turns: a single segment cut at every layer leaves what it leaves unc
+     const pool = block.Pool{ .comp_pages = 4097, .ik_pages = 4097, .pts = 4096, .split = false, .early = false, .union_cap = 128 << 20 };
+     // whole mixing, then TF_DSV41_MHC_PF_SPLIT on either rank, with and without its one-pass kernel (which reads this
+     // rank's sum where the experts left it, across the cut) and TF_DSV41_PF_ATTN_OWN; TF_DSV41_INDEX_TP_SHARD
+-    var forms: [6]block.Options = undefined;
++    var forms: [8]block.Options = undefined;
+     forms[0] = vals.served;
+     forms[0].world = 2;
+     var k: usize = 1;
+@@ -91,6 +91,9 @@ test "layer turns: a single segment cut at every layer leaves what it leaves unc
+     };
+     forms[5] = vals.halves(vals.served, 1, true, true);
+     forms[5].index_tp_shard = true;
++    // TF_DSV41_ROUTER_OWN: the picks travel with the experts' input
++    forms[6] = vals.routed(vals.halves(vals.served, 0, true, true));
++    forms[7] = vals.routed(vals.halves(vals.served, 1, false, true));
+     for (&forms) |*o| {
+         o.pool = pool;
+         o.r1 = true;
+diff --git a/zig/src/families/deepseek_v41/turns_sched_test.zig b/zig/src/families/deepseek_v41/turns_sched_test.zig
+index 31f55703b9..6afe09ccfe 100644
+--- a/zig/src/families/deepseek_v41/turns_sched_test.zig
++++ b/zig/src/families/deepseek_v41/turns_sched_test.zig
+@@ -614,7 +614,7 @@ test "layer turns: a prompt read in turns leaves on both ranks the state it leav
+     try t.expectEqual(@as(?api.Reason, .length), failed.chats[1].done);
+ }
+ 
+-test "layer turns with TF_DSV41_PF_GROUP_SIDE, MHC_PF_SPLIT, _FUSED, PF_ATTN_OWN and INDEX_TP_SHARD: each rank keeps the state it leaves alone" {
++test "layer turns with TF_DSV41_PF_GROUP_SIDE, MHC_PF_SPLIT, _FUSED, PF_ATTN_OWN, ROUTER_OWN and INDEX_TP_SHARD: each rank keeps the state it leaves alone" {
+     var arena = std.heap.ArenaAllocator.init(gpa);
+     defer arena.deinit();
+     const a = arena.allocator();
+@@ -623,6 +623,7 @@ test "layer turns with TF_DSV41_PF_GROUP_SIDE, MHC_PF_SPLIT, _FUSED, PF_ATTN_OWN
+         for (&scene.o, 0..) |*o, rank| {
+             o.* = vals.halves(vals.beside, @intCast(rank), on, on);
+             o.index_tp_shard = on;
++            o.pf_router_own = on;
+         }
+         // whole groups, then a short prompt that comes in a turn: groups and single segments
+         for ([_]What{ .nothing, .arrive }) |what| {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index df0ba1fe47..ce3338b242 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -208,6 +208,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_MHC_PF_FUSED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PF_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_ATTN_OWN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ROUTER_OWN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }, .forms = "0 (off), 1..5 (all), or 11..15 (backbone-only) for 0059 ALL4 boundary + fused deferred proj_coef" },
+     .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "0..64 (0059 minimum window rows n to activate deferred proj_coef; default 0)" },
+     .{ .name = "TF_DSV41_MHC_PROJ_SPIN", .scope = .dsv41, .kind = .u32, .max = 100000, .forms = "0..100000 (0059 bounded spin cycles for proj_coef_kernel tail; default 2048)" },

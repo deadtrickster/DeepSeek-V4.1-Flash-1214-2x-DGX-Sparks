@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:23:52 +0000
+Subject: [PATCH] dsv41 0217: TF_DSV41_GM_AHEAD, the expert kernels that read a
+ prompt ask for their weights ahead
+
+The served x3gm v3 pair waited for its weights: with weights that already lie in L2 it needs 43 % of the time (MEASURED on a GB10, one layer,
+2,048 rows, 3-bit weights: gate/up 11.8 ms from memory, 5.1 from L2). It loads them stage by stage through shared memory, three or four stages
+deep, so few loads are on their way at once. gm3a_kernel is the same kernel plus one hint a stage and warp, cp.async.bulk.prefetch.L2 of the
+weights 4 (gate/up) or 8 (down) stages past the last one loaded, across the item's end into the next item's first stages.
+MEASURED, gate/up + down a layer, same bytes as v2 in every run: 512 rows 15.4 -> 11.95 ms, 2,048 rows 18.3 -> 14.6 and 18.7 -> 15.2 (uneven routing),
+4,096 rows 21.7 -> 19.6 and 23.4 -> 19.7.
+A prefetch writes nothing and nothing waits for it. The twelve kernels served until now keep their machine code. Default 0: the same launches.
+Not covered: the 128-member gate/up of TF_DSV41_GM_GU2, and prompts' rotated single input (no served pack has it).
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ zig/kernels/cuda/exl3_block/x3gm3.cu          | 76 ++++++++++++++++++-
+ zig/src/core/contract/dsv41_pending_1.zig     |  2 +
+ zig/src/cuda/exl3_block_exl3.zig              |  3 +
+ zig/src/cuda/exl3_block_x3gm.zig              | 30 +++++++-
+ .../deepseek_v41/env_validate_test.zig        |  2 +-
+ .../deepseek_v41/kernels_replay_experts.zig   |  9 ++-
+ .../deepseek_v41/serve_knobs_apply.zig        |  4 +
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 10 files changed, 119 insertions(+), 10 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 3d5b34e75a..f04e973139 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -438,6 +438,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_FRONT_STAGE` | tool, test | other |
+ | `TF_DSV41_FRONT_TIMING` | tool, test | logs |
+ | `TF_DSV41_GEN_STREAMS` | tool, test | other |
++| `TF_DSV41_GM_AHEAD` | release, tool, test | other |
+ | `TF_DSV41_GM_GU2` | tool, test | other |
+ | `TF_DSV41_GM_V2` | tool, test | other |
+ | `TF_DSV41_GM_V3` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index de9f311f4e..ba76cc71ad 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -648,6 +648,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ENGRAM_WARM` | 0 or 1 |
+ | `TF_DSV41_SESSION_MARKS` | 0 or 1 (1 keeps up to two more prompt snapshots: the system block's cuts and a rewind point near the end; unset or blank: 0) |
+ | `TF_DSV41_STALL_EXIT_S` | whole watchdog seconds from 0 to 18446744073 (unset: no stall watchdog; blank refused) |
++| `TF_DSV41_GM_AHEAD` | 0 or 1 (default 0). 1: the expert kernels that read a prompt ask for their weights 4 (gate/up) and 8 (down) stages ahead, into the GPU's L2 (`cp.async.bulk.prefetch.L2`, sm_90 and later); on a Spark's GB10 a layer's experts take 20 % less time. The same bits. Needs `TF_DSV41_GM_V3=1`; the 128-member gate/up of `TF_DSV41_GM_GU2` has no such kernel |
+ | `TF_DSV41_GM_GU2` | 0 or 1 |
+ | `TF_DSV41_PF_4K` | 0 or 1 |
+ | `TF_DSV41_PF_4K_MEMORY_OK` | 0 or 1 |
+diff --git a/zig/kernels/cuda/exl3_block/x3gm3.cu b/zig/kernels/cuda/exl3_block/x3gm3.cu
+index b977237f34..0d7f2a9d5a 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm3.cu
++++ b/zig/kernels/cuda/exl3_block/x3gm3.cu
+@@ -250,10 +250,23 @@ __device__ __forceinline__ int ld_relaxed(const int* p) {
+     return v;
+ }
+ 
+-// One v3 launch over the passes of every width (gm2_kernel's), the next item claimed and read during this one
+-template <int MATS, int XM, int MTL, int NG, int KS, int NSA, int NGR, int LEAN>
+-__global__ void __launch_bounds__(Smem2<MATS, XM, MTL, NG, KS, NSA, NGR>::THREADS,
+-                                  Smem2<MATS, XM, MTL, NG, KS, NSA, NGR>::MINB) gm3_kernel(const Args a) {
++__device__ __forceinline__ const uint32_t* ld_relaxed_ptr(const int64_t* p) {
++    uint64_t v;
++    asm volatile("ld.global.relaxed.gpu.b64 %0, [%1];\n" : "=l"(v) : "l"(p));
++    return reinterpret_cast<const uint32_t*>(v);
++}
++
++// Asks for `bytes` (a multiple of 16) at `p` (16-byte aligned) in L2. Nothing waits for it, nothing is written: no bit can change.
++__device__ __forceinline__ void l2_ahead(const void* p, uint32_t bytes) {
++#if __CUDA_ARCH__ >= 900
++    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p), "r"(bytes) : "memory");
++#endif
++}
++
++// One v3 launch over the passes of every width (gm2_kernel's), the next item claimed and read during this one.
++// AHD > 0: the weights of the stage AHD past the last one loaded are asked into L2, across the item's end into the next item's first stages.
++template <int MATS, int XM, int MTL, int NG, int KS, int NSA, int NGR, int LEAN, int AHD>
++__device__ __forceinline__ void gm3_body(const Args& a) {
+     constexpr int BM = NG * 8, THREADS = Smem2<MATS, XM, MTL, NG, KS, NSA, NGR>::THREADS, AHEAD = 5;
+     constexpr int RPT = (BM + THREADS - 1) / THREADS;          // member rows a thread reads ahead
+     extern __shared__ __align__(16) unsigned char smem[];
+@@ -277,6 +290,16 @@ __global__ void __launch_bounds__(Smem2<MATS, XM, MTL, NG, KS, NSA, NGR>::THREAD
+     if (meta_sh[0][0] < total)
+         for (int i = threadIdx.x; i < BM; i += THREADS) rows_sh[0][i] = i < meta_sh[0][3] ? a.order[meta_sh[0][2] + i] : -1;
+     int cur = 0;
++    // AHD: warp w's lane 0 owns chunk w of a stage, the NB tiles of one 16-row of one matrix: contiguous in the weights
++    constexpr int CHUNKS = MATS * KS, LAST = NSA - 1 + AHD;
++    static_assert(AHD == 0 || CHUNKS * 32 <= THREADS, "a warp a chunk");
++    const bool owner = AHD > 0 && (threadIdx.x & 31) == 0 && (threadIdx.x >> 5) < CHUNKS;
++    const int cm = (threadIdx.x >> 5) / KS, ck = (threadIdx.x >> 5) % KS, NT = a.N >> 4, ST = (a.K >> 4) / KS;
++    auto weights = [&](int e, int k2, const uint32_t* te, int nb) {   // chunk's first word at stage 0
++        const uint32_t* w = te ? te : (cm ? a.t1 : a.t0) + (size_t)e * ((size_t)(a.K >> 4) * NT * 4 * k2);
++        return w + (size_t)(ck * NT + nb * NB) * 4 * k2;
++    };
++    bool cold = true;                                           // the first item: nobody asked for its stages
+     for (;;) {
+         __syncthreads();                                        // this item's rows and meta are written
+         const int item = meta_sh[cur][0];
+@@ -285,7 +308,34 @@ __global__ void __launch_bounds__(Smem2<MATS, XM, MTL, NG, KS, NSA, NGR>::THREAD
+         const int nx = cur ^ 1;
+         // the next item, one dependent step a stage: claim; pass entry; publish; member rows; publish
+         int claim = 0, pe_v = 0, off_v = 0, cnt_v = 0, rows_v[RPT];
++        const uint32_t *w_now = nullptr, *w_next = nullptr;
++        int k_now = 0, k_next = 0;                              // 0: no next item
++        if (owner) {
++            const int64_t* tp = cm ? a.tp1 : a.tp0;
++            k_now = a.k2e[e];
++            w_now = weights(e, k_now, tp ? reinterpret_cast<const uint32_t*>(tp[e]) : nullptr, nb);
++            if (cold)
++                for (int j = NSA - 1; j < LAST && j < ST; ++j) l2_ahead(w_now + (size_t)j * KS * NT * 4 * k_now, NB * 16 * k_now);
++        }
++        cold = false;
++        auto ahead = [&](int s) {
++            if (!owner) return;
++            if (s == 4) {                                       // published at stage 2
++                if (meta_sh[nx][0] < total) {
++                    const int64_t* tp = cm ? a.tp1 : a.tp0;
++                    const int en = meta_sh[nx][1];
++                    k_next = ld_relaxed(a.k2e + en);
++                    w_next = tp ? ld_relaxed_ptr(tp + en) : nullptr;
++                }
++            } else if (s == 5 && k_next) {
++                w_next = weights(meta_sh[nx][1], k_next, w_next, meta_sh[nx][0] % NBLK);
++            }
++            const int j = s + LAST;
++            if (j < ST) l2_ahead(w_now + (size_t)j * KS * NT * 4 * k_now, NB * 16 * k_now);
++            else if (s >= 5 && k_next && j - ST < ST) l2_ahead(w_next + (size_t)(j - ST) * KS * NT * 4 * k_next, NB * 16 * k_next);
++        };
+         auto side = [&](int s) {
++            if constexpr (AHD > 0) ahead(s);
+             if (s == 0) {
+                 if (threadIdx.x == 0) claim = a.ticket ? atomicAdd(a.ticket, 1) : next;
+                 next += gridDim.x;
+@@ -339,6 +389,18 @@ __global__ void __launch_bounds__(Smem2<MATS, XM, MTL, NG, KS, NSA, NGR>::THREAD
+     }
+ }
+ 
++template <int MATS, int XM, int MTL, int NG, int KS, int NSA, int NGR, int LEAN>
++__global__ void __launch_bounds__(Smem2<MATS, XM, MTL, NG, KS, NSA, NGR>::THREADS,
++                                  Smem2<MATS, XM, MTL, NG, KS, NSA, NGR>::MINB) gm3_kernel(const Args a) {
++    gm3_body<MATS, XM, MTL, NG, KS, NSA, NGR, LEAN, 0>(a);
++}
++
++template <int MATS, int XM, int MTL, int NG, int KS, int NSA, int NGR, int LEAN, int AHD>
++__global__ void __launch_bounds__(Smem2<MATS, XM, MTL, NG, KS, NSA, NGR>::THREADS,
++                                  Smem2<MATS, XM, MTL, NG, KS, NSA, NGR>::MINB) gm3a_kernel(const Args a) {
++    gm3_body<MATS, XM, MTL, NG, KS, NSA, NGR, LEAN, AHD>(a);
++}
++
+ }  // namespace dsv41_x3gm
+ 
+ // v3's tiles x LEAN: gate/up at v2's GU0/GU1 and 1-column-tile warps, down at DN0 and 8-warp tiles; a Zig test picks
+@@ -356,5 +418,11 @@ DSV41_X3GM3(1, 1, 1, 8, 4, 4, 8, 0)
+ DSV41_X3GM3(1, 1, 1, 8, 4, 4, 8, 1)
+ DSV41_X3GM3(1, 1, 1, 8, 2, 6, 8, 1)
+ 
++// TF_DSV41_GM_AHEAD: the served pair (gate/up 1, down 9 of v3_variants) with its weights asked into L2 AHD stages ahead
++#define DSV41_X3GM3A(MATS, XM, MTL, NG, KS, NSA, NGR, LEAN, AHD) \
++    template __global__ void dsv41_x3gm::gm3a_kernel<MATS, XM, MTL, NG, KS, NSA, NGR, LEAN, AHD>(const dsv41_x3gm::Args);
++DSV41_X3GM3A(2, 2, 2, 8, 2, 4, 4, 1, 4)
++DSV41_X3GM3A(1, 1, 1, 8, 4, 4, 8, 1, 8)
++
+ // v2's gate/up at the 128-member tile GU2 (TF_DSV41_GM_GU2), never built by x3gm.cu's bindings; tiles move data only
+ template __global__ void dsv41_x3gm::gm2_kernel<2, 2, GM_GU2>(const dsv41_x3gm::Args);
+diff --git a/zig/src/core/contract/dsv41_pending_1.zig b/zig/src/core/contract/dsv41_pending_1.zig
+index f4999e4bed..e730cdfa96 100644
+--- a/zig/src/core/contract/dsv41_pending_1.zig
++++ b/zig/src/core/contract/dsv41_pending_1.zig
+@@ -217,6 +217,8 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi4ELi4ELi8ELi0EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi4ELi4ELi8ELi0EEEvNS_4ArgsE", .threads = 256, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 256 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+     .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi4ELi4ELi8ELi1EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi4ELi4ELi8ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 256 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+     .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi2ELi6ELi8ELi1EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi8ELi2ELi6ELi8ELi1EEEvNS_4ArgsE", .threads = 256, .dynamic = 39936, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 127, .static = 544, .bound = 256 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
++    .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm11gm3a_kernelILi2ELi2ELi2ELi8ELi2ELi4ELi4ELi1ELi4EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm11gm3a_kernelILi2ELi2ELi2ELi8ELi2ELi4ELi4ELi1ELi4EEEvNS_4ArgsE", .threads = 256, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 256 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
++    .{ .launch = .{ .name = "dsv41_x3gm3 _ZN10dsv41_x3gm11gm3a_kernelILi1ELi1ELi1ELi8ELi4ELi4ELi8ELi1ELi8EEEvNS_4ArgsE", .image = "dsv41_x3gm3", .symbol = "_ZN10dsv41_x3gm11gm3a_kernelILi1ELi1ELi1ELi8ELi4ELi4ELi8ELi1ELi8EEEvNS_4ArgsE", .threads = 256, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 544, .bound = 256 } }, .later_pending = true, .geometry_pending = false, .optional_shared = true },
+     .{ .launch = .{ .name = "dsv41_x3gm_plan _ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_", .image = "dsv41_x3gm_plan", .symbol = "_ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_", .threads = 512, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 53, .static = 38980, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm _ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .image = "dsv41_x3gm", .symbol = "_ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 24, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3gm _ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .image = "dsv41_x3gm", .symbol = "_ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 29, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index efe327e2fb..de85fb6f73 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -102,6 +102,9 @@ pub const gm2Shape = gmk.gm2Shape;
+ pub const V3 = gmk.V3;
+ pub const v3_variants = gmk.v3_variants;
+ pub const gm3Symbol = gmk.gm3Symbol;
++pub const V3Pick = gmk.V3Pick;
++pub const v3_ahead = gmk.v3_ahead;
++pub const gmAhead = gmk.gmAhead;
+ pub const v3Of = gmk.v3Of;
+ pub const gmV3 = gmk.gmV3;
+ pub const gmFp8 = gmk.gmFp8;
+diff --git a/zig/src/cuda/exl3_block_x3gm.zig b/zig/src/cuda/exl3_block_x3gm.zig
+index 876acfb862..24bc94c4f5 100644
+--- a/zig/src/cuda/exl3_block_x3gm.zig
++++ b/zig/src/cuda/exl3_block_x3gm.zig
+@@ -62,7 +62,8 @@ pub fn gm2Shape(mats: u32, xm: u32, t: [5]u32) GmShape {
+ }
+ 
+ /// x3gm v3 (x3gm3.cu's gm3_kernel): v2 plus next-item read-ahead and LEAN reads; variants in its instance order.
+-pub const V3 = struct { mats: u32, xm: u32, t: [5]u32, lean: u32 };
++/// ahead > 0: gm3a_kernel, which asks for the weights that many stages ahead into L2 (a hint to the memory: the same bits).
++pub const V3 = struct { mats: u32, xm: u32, t: [5]u32, lean: u32, ahead: u32 = 0 };
+ pub const v3_variants = [_]V3{
+     .{ .mats = 2, .xm = 2, .t = .{ 2, 8, 2, 4, 4 }, .lean = 0 }, // v2's GU1 + claim-ahead
+     .{ .mats = 2, .xm = 2, .t = .{ 2, 8, 2, 4, 4 }, .lean = 1 },
+@@ -75,9 +76,12 @@ pub const v3_variants = [_]V3{
+     .{ .mats = 1, .xm = 1, .t = .{ 1, 8, 4, 4, 8 }, .lean = 0 }, // 8-warp CTAs: 16 warps an SM
+     .{ .mats = 1, .xm = 1, .t = .{ 1, 8, 4, 4, 8 }, .lean = 1 },
+     .{ .mats = 1, .xm = 1, .t = .{ 1, 8, 2, 6, 8 }, .lean = 1 },
++    .{ .mats = 2, .xm = 2, .t = .{ 2, 8, 2, 4, 4 }, .lean = 1, .ahead = 4 }, // TF_DSV41_GM_AHEAD: variant 1 with its weights ahead
++    .{ .mats = 1, .xm = 1, .t = .{ 1, 8, 4, 4, 8 }, .lean = 1, .ahead = 8 }, // and variant 9
+ };
+ 
+ pub fn gm3Symbol(comptime v: V3) [:0]const u8 {
++    if (v.ahead > 0) return std.fmt.comptimePrint("_ZN10dsv41_x3gm11gm3a_kernelILi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}EEEvNS_4ArgsE", .{ v.mats, v.xm, v.t[0], v.t[1], v.t[2], v.t[3], v.t[4], v.lean, v.ahead });
+     return std.fmt.comptimePrint("_ZN10dsv41_x3gm10gm3_kernelILi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}EEEvNS_4ArgsE", .{ v.mats, v.xm, v.t[0], v.t[1], v.t[2], v.t[3], v.t[4], v.lean });
+ }
+ 
+@@ -101,8 +105,30 @@ pub fn gmFp8() !bool {
+     return @import("sys").environment.read(bool, "TF_DSV41_PF_MOE_FP8", false);
+ }
+ 
++/// TF_DSV41_GM_AHEAD=1 (with TF_DSV41_GM_V3=1): v3 through v3_ahead's variants; unset or 0: v3_default's.
++pub fn gmAhead() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_GM_AHEAD", false);
++}
++
++/// The variant of a projection v3 launches: gate/up by rotated inputs (one, two), down.
++pub const V3Pick = struct { gu: [2]usize, dn: usize };
+ /// v3's default variant of a projection (from per-shape timing).
+-pub const v3_default: struct { gu: [2]usize, dn: usize } = .{ .gu = .{ 4, 1 }, .dn = 9 };
++pub const v3_default: V3Pick = .{ .gu = .{ 4, 1 }, .dn = 9 };
++/// v3_default with its weights asked into L2 ahead (one rotated input has no such kernel: the packs we serve have two).
++pub const v3_ahead: V3Pick = .{ .gu = .{ 4, 11 }, .dn = 12 };
++
++test "TF_DSV41_GM_AHEAD's variants are the default's kernels with the weights asked ahead: same tile, reads and memory" {
++    const pairs = [_][2]usize{ .{ v3_default.gu[1], v3_ahead.gu[1] }, .{ v3_default.dn, v3_ahead.dn } };
++    inline for (pairs) |p| {
++        const a = v3_variants[p[0]];
++        const b = v3_variants[p[1]];
++        try std.testing.expect(a.ahead == 0 and b.ahead > 0 and a.mats == b.mats and a.xm == b.xm and a.lean == b.lean);
++        try std.testing.expectEqual(a.t, b.t);
++        try std.testing.expectEqual(gm2Shape(a.mats, a.xm, a.t), gm2Shape(b.mats, b.xm, b.t));
++        try std.testing.expect(!std.mem.eql(u8, gm3Symbol(a), gm3Symbol(b)));
++    }
++    try std.testing.expectEqual(v3_default.gu[0], v3_ahead.gu[0]);
++}
+ 
+ /// x3gm.tuned2: (gate/up cfg, down cfg) of a v2 block: forced ids where built, else 0 / 1 by rotated inputs; down 0.
+ pub fn gmTuned2(force_gu: ?usize, force_dn: ?usize, shx: bool) [2]usize {
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index c7ecfb4e54..aaac15e2d6 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 137, 81, 45, 60 }, counts);
++    try t.expectEqual([4]usize{ 138, 81, 45, 60 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_experts.zig b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+index 43ef2c8426..8bb204e8ed 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -320,12 +320,15 @@ pub fn x3ldEpiExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []co
+ }
+ 
+ var gm_v3_cached: ?bool = null;
++/// The variants gmV3Enabled's first call chose: TF_DSV41_GM_AHEAD's or the default's.
++var gm_v3_pick: exl3.V3Pick = exl3.v3_default;
+ 
+ fn gmV3Enabled() bool {
+     if (gm_v3_cached) |v| return v;
+     const v = exl3.gmV3() catch false;
++    if (v and (exl3.gmAhead() catch false)) gm_v3_pick = exl3.v3_ahead;
+     gm_v3_cached = v;
+-    if (v) std.log.scoped(.dsv41).info("x3gm v3: enabled (TF_DSV41_GM_V3=1, gu={d}/{d}, dn={d})", .{ exl3.v3_default.gu[0], exl3.v3_default.gu[1], exl3.v3_default.dn });
++    if (v) std.log.scoped(.dsv41).info("x3gm v3: enabled (TF_DSV41_GM_V3=1, gu={d}/{d}, dn={d})", .{ gm_v3_pick.gu[0], gm_v3_pick.gu[1], gm_v3_pick.dn });
+     return v;
+ }
+ 
+@@ -367,7 +370,7 @@ pub fn x3gmExt(o: exl3.Ops, scratch: ?*ops.PfdFp8Scratch, func: []const u8, args
+             return true;
+         }
+         if (gmV3Enabled() and cfg != exl3.gu2_cfg) {
+-            const v = exl3.v3_default.gu[if (shx) 0 else 1];
++            const v = gm_v3_pick.gu[if (shx) 0 else 1];
+             try o.gm3Gateup(v, try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), K, N, shx, try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
+         } else {
+             try o.gm2Gateup(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), K, N, shx, cfg, try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
+@@ -400,7 +403,7 @@ pub fn x3gmExt(o: exl3.Ops, scratch: ?*ops.PfdFp8Scratch, func: []const u8, args
+         }
+         if (y_t.dtype == .bf16) return error.WrongArgument;
+         if (gmV3Enabled()) {
+-            try o.gm3Down(exl3.v3_default.dn, xd_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), K, N, try c.boolean(14, true), try c.boolean(15, false));
++            try o.gm3Down(gm_v3_pick.dn, xd_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), K, N, try c.boolean(14, true), try c.boolean(15, false));
+         } else {
+             try o.gm2Down(xd_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), K, N, try c.usz(13), try c.boolean(14, true), try c.boolean(15, false));
+         }
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 4bc56dc9a7..86651d0018 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -90,6 +90,10 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+         return error.BadKnob;
+     }
+     f.opts.gm_v2 = try @import("gm2pf.zig").mode(&env);
++    if (try dk.exl3.gmAhead() and !(try dk.exl3.gmV3() and f.opts.gm_v2 != .off)) {
++        std.log.scoped(.dsv41).err("TF_DSV41_GM_AHEAD=1 needs TF_DSV41_GM_V3=1 and TF_DSV41_GM_V2=1 (or split)", .{});
++        return error.BadKnob;
++    }
+     if (try @import("sys").environment.read(bool, "TF_DSV41_PF_MOE_BF16_Y", false)) {
+         if (f.runner.kernels.exl3.gm_fp8 != null and f.runner.kernels.pfd_fp8_scratch != null) {
+             f.opts.pf_moe_bf16_y = true;
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index ee52d9ab24..b6efbcc61f 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -13,6 +13,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_LOOKUP_PLAN", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case)" },
+     .{ .name = "TF_DSV41_COPY_DRAFTER", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_V3", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_GM_AHEAD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 needs TF_DSV41_GM_V3=1: prefill's expert kernels ask for their weights ahead)" },
+     .{ .name = "TF_DSV41_X3LD_EPI_PD", .scope = .dsv41, .kind = .u32, .min = 1, .max = 2, .forms = "1 or 2" },
+     .{ .name = "TF_DSV41_X3LD_EPI_PD_GU", .scope = .dsv41, .kind = .u32, .min = 1, .max = 2, .forms = "1 or 2" },
+     .{ .name = "TF_DSV41_X3LD_EPI_GU_FILL", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 4 }, .forms = "0 (off), 1, 2 or 4 column blocks" },

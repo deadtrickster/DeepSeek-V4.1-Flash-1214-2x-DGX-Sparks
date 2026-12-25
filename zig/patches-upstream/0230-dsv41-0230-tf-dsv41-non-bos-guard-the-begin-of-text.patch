@@ -1,0 +1,1118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:15:50 -0500
+Subject: [PATCH 230/247] dsv41 0230: TF_DSV41_NON_BOS_GUARD, the begin-of-text
+ experts only for the begin-of-text token
+
+**This one changes replies.** DeepSeek-V4.1-Flash-1214 keeps position 0's very large activations in 22 experts of 19 layers. A row of a very short prompt can be
+routed into them, and the reply breaks: on our server "Hi" 12 of 12 times and "Hello" 11 of 12 (MEASURED). With the switch those experts are closed to every other row.
+Port of ashhart/TensorFold bff83f21cb (Apache-2.0); the list of experts is sgl-project/sglang#58929's. A start checks the gates' SHA-256 and refuses other weights.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/build/dsv41_cuda.zig                      |   1 +
+ zig/build/dsv41_shared.zig                    |   1 +
+ zig/build/dsv41_units.zig                     |   1 +
+ zig/kernels/cuda/deepseek_v41/router_gemv.cu  |  14 +-
+ zig/kernels/cuda/deepseek_v41/router_guard.cu |   4 +
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ zig/src/families/deepseek_v41/block_moe.zig   |   1 +
+ .../deepseek_v41/block_prefill_moe.zig        |  11 +-
+ zig/src/families/deepseek_v41/cuda_model.zig  |   7 +-
+ .../deepseek_v41/cuda_non_bos_guard.zig       |  71 ++++
+ zig/src/families/deepseek_v41/cuda_test.zig   |   1 +
+ .../families/deepseek_v41/cuda_weights.zig    |  10 +
+ .../families/deepseek_v41/env_validate.zig    |   4 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../deepseek_v41/forward_prefill_glue.zig     |   5 +-
+ zig/src/families/deepseek_v41/kernels.zig     |   4 +
+ .../deepseek_v41/kernels_non_bos_guard.zig    |  56 ++++
+ zig/src/families/deepseek_v41/kernels_ops.zig |   3 +
+ .../families/deepseek_v41/kernels_replay.zig  |   3 +
+ .../deepseek_v41/kernels_replay_ops.zig       |  18 +-
+ .../families/deepseek_v41/non_bos_guard.zig   |  88 +++++
+ .../deepseek_v41/non_bos_guard_cuda_test.zig  | 306 ++++++++++++++++++
+ .../deepseek_v41/non_bos_guard_test.zig       |  64 ++++
+ zig/src/families/deepseek_v41/rank_shared.zig |   3 +
+ zig/src/families/deepseek_v41/release_moe.zig |   2 +
+ zig/src/families/deepseek_v41/rowmode.zig     |   4 +
+ .../platform/environment_deepseek_test.zig    |  12 +
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 30 files changed, 694 insertions(+), 7 deletions(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/router_guard.cu
+ create mode 100644 zig/src/families/deepseek_v41/cuda_non_bos_guard.zig
+ create mode 100644 zig/src/families/deepseek_v41/kernels_non_bos_guard.zig
+ create mode 100644 zig/src/families/deepseek_v41/non_bos_guard.zig
+ create mode 100644 zig/src/families/deepseek_v41/non_bos_guard_cuda_test.zig
+ create mode 100644 zig/src/families/deepseek_v41/non_bos_guard_test.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index dc8af221f0..8213ba12f8 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -563,6 +563,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_ROUND_GRAPH` | tool, test | other |
+ | `TF_DSV41_ROUND_GRAPH_HEAD` | tool, test | other |
+ | `TF_DSV41_ROUND_PROF` | tool, test | logs |
++| `TF_DSV41_NON_BOS_GUARD` | tool, test | other |
+ | `TF_DSV41_ROUTER_GROUP_ROT` | tool, test | other |
+ | `TF_DSV41_ROUTER_WIDE` | tool, test | other |
+ | `TF_DSV41_ROWS_CAP` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 166940cec0..b0bc318204 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -647,6 +647,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_SESSION_RESIDENT_GIB` | a finite nonnegative idle-resident byte budget in GiB up to 17179869183 (unset: unlimited; 0: none idle; blank refused) |
+ | `TF_SESSIONS_DISK_URING` | 0 or 1 (0 keeps the sequential chunk preads; unset or blank: batched reads on one io_uring) |
+ | `TF_DSV41_ENGRAM_WARM` | 0 or 1 |
++| `TF_DSV41_NON_BOS_GUARD` | 0 or 1 (default 0). 1: the 22 experts of layers 15 to 37 that carry DeepSeek-V4.1-Flash-1214's begin-of-text token are closed to every other row, prompt, writing and draft check alike, at any length: without it a short prompt ("Hi") can break its reply. **Replies change.** A start checks the 19 layers' gates and refuses other weights. Both ranks alike. Port of TensorFold bff83f21cb |
+ | `TF_DSV41_ROUTER_WIDE` | 0 or 1 (default 0). 1: a prompt's router launches of more than 16 rows run `router_wide.cuh`'s kernel: the same sums in the same order a logit, other rows and experts side by side, the same bytes. Not with `TF_DSV41_PF_ROUTER_TC=1` |
+ | `TF_DSV41_SESSION_DISK_THREAD` | 0 or 1 (default 0). 1: kept conversations are written to and read from the drive on a thread of their own, and the ranks wait for each other in short votes; a drive slower than the link's timeout on one rank is a pause, not PeerFailed, and a drive only one rank finds full drops the conversation on every rank. Not with `TF_DSV41_SESSION_RESIDENT_GIB` |
+ | `TF_DSV41_SESSION_MARKS` | 0 or 1 (1 keeps up to two more prompt snapshots: the system block's cuts and a rewind point near the end; unset or blank: 0) |
+diff --git a/zig/build/dsv41_cuda.zig b/zig/build/dsv41_cuda.zig
+index 2564e73735..a2c89d795e 100644
+--- a/zig/build/dsv41_cuda.zig
++++ b/zig/build/dsv41_cuda.zig
+@@ -69,6 +69,7 @@ pub fn steps(b: *std.Build, served: std.Build.ResolvedTarget) void {
+     b.step("test-dsv41-prefill-contract-host", "The prefill core contract's registrations and controls without devices").dependOn(&pf_contract_host.step);
+     b.step("test-dsv41-serve-line-host", "The DeepSeek start-up line names the resolved serving settings").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/serve_line.zig"), .target = b.graph.host }) })).step);
+     const planner = module(b, b.graph.host, "cuda_test.zig", false);
++    b.top_level_steps.get("test-dsv41-non-bos-guard-host").?.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = planner, .filters = &.{"non-BOS CUDA:"} })).step);
+     b.step("test-dsv41-bounds-host", "DeepSeek resource bounds and real wrapper controls without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = planner, .filters = &.{"DeepSeek bounds:"} })).step);
+     const binding_tests = b.addRunArtifact(b.addTest(.{ .root_module = planner.import_table.get("dsv41_kernels").? }));
+     const common_tests = b.addRunArtifact(b.addTest(.{ .root_module = planner.import_table.get("cuda").? }));
+diff --git a/zig/build/dsv41_shared.zig b/zig/build/dsv41_shared.zig
+index b906ca3b50..400aeda6ae 100644
+--- a/zig/build/dsv41_shared.zig
++++ b/zig/build/dsv41_shared.zig
+@@ -12,6 +12,7 @@ pub fn moduleAt(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
+     return b.createModule(.{ .root_source_file = b.path(b.fmt("zig/src/families/deepseek_v41/{s}", .{file})), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "lanes", .module = lanes }, .{ .name = "canon", .module = canon }, .{ .name = "mesh", .module = @import("mesh.zig").module(b, target, optimize, canon) } } });
+ }
+ pub fn steps(b: *std.Build, prepared_optimize: std.builtin.OptimizeMode) void {
++    b.step("test-dsv41-non-bos-guard-host", "Position-based 1214 routing guard without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module(b, b.graph.host, "non_bos_guard.zig") })).step);
+     const env_tests = b.addRunArtifact(b.addTest(.{ .root_module = module(b, b.graph.host, "env_validate.zig") }));
+     b.step("test-dsv41-env-host", "Named DeepSeek environment refusals and unchanged valid forms").dependOn(&env_tests.step);
+     const prepared_tests = b.addRunArtifact(b.addTest(.{ .root_module = moduleAt(b, b.graph.host, prepared_optimize, "prepared_only_test.zig") }));
+diff --git a/zig/build/dsv41_units.zig b/zig/build/dsv41_units.zig
+index f8738511ab..3d3d1f2df0 100644
+--- a/zig/build/dsv41_units.zig
++++ b/zig/build/dsv41_units.zig
+@@ -34,6 +34,7 @@ pub const units = [_]cuda_build.Kernel{
+ 
+ /// Optional images: the keyed sampler (TF_DSV41_SAMPLING) and two-tile linears (TF_DSV41_LIN2); empty, they refuse.
+ pub const optional = [_]cuda_build.Kernel{
++    .{ .name = "dsv41_router_guard", .src = "deepseek_v41/router_guard", .min_sm = 80, .flags = &.{"-O3"} },
+     .{ .name = "dsv41_sampling", .src = "deepseek_v41/sampling", .min_sm = 80, .flags = &.{ "-O3", "--fmad=false" } },
+     .{ .name = "dsv41_lin2", .src = "exl3_block/lin2", .min_sm = 90, .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
+     .{ .name = "dsv41_x3gm_fp8", .src = "exl3_block/x3gm_fp8", .min_sm = 89, .flags = &.{"-O3"} },
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index d9bbc2531a..eec58ae16d 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -199,8 +199,20 @@ struct Args {
+     int GE, maxm, group;
+     Prune prune;            // the top-p prune rule folded into the selection (on = 0: off)
+     float eps;              // the weights' denominator is sum + eps (the release reference's 1e-20; EXL3 0)
++#ifdef TF_DS_NON_BOS_ROUTE
++    const int64_t* positions;  // [R]; bias is [2, E]: the checkpoint's own, then the guarded copy
++#endif
+ };
+ 
++// the bias row r is chosen with; router_guard.cu: the guarded copy at every position but 0, the begin-of-text token's
++__device__ __forceinline__ const float* bias_of(const Args& a, int r) {
++#ifdef TF_DS_NON_BOS_ROUTE
++    return a.bias + (a.positions[r] != 0 ? a.E : 0);
++#else
++    return a.bias;
++#endif
++}
++
+ constexpr int GE_MAX = 512;         // table entries the folded grouping takes
+ constexpr int PICKS_MAX = 16 * (KMAX + 1);
+ constexpr int TAIL_INTS = PICKS_MAX;                            // the tail's picks (both kernels)
+@@ -282,7 +294,7 @@ __device__ __forceinline__ void tail(const Args& a, int r0, int nr, int tid, int
+     if (!last_sh) return;
+     fence_acq_gpu();
+     for (int r = warp; r < nr; r += NW)
+-        select_row<PRE_S>(a.lg + (size_t)(r0 + r) * a.E, a.bias, a.E, a.K, a.slots, a.scale, a.eps, a.kit,
++        select_row<PRE_S>(a.lg + (size_t)(r0 + r) * a.E, bias_of(a, r0 + r), a.E, a.K, a.slots, a.scale, a.eps, a.kit,
+                           a.pick + (size_t)(r0 + r) * a.slots, a.wts + (size_t)(r0 + r) * a.slots, psh + r * a.slots, lane,
+                           a.prune);
+     if (a.prune.on && lane == 0)                    // the rule, then the kit rounding (each lane 0: its own rows)
+diff --git a/zig/kernels/cuda/deepseek_v41/router_guard.cu b/zig/kernels/cuda/deepseek_v41/router_guard.cu
+new file mode 100644
+index 0000000000..a86fb1d248
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/router_guard.cu
+@@ -0,0 +1,4 @@
++// TF_DSV41_NON_BOS_GUARD's router image: router_gemv.cu with a position a row (bias_of); the ordinary image is untouched.
++// Ported from ashhart/TensorFold bff83f21cb (Apache-2.0; its issue #10967), after sgl-project/sglang#58929.
++#define TF_DS_NON_BOS_ROUTE 1
++#include "router_gemv.cu"
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 5baec48a9e..d1047bd4b6 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -38,6 +38,8 @@ pub const Widths = struct {
+ 
+ /// Run-time sizes fixed at load (scratch and pools), and the L2 prefetch settings.
+ pub const Options = struct {
++    /// TF_DSV41_NON_BOS_GUARD: the backbone's text routes on non_bos_guard.zig's layers take a position a row
++    non_bos_guard: bool = false,
+     /// how the checkpoint stores its projections (config.json): the emitter's projection bodies follow it
+     format: @import("config.zig").Format = .exl3,
+     /// TF_DSV41_IMAGES=native: this prefill segment holds image positions, so Engram fuses with a keep vector
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 52bf2872c3..a3d66e2cdc 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -240,6 +240,7 @@ pub fn moe(e: *E, L: u32) !void {
+         }
+         last.args = more;
+     } else if (e.o.r1_sig) try e.appendLast(&.{.{ .list = &.{} }}); // the twin's route always takes the prune list
++    try @import("cuda_non_bos_guard.zig").route(e, L, "w.pos64", 0);
+     if (!fold) {
+         try e.triton("_prune", .{ std.math.divCeil(i64, n, 16) catch unreachable, 1, 1 }, &.{
+             .{ .name = "PICK", .arg = pick },             .{ .name = "WTS", .arg = wts },
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index ad107148c4..bb1293c37d 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -80,7 +80,14 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+     const seg_rows = e.n;
+     e.n = n;
+     defer e.n = seg_rows;
+-    if (e.o.format == .release_fp8) return @import("release_moe.zig").body(e, L, n, x, bias, part);
++    if (e.o.format == .release_fp8) {
++        const first = e.out.items.len;
++        try @import("release_moe.zig").body(e, L, n, x, bias, part);
++        if (s.multi != null) for (e.out.items[first..]) |*call| {
++            if (std.mem.endsWith(u8, call.name, ".route_guard")) @constCast(call.args)[@import("cuda_non_bos_guard.zig").position_arg].arg.t.role = .{ .buf = "w.mpos64" };
++        };
++        return;
++    }
+     const routed_x = try Routed.of(e, L, n);
+     const D = routed_x.D;
+     const topk = routed_x.topk;
+@@ -120,6 +127,8 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+             more[last.args.len] = .{ .arg = .{ .list = &.{} } };
+             last.args = more;
+         } else if (e.o.r1_sig) try e.appendLast(&.{.{ .list = &.{} }});
++        if (comptime std.mem.eql(u8, bias, "bias"))
++            try @import("cuda_non_bos_guard.zig").route(e, L, if (e.o.image_rows != 0) "w.guard.text_pos" else if (s.multi != null) "w.mpos64" else "w.pos64", c0);
+     }
+     // the kit's fp16 weights, the shared slot masked, the routed slots' contiguous copies
+     const rs: i64 = if (n == 1) slots else topk;
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 303b7b3628..fce2af5319 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -246,7 +246,7 @@ pub const Model = struct {
+         var cache: ?prepared.Cache = if (prepared_boot) |*b| b.takeCache() else null;
+         defer if (cache) |*c| c.deinit();
+         m.cfg = if (prepared_boot) |b| b.cfg else try Config.readBound(gpa, io, pack_dir, o.bound, false);
+-        // the release's FP8 blocks parse (Metal runs them); refused here, before any pack or launch on CUDA
++        try @import("non_bos_guard.zig").geometry(try @import("env_validate.zig").nonBosGuard(), m.cfg.layers, m.cfg.experts);
+         try @import("cuda_format.zig").admit(&m.kernels, &m.ctx, io, &m.cfg, m.tcfg.rank, world);
+         try @import("block_admission.zig").serving(&m.cfg, world);
+         if (o.own_prefill) try @import("block_admission.zig").nativePrefill(&m.cfg, world);
+@@ -263,6 +263,7 @@ pub const Model = struct {
+         m.weights = .{
+             .gpa = gpa,
+             .digest = false,
++            .non_bos_guard = try @import("env_validate.zig").nonBosGuard(),
+             .engram_shard_rank = if (engram_wkv_shard) m.tcfg.rank else 0,
+             .engram_shard_world = if (engram_wkv_shard) world else 1,
+             .engram_wkv_fp8 = engram_wkv_fp8,
+@@ -333,6 +334,8 @@ pub const Model = struct {
+             }
+         }.of;
+         if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
++        try @import("cuda_non_bos_guard.zig").complete(m.weights.non_bos_guard, m.weights.guarded_gates);
++        if (m.weights.non_bos_guard) std.log.info("non-BOS guard: {d} experts of {d} layers closed to every row but position 0's, gates checked (TF_DSV41_NON_BOS_GUARD=1; replies change)", .{ @import("non_bos_guard.zig").spine.len, m.weights.guarded_gates });
+         if (try @import("serve_knobs.zig").engramX8(&@import("serve_knobs.zig").env)) try @import("engram_x8_load.zig").install(&m.driver, &m.kernels, &m.weights, m.tcfg.rank);
+         tr.step("weights", cuda.usage(false));
+         m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
+@@ -353,7 +356,7 @@ pub const Model = struct {
+         }
+         // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
+         const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
+-        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard, .engram_wkv_fp8 = engram_wkv_fp8 }, &m.runner, comm);
++        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard, .engram_wkv_fp8 = engram_wkv_fp8, .non_bos_guard = m.weights.non_bos_guard }, &m.runner, comm);
+         try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
+         cuda_stage.configureForward(&m.f, backbone, o);
+         // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
+diff --git a/zig/src/families/deepseek_v41/cuda_non_bos_guard.zig b/zig/src/families/deepseek_v41/cuda_non_bos_guard.zig
+new file mode 100644
+index 0000000000..cb17215e25
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cuda_non_bos_guard.zig
+@@ -0,0 +1,71 @@
++//! TF_DSV41_NON_BOS_GUARD in the CUDA engine: the bias pairs, each row's position, the check of the weights.
++//! Ported from ashhart/TensorFold bff83f21cb (Apache-2.0; its issue #10967), after sgl-project/sglang#58929.
++//! Ours: the gates' checksum, the row tiles and the wide kernel of our router, and position arguments past the
++//! drafter's anchor_stride (upstream's index 22 is that argument here).
++const std = @import("std");
++const guard = @import("non_bos_guard.zig");
++const named = @import("named.zig");
++
++pub fn bias(n: named.Named, out: *align(16) [2 * guard.experts]f32, key: []u8) !?named.Named {
++    if (!std.mem.startsWith(u8, n.name, "L") or !std.mem.endsWith(u8, n.name, ".moe.bias")) return null;
++    const dot = std.mem.indexOfScalar(u8, n.name, '.') orelse return null;
++    const layer = std.fmt.parseInt(u32, n.name[1..dot], 10) catch return null;
++    if (!guard.affected(layer)) return null;
++    if (n.bytes.len != guard.experts * 4) return error.InvalidDsNonBosBiasWidth;
++    @memcpy(std.mem.sliceAsBytes(out[0..guard.experts]), n.bytes);
++    try guard.copy(layer, out[0..guard.experts], out[guard.experts..]);
++    var result = n;
++    result.name = try std.fmt.bufPrint(key, "{s}.non_bos", .{n.name});
++    result.bytes = std.mem.sliceAsBytes(out);
++    result.shape = .{ 2, guard.experts, 1, 1 };
++    result.rank = 2;
++    return result;
++}
++
++/// True for a guarded layer's gate rows, once they are the published ones: the expert numbers mean nothing on others.
++pub fn gate(n: named.Named) !bool {
++    if (!std.mem.startsWith(u8, n.name, "L") or !std.mem.endsWith(u8, n.name, ".moe.gate")) return false;
++    const dot = std.mem.indexOfScalar(u8, n.name, '.') orelse return false;
++    const layer = std.fmt.parseInt(u32, n.name[1..dot], 10) catch return false;
++    if (!guard.affected(layer)) return false;
++    var sha: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(n.bytes, &sha, .{});
++    if (std.mem.readInt(u128, sha[0..16], .big) == guard.gateSha(layer).?) return true;
++    std.log.scoped(.dsv41).warn("TF_DSV41_NON_BOS_GUARD=1: layer {d}'s router is not DeepSeek-V4.1-Flash-1214's as the guard knows it; its expert numbers do not hold for these weights", .{layer});
++    return error.NonBosGuardOtherWeights;
++}
++
++/// Every guarded layer's gate was seen and checked (a check that saw nothing is not a check).
++pub fn complete(on: bool, gates: u32) !void {
++    if (on and gates != guard.gates.len) return error.NonBosGuardGatesNotChecked;
++}
++
++/// The guarded route's argument holding each row's position; 20 to 22 are prune, eps and the drafter's anchor_stride.
++pub const position_arg = 23;
++
++/// A backbone text route just emitted: its bias pair and its rows' positions. Off, or on another layer: untouched.
++pub fn route(e: anytype, layer: u32, pos_role: []const u8, offset: i64) !void {
++    if (!e.o.non_bos_guard or !guard.affected(layer)) return;
++    const index = e.out.items.len - 1;
++    if (!std.mem.eql(u8, e.out.items[index].name, "tf_dsv41_router_gemv_v2.route")) return error.NotARoute;
++    const old = e.out.items[index].args[2].arg.t;
++    @constCast(e.out.items[index].args)[2].arg = try e.weight("{s}.non_bos", .{old.role.weight}, .f32, &.{ 2, guard.experts });
++    const Arg = @import("block_calls.zig").Arg;
++    const fill = [_]Arg{ .{ .list = &.{} }, .{ .f = 0 }, .{ .i = 0 } };
++    while (e.out.items[index].args.len < position_arg) try e.appendLast(&.{fill[e.out.items[index].args.len - 20]});
++    const rows = e.out.items[index].args[0].arg.t.shape[0];
++    try e.appendLast(&.{try e.view(.{ .buf = pos_role }, .i64, &.{rows}, &.{1}, offset * 8)});
++    e.out.items[index].name = "tf_dsv41_router_gemv_v2.route_guard";
++}
++
++/// The image split preserves order within text rows; position 0 remains 0 even if preceding rows are images.
++pub fn textPositions(f: anytype, r: anytype) !void {
++    const positions = try f.gpa.alloc(i64, f.ids.len);
++    defer f.gpa.free(positions);
++    var n: usize = 0;
++    for (f.ids, 0..) |id, i| if (!@import("image_opts.zig").isVid(id)) {
++        positions[n] = @intCast(f.slot.pending.?.start + i);
++        n += 1;
++    };
++    if (n > 0) try f.upload(r.addressOf("w.guard.text_pos") orelse return error.Unbound, std.mem.sliceAsBytes(positions[0..n]));
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index dc329b10a0..5b59d41a00 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -1,6 +1,7 @@
+ const std = @import("std");
+ const dk = @import("dsv41_kernels");
+ test {
++    _ = @import("non_bos_guard_cuda_test.zig");
+     _ = @import("stage_range.zig");
+     _ = @import("stage_cache.zig");
+     _ = @import("front_sync.zig");
+diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/deepseek_v41/cuda_weights.zig
+index d0199cf126..c6b5165735 100644
+--- a/zig/src/families/deepseek_v41/cuda_weights.zig
++++ b/zig/src/families/deepseek_v41/cuda_weights.zig
+@@ -21,6 +21,9 @@ pub const Weights = struct {
+     map: std.StringHashMapUnmanaged(Tensor) = .empty,
+     bytes: usize = 0,
+     digest: bool = true,
++    non_bos_guard: bool = false,
++    /// guarded layers whose gate rows were checked against the published weights (cuda_non_bos_guard.zig gate)
++    guarded_gates: u32 = 0,
+     pair_stacks: ?bool = null,
+     driver: ?*const cuda.Driver = null,
+     source: cuda.copy_source.Stage = .{},
+@@ -78,6 +81,13 @@ pub const Weights = struct {
+         for (b.out.items, 0..) |n, i| if (!paired.contains(i)) {
+             try w.transfer(d, &.{n});
+         };
++        if (w.non_bos_guard) for (b.out.items) |n| {
++            var image: [2 * @import("non_bos_guard.zig").experts]f32 align(16) = undefined;
++            var key: [96]u8 = undefined;
++            const adapter = @import("cuda_non_bos_guard.zig");
++            if (try adapter.gate(n)) w.guarded_gates += 1;
++            if (try adapter.bias(n, &image, &key)) |guarded| try w.transfer(d, &.{guarded});
++        };
+         try w.finish();
+     }
+     fn isPlainF32(n: named.Named) bool {
+diff --git a/zig/src/families/deepseek_v41/env_validate.zig b/zig/src/families/deepseek_v41/env_validate.zig
+index 188ccf7bca..86e2944e2a 100644
+--- a/zig/src/families/deepseek_v41/env_validate.zig
++++ b/zig/src/families/deepseek_v41/env_validate.zig
+@@ -27,6 +27,10 @@ pub fn refusal(a: std.mem.Allocator, env: anytype) !?[]const u8 {
+     return null;
+ }
+ 
++pub fn nonBosGuard() !bool {
++    return @import("non_bos_guard.zig").parse(environment.rawText("TF_DSV41_NON_BOS_GUARD"));
++}
++
+ pub fn startup() !void {
+     try check(environment.Process{});
+ }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 2c87b99954..e4d4aee1a5 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 149, 83, 45, 61 }, counts);
++    try t.expectEqual([4]usize{ 150, 83, 45, 61 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index 70c0cad21a..25ec2dabe1 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -210,7 +210,10 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
+     if (eql(u8, step, "mhc_sync_tail")) return @import("mhc_split_glue.zig").syncTail(f, r, c);
+     if (eql(u8, step, "zeros")) return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t));
+     if (eql(u8, step, "image_keep")) return (try hooks.vision()).keep(f, r, c);
+-    if (eql(u8, step, "image_split") or eql(u8, step, "image_merge")) return (try hooks.vision()).split(f, r, c, eql(u8, step, "image_merge"));
++    if (eql(u8, step, "image_split") or eql(u8, step, "image_merge")) {
++        if (f.opts.non_bos_guard and eql(u8, step, "image_split") and r.addressOf("w.guard.text_pos") != null) try @import("cuda_non_bos_guard.zig").textPositions(f, r);
++        return (try hooks.vision()).split(f, r, c, eql(u8, step, "image_merge"));
++    }
+     if (eql(u8, step, "gm_ticket_again")) return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t)); // vision.moe's text call: the same layer
+     if (eql(u8, step, "cand_keys")) {
+         const blocks = x[0].arg.t;
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 8e8d4e8dbc..dff034a6f5 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -142,6 +142,9 @@ pub const Kernels = struct {
+         try k.ops.resolveEngramFp8(m[11], optin);
+         if (try attn_pf.knob(env(attn_pf.name))) k.attn_pf = try attn_pf.Set.resolve(m[7], optin);
+         if (try attn_rms2.knob(env(attn_rms2.name))) k.attn_rms2 = try m[7].function(attn_rms2.symbol);
++        if (try @import("sys").environment.read(bool, "TF_DSV41_NON_BOS_GUARD", false))
++            k.ops.non_bos_guard = try @import("kernels_non_bos_guard.zig").Set.load(d, if (available) &Blob("dsv41_fatbin_dsv41_router_guard").bytes else &.{});
++        errdefer if (k.ops.non_bos_guard) |*g| g.mod.unload();
+         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
+         if (try @import("sys").environment.value(bool, "TF_DSV41_MHC_PF_FUSED", env("TF_DSV41_MHC_PF_FUSED"), false) and k.ops.mhc_pf_fused == null) return error.MhcPfFusedNotLoaded;
+         k.pfd_fp8_scratch = try ops.PfdFp8Scratch.create();
+@@ -254,6 +257,7 @@ pub const Kernels = struct {
+         if (k.x3gm_fp8_mod) |*xm| xm.unload();
+         if (k.rel) |*r| r.unload();
+         if (k.dense.lin2) |*l| l.module.unload();
++        if (k.ops.non_bos_guard) |*g| g.mod.unload();
+         for (&k.mods) |*m| m.unload();
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_non_bos_guard.zig b/zig/src/families/deepseek_v41/kernels_non_bos_guard.zig
+new file mode 100644
+index 0000000000..97f5c6957d
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kernels_non_bos_guard.zig
+@@ -0,0 +1,56 @@
++//! TF_DSV41_NON_BOS_GUARD's router image (router_guard.cu) and its launch: Ops.route's choice of kernel, a position a row.
++//! Ported from ashhart/TensorFold bff83f21cb (Apache-2.0); ours: narrow_extra's row tiles and 0221's wide kernel.
++const std = @import("std");
++const cuda = @import("cuda");
++const rg = @import("kernels_shapes.zig").rg;
++
++pub const Args = extern struct { base: rg.Args, positions: u64 };
++comptime {
++    std.debug.assert(@offsetOf(Args, "positions") == 168 and @sizeOf(Args) == 176);
++}
++
++pub const Set = struct {
++    mod: cuda.Module,
++    gemv: [rg.rts.len][rg.wide.len]cuda.Function,
++    narrow: [rg.rts.len][rg.narrow.len]cuda.Function,
++    narrow_extra: [rg.narrow_extra.len]cuda.Function,
++    wide: cuda.Function,
++
++    pub fn load(d: *const cuda.Driver, image: []const u8) !Set {
++        if (image.len == 0) return error.DsNonBosGuardKernelNotBuilt;
++        var m = try cuda.Module.load(d, image);
++        errdefer m.unload();
++        var result: Set = .{ .mod = m, .gemv = undefined, .narrow = undefined, .narrow_extra = undefined, .wide = try m.function(rg.wide_symbol) };
++        inline for (rg.rts, 0..) |rt, i| {
++            inline for (rg.wide, 0..) |c, j| result.gemv[i][j] = try m.function(rg.gemvSymbol(rt, c[0], c[1]));
++            inline for (rg.narrow, 0..) |nw, j| result.narrow[i][j] = try m.function(rg.narrowSymbol(rt, nw));
++        }
++        inline for (rg.narrow_extra, 0..) |c, i| result.narrow_extra[i] = try m.function(rg.narrowSymbol(c[0], c[1]));
++        return result;
++    }
++};
++
++pub fn launch(o: anytype, base: rg.Args, positions: u64, rt: u32, nw: u32, ew: u32, lg_len: usize, cnt_len: usize) !void {
++    try rg.check(base, rt, nw, ew, lg_len, cnt_len);
++    if (positions == 0 or base.E != 384) return error.InvalidDsNonBosRoute;
++    if (base.R == 0) return;
++    const set = o.f.non_bos_guard orelse return error.DsNonBosGuardKernelNotBuilt;
++    var args: cuda.Args = .{};
++    args.add(Args{ .base = base, .positions = positions });
++    const E: usize = @intCast(base.E);
++    const R: usize = @intCast(base.R);
++    if (ew == 0) {
++        const grid = .{ (E + nw - 1) / nw, (R + rt - 1) / rt, 1 };
++        for (rg.narrow_extra, set.narrow_extra) |c, f| if (c[0] == rt and c[1] == nw) return o.go(f, grid, nw * 32, 0, null, &args);
++        const ri = std.mem.indexOfScalar(u32, &rg.rts, rt) orelse return error.InvalidDsNonBosRoute;
++        const ni = std.mem.indexOfScalar(u32, &rg.narrow, nw) orelse return error.InvalidDsNonBosRoute;
++        return o.go(set.narrow[ri][ni], grid, nw * 32, 0, null, &args);
++    }
++    if (o.f.router_wide != null and rt == rg.wide_rows and nw == 8 and ew == 2)
++        return o.go(set.wide, .{ (E + rg.wide_experts - 1) / rg.wide_experts, (R + rt - 1) / rt, 1 }, rg.wide_threads, 0, null, &args);
++    const ri = std.mem.indexOfScalar(u32, &rg.rts, rt) orelse return error.InvalidDsNonBosRoute;
++    for (rg.wide, 0..) |c, j| if (c[0] == nw and c[1] == ew) {
++        return o.go(set.gemv[ri][j], .{ (E + nw * ew - 1) / (nw * ew), (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
++    };
++    return error.InvalidDsNonBosRoute;
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 469b5e53a1..49f932885d 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -21,6 +21,8 @@ pub const pfd = shapes.pfd;
+ // -- Loaded functions and launches ------------------------------------------------------------------------------
+ 
+ pub const Functions = struct {
++    /// TF_DSV41_NON_BOS_GUARD: the router image that takes a position a row; null: off (kernels.zig)
++    non_bos_guard: ?@import("kernels_non_bos_guard.zig").Set = null,
+     attn: [8]cuda.Function,
+     attn_split: [3][8]cuda.Function, // [P 1, P 2, P 4][instance]
+     /// the partial-tile twins (heads not a multiple of 16); null in a fatbin built before them
+@@ -103,6 +105,7 @@ pub const Functions = struct {
+     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
+     pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: cuda.Module, optin: u32) !Functions {
+         var f: Functions = undefined;
++        f.non_bos_guard = null;
+         inline for (0..8) |i| f.attn[i] = try m_attn.function(attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0));
+         inline for (f.attn, 0..) |fun, i| {
+             if (!try fitShared(fun, attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0), attn.SMEM, optin)) return error.SharedMemoryTooSmall;
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index 80e8037a37..ce7e67205c 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -206,6 +206,9 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_mhc_pf_v1") and is(func, "run")) return mhcPfRun(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_mhc_pf_v1") and is(func, "fused")) return replay_ops.mhcPfFused(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_mhc_pf_v1") and is(func, "post")) return replay_ops.mhcPfPost(k.others(s), args, kwargs);
++    if (is(ext, "tf_dsv41_router_gemv_v2") and is(func, "route_guard")) {
++        return replay_ops.routeGuard(k.others(s), args, kwargs);
++    }
+     if (is(ext, "tf_dsv41_router_gemv_v2") and is(func, "route")) return route(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_pfdense_v1")) return pfdenseExt(k.others(s), k.linears(s), func, args, kwargs);
+     if (is(ext, "tf_dsv41_l2pace_v1") and is(func, "paced")) return paced(k.others(s), args, kwargs);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index ce821c30c7..a1fad25649 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -418,7 +418,16 @@ fn pruneArg(c: Call, i: usize) !ops.rg.Prune {
+ 
+ // tf_dsv41_router_gemv_v2.route (router_gemv.cpp / dsv41_rg_route_cuda)
+ pub fn route(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+-    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "X", "W", "B", "pick", "wts", "LG", "cnt", "K", "slots", "scale", "rt", "nw", "ew", "select", "kit", "gid", "gcnt", "gmem", "GE", "group", "prune", "eps", "anchor_stride" } };
++    return routeOf(o, args, kwargs, false);
++}
++
++/// TF_DSV41_NON_BOS_GUARD: the same call, its bias a pair, argument 23 each row's position.
++pub fn routeGuard(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
++    return routeOf(o, args, kwargs, true);
++}
++
++fn routeOf(o: ops.Ops, args: []const Arg, kwargs: []const Kw, guarded: bool) !bool {
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "X", "W", "B", "pick", "wts", "LG", "cnt", "K", "slots", "scale", "rt", "nw", "ew", "select", "kit", "gid", "gcnt", "gmem", "GE", "group", "prune", "eps", "anchor_stride", "positions" } };
+     const x = try c.tensor(0);
+     const w = try c.tensor(1);
+     const lg = try c.tensor(5);
+@@ -452,6 +461,13 @@ pub fn route(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+         .prune = try pruneArg(c, 20),
+         .eps = if (try c.opt(21)) |_| @floatCast(try c.float(21)) else 0,
+     };
++    if (guarded) {
++        if (args.len != 24) return error.WrongArgument;
++        const pos = try c.tensor(23);
++        if (pos.dtype != .i64 or try dim(pos, 0) < a.R or (a.R > 1 and pos.stride[0] != 1)) return error.WrongArgument;
++        try @import("kernels_non_bos_guard.zig").launch(o, a, pos.ptr, try c.u(10), try c.u(11), try c.u(12), @intCast(numel(lg)), @intCast(numel(cnt)));
++        return true;
++    }
+     try o.route(a, try c.u(10), try c.u(11), try c.u(12), @intCast(numel(lg)), @intCast(numel(cnt)));
+     return true;
+ }
+diff --git a/zig/src/families/deepseek_v41/non_bos_guard.zig b/zig/src/families/deepseek_v41/non_bos_guard.zig
+new file mode 100644
+index 0000000000..bac691bdcc
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/non_bos_guard.zig
+@@ -0,0 +1,88 @@
++//! TF_DSV41_NON_BOS_GUARD: DeepSeek-V4.1-Flash-1214's begin-of-text experts, kept to the begin-of-text token.
++//! In the published weights 22 experts of layers 15 to 37 carry position 0's very large activations. A row of a short
++//! prompt can be routed into them and the reply then breaks ("Hello! How can" + junk). Their bias is -10000 for every
++//! row but position 0's, so only that row can pick them.
++//! Ported from ashhart/TensorFold bff83f21cb (Apache-2.0; its issue #10967); the list is sgl-project/sglang#58929's.
++const std = @import("std");
++
++pub const layers = 40;
++pub const experts = 384;
++pub const Pair = struct { layer: u32, expert: u32 };
++// The 22 expert indices supplied with the 1214 short-prompt stability specification.
++pub const spine = [_]Pair{
++    .{ .layer = 15, .expert = 355 }, .{ .layer = 16, .expert = 3 },   .{ .layer = 18, .expert = 147 },
++    .{ .layer = 20, .expert = 180 }, .{ .layer = 21, .expert = 320 }, .{ .layer = 22, .expert = 121 },
++    .{ .layer = 23, .expert = 268 }, .{ .layer = 24, .expert = 339 }, .{ .layer = 25, .expert = 244 },
++    .{ .layer = 26, .expert = 170 }, .{ .layer = 27, .expert = 223 }, .{ .layer = 28, .expert = 7 },
++    .{ .layer = 29, .expert = 18 },  .{ .layer = 29, .expert = 243 }, .{ .layer = 30, .expert = 50 },
++    .{ .layer = 31, .expert = 370 }, .{ .layer = 33, .expert = 332 }, .{ .layer = 34, .expert = 344 },
++    .{ .layer = 35, .expert = 282 }, .{ .layer = 35, .expert = 316 }, .{ .layer = 35, .expert = 364 },
++    .{ .layer = 37, .expert = 290 },
++};
++
++/// Each guarded layer's gate rows (bf16, 384 x 5,120, as the engine holds them): the first half of their SHA-256.
++/// The list above is no property the weights show at rest, so it is bound to the weights it was found on.
++pub const gates = [_]struct { layer: u32, sha: u128 }{
++    .{ .layer = 15, .sha = 0x621e40caa3b54d7208ec139a939a99e9 },
++    .{ .layer = 16, .sha = 0xbc39630320630eb4e0da94a696b65fdc },
++    .{ .layer = 18, .sha = 0x19f6731c21dc4b63434de96069141e47 },
++    .{ .layer = 20, .sha = 0x8e1164e734acf80a44b8930c20d058d3 },
++    .{ .layer = 21, .sha = 0x10527ac74d0f1901a4bd7d38557bd250 },
++    .{ .layer = 22, .sha = 0xa24b3ea1b2132dc2a28afd21b79f9d38 },
++    .{ .layer = 23, .sha = 0x13966c0a9500aeeacf6ce2f984e9bd44 },
++    .{ .layer = 24, .sha = 0xdf254263abc03a728775575f783b9aba },
++    .{ .layer = 25, .sha = 0xa0821c7dbc10af6a9a9f8ff702097a3f },
++    .{ .layer = 26, .sha = 0xa3d61d570dcfd67d284d8a3527d84c16 },
++    .{ .layer = 27, .sha = 0x5461fff1cefabe8791d3bbd0d9ebd903 },
++    .{ .layer = 28, .sha = 0x2208ac96d1d471d788085527f306efbc },
++    .{ .layer = 29, .sha = 0xf4341dbeae49b8b29fd3ea6c3866c69b },
++    .{ .layer = 30, .sha = 0xbe2491f83d47a774db1f904c43d3c075 },
++    .{ .layer = 31, .sha = 0xd0b5fb5fd6c7e1e77633e58d13d746cb },
++    .{ .layer = 33, .sha = 0xe2376ae51bb756d03c746f5feb995d01 },
++    .{ .layer = 34, .sha = 0xb942d96683f73c7e1057fcd4f419ba9d },
++    .{ .layer = 35, .sha = 0x3cd9d42a1e41cef02abc4fd1da1ab8bf },
++    .{ .layer = 37, .sha = 0x2f2db91b704c96fefbbfae09e65360e6 },
++};
++
++pub fn gateSha(layer: u32) ?u128 {
++    for (gates) |g| if (g.layer == layer) return g.sha;
++    return null;
++}
++
++pub fn parse(raw: ?[]const u8) !bool {
++    const text = raw orelse return false;
++    if (text.len == 0 or std.mem.eql(u8, text, "0")) return false;
++    if (std.mem.eql(u8, text, "1")) return true;
++    return error.InvalidDsNonBosGuard;
++}
++
++pub fn geometry(on: bool, layer_count: u32, expert_count: u32) !void {
++    if (on and (layer_count != layers or expert_count != experts)) return error.DsNonBosGuardRequires1214Geometry;
++}
++
++pub fn masked(layer: u32, expert: u32) bool {
++    for (spine) |pair| if (pair.layer == layer and pair.expert == expert) return true;
++    return false;
++}
++
++pub fn affected(layer: u32) bool {
++    for (spine) |pair| if (pair.layer == layer) return true;
++    return false;
++}
++
++/// A caller-owned copy; checkpoint storage is never written, including its NaNs and signed zeros.
++pub fn copy(layer: u32, original: []const f32, out: []f32) !void {
++    if (original.len != experts or out.len != experts) return error.InvalidDsNonBosBiasWidth;
++    @memcpy(out, original);
++    for (spine) |pair| if (pair.layer == layer) {
++        out[pair.expert] = -10000.0;
++    };
++}
++
++pub fn useMasked(on: bool, layer: u32, position: u64) bool {
++    return on and position != 0 and affected(layer);
++}
++
++test {
++    _ = @import("non_bos_guard_test.zig");
++}
+diff --git a/zig/src/families/deepseek_v41/non_bos_guard_cuda_test.zig b/zig/src/families/deepseek_v41/non_bos_guard_cuda_test.zig
+new file mode 100644
+index 0000000000..5a3806584d
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/non_bos_guard_cuda_test.zig
+@@ -0,0 +1,306 @@
++//! Host tests of TF_DSV41_NON_BOS_GUARD's CUDA half; those of the port come from ashhart/TensorFold bff83f21cb (Apache-2.0).
++const std = @import("std");
++const t = std.testing;
++const adapter = @import("cuda_non_bos_guard.zig");
++const block = @import("block.zig");
++const calls = @import("block_calls.zig");
++
++fn widths(a: std.mem.Allocator) !block.Widths {
++    var w: block.Widths = .{};
++    try @import("widths_listing.zig").parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try @import("widths_listing.zig").parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    return w;
++}
++
++test "non-BOS CUDA: uploaded pair keeps every original byte and excludes drafts and image biases" {
++    var source: [384]f32 align(16) = @splat(0.25);
++    var out: [768]f32 align(16) = undefined;
++    var key: [96]u8 = undefined;
++    var n: @import("named.zig").Named = .{ .name = "L15.moe.bias", .kind = .f32, .shape = .{ 384, 1, 1, 1 }, .rank = 1, .bytes = std.mem.sliceAsBytes(&source) };
++    const guarded = (try adapter.bias(n, &out, &key)).?;
++    try t.expectEqualStrings("L15.moe.bias.non_bos", guarded.name);
++    try t.expectEqualSlices(u8, n.bytes, guarded.bytes[0..n.bytes.len]);
++    try t.expectEqual(@as(f32, -10000), out[384 + 355]);
++    try t.expectEqual(@as(f32, 0.25), source[355]);
++    for ([_][]const u8{ "L0.moe.bias", "L40.moe.bias", "L15.moe.bias_vl", "mtp.gate.bias" }) |name| {
++        n.name = name;
++        try t.expectEqual(@as(?@import("named.zig").Named, null), try adapter.bias(n, &out, &key));
++    }
++}
++
++test "non-BOS CUDA: real decode calls retain the off ABI, guard reads live graph positions, draft stays off" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: @import("config.zig").Config = .{};
++    var w = try widths(a);
++    for ([_]i64{ 0, 7 }) |start| for ([_]bool{ false, true }) |enabled| {
++        const cs = try block.emit(a, &cfg, &w, .{ .non_bos_guard = enabled }, &.{15}, 3, start, false);
++        var found = false;
++        for (cs) |c| if (std.mem.startsWith(u8, c.name, "tf_dsv41_router_gemv_v2.route")) {
++            found = true;
++            try t.expectEqualStrings(if (enabled) "tf_dsv41_router_gemv_v2.route_guard" else "tf_dsv41_router_gemv_v2.route", c.name);
++            try t.expectEqualStrings(if (enabled) "L15.moe.bias.non_bos" else "L15.moe.bias", c.args[2].arg.t.role.weight);
++            if (enabled) {
++                try t.expectEqual(@as(usize, 24), c.args.len);
++                try t.expectEqualStrings("w.pos64", c.args[adapter.position_arg].arg.t.role.buf);
++                const transformed = try @import("rowmode.zig").transform(a, &.{c}, 3, .{ .slots = 2, .rmax = 16, .pts = 8 });
++                try t.expectEqualStrings("s.rows.tab", transformed[0].args[adapter.position_arg].arg.t.role.buf);
++                try t.expectEqual(@as(usize, @intCast(transformed[0].args[adapter.position_arg].arg.t.offset)), @import("rowtab.zig").colOffset(.pos, 16));
++            }
++        };
++        try t.expect(found);
++    };
++    var e: block.Emitter = .{ .a = a, .cfg = &cfg, .w = &w, .o = .{ .non_bos_guard = true }, .n = 3, .start = 0 };
++    try e.ext("tf_dsv41_router_gemv_v2.route", &.{.{ .i = 40 }});
++    try adapter.route(&e, 40, "w.pos64", 0);
++    try t.expectEqualStrings("tf_dsv41_router_gemv_v2.route", e.out.items[0].name);
++    try t.expectEqual(@as(usize, 1), e.out.items[0].args.len);
++}
++
++test "non-BOS CUDA: prompt chunks and compacted text have the correct position role and offset" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: @import("config.zig").Config = .{};
++    const w: block.Widths = .{};
++    for ([_][]const u8{ "w.pos64", "w.mpos64", "w.guard.text_pos" }) |role| {
++        var e: block.Emitter = .{ .a = a, .cfg = &cfg, .w = &w, .o = .{ .non_bos_guard = true }, .n = 3000, .start = 0 };
++        const x = try e.buf("w.out", .{}, .bf16, &.{ 952, cfg.hidden });
++        const b = try e.weight("L15.moe.bias", .{}, .f32, &.{384});
++        var args: [20]calls.Arg = @splat(.{ .i = 0 });
++        args[0] = x;
++        args[2] = b;
++        try e.ext("tf_dsv41_router_gemv_v2.route", &args);
++        try adapter.route(&e, 15, role, 2048);
++        const pos = e.out.items[0].args[adapter.position_arg].arg.t;
++        try t.expectEqualStrings(role, pos.role.buf);
++        try t.expectEqual(@as(i64, 2048 * 8), pos.offset);
++        try t.expectEqual(@as(i64, 952), pos.shape[0]);
++    }
++}
++
++fn uploadLifetime(a: std.mem.Allocator) !void {
++    const mock = @import("load_mock.zig");
++    var driver = mock.init();
++    var source: [384]f32 align(16) = @splat(0.25);
++    var b: @import("named.zig").Builder = .{ .gpa = a, .io = t.io, .pack = undefined };
++    // Borrow a stack tensor here; the builder's owning deinit is not used.
++    defer b.out.deinit(a);
++    try b.out.append(a, .{ .name = "L15.moe.bias", .kind = .f32, .shape = .{ 384, 1, 1, 1 }, .rank = 1, .bytes = std.mem.sliceAsBytes(&source) });
++    var w: @import("cuda_weights.zig").Weights = .{ .gpa = a, .non_bos_guard = true, .pair_stacks = false };
++    defer {
++        w.close() catch unreachable;
++        t.expectEqual(mock.allocated, mock.freed) catch unreachable;
++        t.expectEqual(@as(usize, 0), mock.double_free) catch unreachable;
++        t.expectEqual(@as(usize, 0), mock.early_free) catch unreachable;
++    }
++    try w.upload(&driver, &b);
++    try t.expect(w.get("L15.moe.bias") != null);
++    try t.expect(w.get("L15.moe.bias.non_bos") != null);
++    try t.expectEqual(@as(usize, 2), w.bufs.items.len);
++    try t.expectEqual(@as(usize, 3 * 384 * 4), w.bytes);
++}
++
++test "non-BOS CUDA: bias buffers drain and free on every host allocation failure" {
++    try t.checkAllAllocationFailures(t.allocator, uploadLifetime, .{});
++}
++
++test "non-BOS CUDA: image compaction keeps absolute text positions across prompt chunks" {
++    const Fake = struct {
++        gpa: std.mem.Allocator = t.allocator,
++        ids: []const u32,
++        slot: struct { pending: ?struct { start: u64 } },
++        values: [4]i64 = @splat(-1),
++        count: usize = 0,
++        pub fn upload(f: *@This(), destination: u64, bytes: []const u8) !void {
++            try t.expectEqual(@as(u64, 256), destination);
++            f.count = bytes.len / 8;
++            @memcpy(std.mem.sliceAsBytes(f.values[0..f.count]), bytes);
++        }
++    };
++    const Runner = struct {
++        pub fn addressOf(_: @This(), role: []const u8) ?u64 {
++            return if (std.mem.eql(u8, role, "w.guard.text_pos")) 256 else null;
++        }
++    };
++    const v = @import("image_opts.zig").VBASE;
++    for ([_]u64{ 0, 17, 2048 }) |start| {
++        const ids = [_]u32{ 5, v, v + 1, 6 };
++        const before = ids;
++        var f: Fake = .{ .ids = &ids, .slot = .{ .pending = .{ .start = start } } };
++        try adapter.textPositions(&f, Runner{});
++        try t.expectEqual(@as(usize, 2), f.count);
++        try t.expectEqualSlices(i64, &.{ @intCast(start), @intCast(start + 3) }, f.values[0..f.count]);
++        try t.expectEqualSlices(u32, &before, &ids);
++    }
++    var leading_image: Fake = .{ .ids = &.{ v, 5, 6 }, .slot = .{ .pending = .{ .start = 0 } } };
++    try adapter.textPositions(&leading_image, Runner{});
++    try t.expectEqualSlices(i64, &.{ 1, 2 }, leading_image.values[0..leading_image.count]);
++}
++
++/// The backbone layer a route call serves, from its gate's name ("L15.moe.gate"); null for a drafter's block.
++fn layerOf(c: calls.Call) !u32 {
++    const w = c.args[1].arg.t.role.weight;
++    return std.fmt.parseInt(u32, w[1..std.mem.indexOfScalar(u8, w, '.').?], 10);
++}
++
++const guard = @import("non_bos_guard.zig");
++
++/// `on` is `off` call for call, but for the guarded layers' text routes: the pair of biases and each row's position.
++fn onlyRoutes(off: []const calls.Call, on: []const calls.Call, pos_role: []const u8) !usize {
++    const rg = @import("dsv41_kernels").ops.rg;
++    try t.expectEqual(off.len, on.len);
++    var seen: usize = 0;
++    var first_row: i64 = 0;
++    var at: ?u32 = null;
++    for (off, on) |x, y| {
++        const is_route = std.mem.eql(u8, x.name, "tf_dsv41_router_gemv_v2.route");
++        if (!is_route or !guard.affected(try layerOf(x))) {
++            try t.expectEqualDeep(x, y);
++            continue;
++        }
++        const L = try layerOf(x);
++        if (at != L) first_row = 0; // a layer's launches of router_chunk rows follow each other
++        at = L;
++        seen += 1;
++        try t.expectEqualStrings("tf_dsv41_router_gemv_v2.route_guard", y.name);
++        try t.expectEqual(@as(usize, 24), y.args.len);
++        for (x.args, y.args[0..x.args.len], 0..) |p, q, i| if (i != 2) try t.expectEqualDeep(p, q);
++        const b = y.args[2].arg.t;
++        try t.expect(std.mem.startsWith(u8, b.role.weight, x.args[2].arg.t.role.weight) and std.mem.endsWith(u8, b.role.weight, ".moe.bias.non_bos"));
++        const rows = x.args[0].arg.t.shape[0];
++        const pos = y.args[adapter.position_arg].arg.t;
++        try t.expectEqualStrings(pos_role, pos.role.buf);
++        try t.expectEqual(rows, pos.shape[0]);
++        try t.expectEqual(first_row * 8, pos.offset);
++        first_row += rows;
++        // the drafter's anchor_stride (22) stays 0: no row of the backbone is held back from the prune
++        try t.expectEqual(@as(i64, 0), y.args[22].arg.i);
++        // the guard's image holds this launch's kernel
++        const rt: u32 = @intCast(y.args[10].arg.i);
++        const nw: u32 = @intCast(y.args[11].arg.i);
++        const ew: u32 = @intCast(y.args[12].arg.i);
++        var held = false;
++        for (rg.narrow_extra) |c| held = held or (ew == 0 and c[0] == rt and c[1] == nw);
++        const tile = std.mem.indexOfScalar(u32, &rg.rts, rt) != null;
++        held = held or (ew == 0 and tile and std.mem.indexOfScalar(u32, &rg.narrow, nw) != null);
++        for (rg.wide) |c| held = held or (tile and c[0] == nw and c[1] == ew);
++        try t.expect(held);
++    }
++    return seen;
++}
++
++test "non-BOS CUDA: every program, writing and prompt, changes in the 19 layers' text routes and nowhere else" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const cfg: @import("config.zig").Config = .{};
++    const bp = @import("block_prefill.zig");
++    var w = try widths(arena.allocator());
++    for (0..40) |L| try w.gm.put(arena.allocator(), @intCast(L), .{ (1 << 3) | (1 << 4), (1 << 3) | (1 << 4) });
++    // layer 15's kind and its neighbours: guarded 15, 16, 18; not 14, 17, 19
++    const layers = [_]u32{ 14, 15, 16, 17, 18, 19 };
++    for ([_]bool{ false, true }) |r1| {
++        const base: block.Options = .{ .limit = 1 << 14, .rope_rows = (1 << 14) + 4096, .r1 = r1, .expert_topp = if (r1) 0.9 else null };
++        var set = base;
++        set.non_bos_guard = true;
++        for ([_]i64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 24, 33, 64 }) |n| for ([_]i64{ 0, 9 }) |start| {
++            const a = arena.allocator();
++            try t.expectEqual(@as(usize, 3), try onlyRoutes(try block.emit(a, &cfg, &w, base, &layers, n, start, false), try block.emit(a, &cfg, &w, set, &layers, n, start, false), "w.pos64"));
++        };
++        for ([_]i64{ 1, 5, 16, 17, 127, 512, 2048 }) |n| {
++            const a = arena.allocator();
++            try t.expectEqual(@as(usize, 3), try onlyRoutes(try bp.emitPrefill(a, &cfg, &w, base, &layers, n, 0, false), try bp.emitPrefill(a, &cfg, &w, set, &layers, n, 0, false), "w.pos64"));
++        }
++        // a 4,096-row piece: two launches a layer, the second from row 2,048
++        var four = base;
++        four.pf4k = true;
++        four.gm_v2 = .one;
++        four.prefill_rows = 4096;
++        var four_on = four;
++        four_on.non_bos_guard = true;
++        const a = arena.allocator();
++        try t.expectEqual(@as(usize, 6), try onlyRoutes(try bp.emitPrefill(a, &cfg, &w, four, &layers, 4096, 0, false), try bp.emitPrefill(a, &cfg, &w, four_on, &layers, 4096, 0, false), "w.pos64"));
++        // two prompts in one run: each row's own position
++        const lower = [_]u32{ 14, 15, 16, 17, 18, 19, 20 }; // ends at the replay's first layer, before that layer's MoE
++        const spans = [_]bp.Span{ .{ .slot = 0, .n = 200, .start = 0 }, .{ .slot = 1, .n = 300, .start = 0 } };
++        try t.expectEqual(@as(usize, 3), try onlyRoutes(try bp.emitMulti(a, &cfg, &w, base, &lower, &spans, .encoder), try bp.emitMulti(a, &cfg, &w, set, &lower, &spans, .encoder), "w.mpos64"));
++        // the upper layers' replay of a prompt's last rows
++        const upper = [_]u32{ 20, 21, 32, 37, 38 };
++        try t.expectEqual(@as(usize, 3), try onlyRoutes(try bp.emitReplay(a, &cfg, &w, base, &upper, 128, 0, .decoder), try bp.emitReplay(a, &cfg, &w, set, &upper, 128, 0, .decoder), "w.pos64"));
++    }
++}
++
++test "non-BOS CUDA: the drafter's blocks keep every argument, its anchor stride included" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: @import("config.zig").Config = .{};
++    const ds = @import("dspark_emit.zig");
++    const w = try widths(a);
++    var o: block.Options = .{ .r1 = true, .expert_topp = 0.9, .ds_expert_topp = 0.8, .ds_expert_topp_mode = 3 };
++    const off = try ds.emitPassSlots(a, &cfg, &w, o, 12, 2, 2);
++    o.non_bos_guard = true;
++    const on = try ds.emitPassSlots(a, &cfg, &w, o, 12, 2, 2);
++    try t.expectEqualDeep(off, on);
++    var anchored: usize = 0;
++    for (on) |c| if (std.mem.eql(u8, c.name, "tf_dsv41_router_gemv_v2.route") and c.args.len == 23) {
++        anchored += 1;
++    };
++    try t.expect(anchored > 0); // the 23-argument route upstream's port would have read as a guarded one
++}
++
++test "non-BOS CUDA: a start refuses gates that are not the published ones, and a start that checked none" {
++    const rows = try t.allocator.alignedAlloc(u8, .@"16", 384 * 5120 * 2);
++    defer t.allocator.free(rows);
++    @memset(rows, 0);
++    var n: @import("named.zig").Named = .{ .name = "L15.moe.gate", .kind = .bf16, .shape = .{ 384, 5120, 1, 1 }, .rank = 2, .bytes = rows };
++    try t.expectError(error.NonBosGuardOtherWeights, adapter.gate(n));
++    n.name = "L14.moe.gate"; // no guarded layer: not read
++    try t.expect(!try adapter.gate(n));
++    try adapter.complete(false, 0);
++    try adapter.complete(true, 19);
++    for ([_]u32{ 0, 18, 20 }) |k| try t.expectError(error.NonBosGuardGatesNotChecked, adapter.complete(true, k));
++    var layer_of: usize = 0;
++    for (0..40) |L| {
++        try t.expectEqual(guard.affected(@intCast(L)), guard.gateSha(@intCast(L)) != null);
++        layer_of += @intFromBool(guard.affected(@intCast(L)));
++    }
++    try t.expectEqual(guard.gates.len, layer_of);
++}
++
++test "non-BOS CUDA: in a group of a prompt's pieces every member's routes read the positions its own rotary step reads" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: @import("config.zig").Config = .{};
++    const group = @import("block_prefill_group.zig");
++    var w = try widths(a);
++    for (0..40) |L| try w.gm.put(a, @intCast(L), .{ (1 << 3) | (1 << 4), (1 << 3) | (1 << 4) });
++    var enc: [21]u32 = undefined;
++    for (&enc, 0..) |*x, i| x.* = @intCast(i);
++    var o: block.Options = .{ .gm_v2 = .one, .branches = true, .limit = 1 << 20, .rope_rows = (1 << 20) + 2048, .index_budget = 64 << 20, .taps = true, .mhc_site_rows = 512, .stream_rb = 2, .cuda_fuse_dec = true }; // pfgroup_test.zig served
++    const off = try group.emitGroup(a, &cfg, &w, o, false, &enc, &.{ 2048, 2048, 2048, 2048 }, 0);
++    o.non_bos_guard = true;
++    const on = try group.emitGroup(a, &cfg, &w, o, false, &enc, &.{ 2048, 2048, 2048, 2048 }, 0);
++    try t.expectEqual(off.len, on.len);
++    var guarded: [4]usize = @splat(0);
++    for (off, on) |x, y| {
++        const route = std.mem.eql(u8, x.name, "tf_dsv41_router_gemv_v2.route");
++        if (!route or !guard.affected(try layerOf(x))) {
++            try t.expectEqualDeep(x, y);
++            continue;
++        }
++        try t.expectEqualStrings("tf_dsv41_router_gemv_v2.route_guard", y.name);
++        // the member's own copy, written by its own "positions" step
++        const want = try group.memberRole(a, "w.pos64", y.member);
++        try t.expectEqualStrings(want, y.args[adapter.position_arg].arg.t.role.buf);
++        var written = false;
++        for (on) |c| if (std.mem.eql(u8, c.name, "glue.positions") and c.member == y.member) {
++            written = std.mem.eql(u8, want, c.args[1].arg.t.role.buf);
++        };
++        try t.expect(written);
++        guarded[y.member] += 1;
++    }
++    for (guarded) |n| try t.expectEqual(@as(usize, 3), n); // layers 15, 16, 18; 20's experts run in the replay
++}
+diff --git a/zig/src/families/deepseek_v41/non_bos_guard_test.zig b/zig/src/families/deepseek_v41/non_bos_guard_test.zig
+new file mode 100644
+index 0000000000..ef4c34c07d
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/non_bos_guard_test.zig
+@@ -0,0 +1,64 @@
++const std = @import("std");
++const t = std.testing;
++const guard = @import("non_bos_guard.zig");
++
++test "non-BOS guard: exact opt-in parsing and named invalid values" {
++    for ([_]?[]const u8{ null, "", "0" }) |raw| try t.expect(!try guard.parse(raw));
++    try t.expect(try guard.parse("1"));
++    for ([_][]const u8{ "2", "true", "01", " 1", "1 ", " ", "\t", "false", "-1" }) |raw|
++        try t.expectError(error.InvalidDsNonBosGuard, guard.parse(raw));
++}
++
++test "non-BOS guard: enabled geometry refuses either dimension independently" {
++    try guard.geometry(true, 40, 384);
++    for ([_]u32{ 0, 39, 41 }) |layers| try t.expectError(error.DsNonBosGuardRequires1214Geometry, guard.geometry(true, layers, 384));
++    for ([_]u32{ 0, 383, 385 }) |experts| try t.expectError(error.DsNonBosGuardRequires1214Geometry, guard.geometry(true, 40, experts));
++    try guard.geometry(false, 1, 1);
++}
++
++test "non-BOS guard: all 22 experts in 19 layers, original and unmasked bits unchanged" {
++    const pairs = [_][2]u32{ .{ 15, 355 }, .{ 16, 3 }, .{ 18, 147 }, .{ 20, 180 }, .{ 21, 320 }, .{ 22, 121 }, .{ 23, 268 }, .{ 24, 339 }, .{ 25, 244 }, .{ 26, 170 }, .{ 27, 223 }, .{ 28, 7 }, .{ 29, 18 }, .{ 29, 243 }, .{ 30, 50 }, .{ 31, 370 }, .{ 33, 332 }, .{ 34, 344 }, .{ 35, 282 }, .{ 35, 316 }, .{ 35, 364 }, .{ 37, 290 } };
++    var original: [384]f32 = undefined;
++    for (&original, 0..) |*v, i| v.* = @bitCast(@as(u32, @intCast(i)) *% 0x00345123);
++    original[0] = @bitCast(@as(u32, 0x80000000));
++    original[1] = @bitCast(@as(u32, 0x7fc01234));
++    const before = original;
++    var changed: usize = 0;
++    var affected: usize = 0;
++    for (0..43) |layer| {
++        var result: [384]f32 = undefined;
++        try guard.copy(@intCast(layer), &original, &result);
++        var count: usize = 0;
++        for (original, result, 0..) |old, value, expert| {
++            const want = for (pairs) |pair| {
++                if (pair[0] == layer and pair[1] == expert) break true;
++            } else false;
++            try t.expectEqual(want, guard.masked(@intCast(layer), @intCast(expert)));
++            try t.expectEqual(@as(u32, @bitCast(if (want) @as(f32, -10000) else old)), @as(u32, @bitCast(value)));
++            count += @intFromBool(want);
++        }
++        changed += count;
++        affected += @intFromBool(count > 0);
++        try t.expectEqual(count > 0, guard.affected(@intCast(layer)));
++        try t.expectEqualSlices(u8, std.mem.asBytes(&before), std.mem.asBytes(&original));
++    }
++    try t.expectEqual(@as(usize, 22), changed);
++    try t.expectEqual(@as(usize, 19), affected);
++    var short: [383]f32 = undefined;
++    try t.expectError(error.InvalidDsNonBosBiasWidth, guard.copy(15, &original, &short));
++}
++
++test "non-BOS guard: absolute positions survive every prompt chunk seam and decode" {
++    for ([_]u32{ 1, 2, 3, 16, 64 }) |chunk| {
++        var start: u32 = 0;
++        while (start < 129) : (start += chunk) {
++            for (start..@min(129, start + chunk)) |pos| {
++                try t.expectEqual(pos > 0, guard.useMasked(true, 15, pos));
++                try t.expect(!guard.useMasked(false, 15, pos));
++                try t.expect(!guard.useMasked(true, 40, pos));
++            }
++        }
++    }
++    try t.expect(!guard.useMasked(true, 15, 0));
++    try t.expect(guard.useMasked(true, 15, std.math.maxInt(u64)));
++}
+diff --git a/zig/src/families/deepseek_v41/rank_shared.zig b/zig/src/families/deepseek_v41/rank_shared.zig
+index 12e1316ebd..e334c64cfa 100644
+--- a/zig/src/families/deepseek_v41/rank_shared.zig
++++ b/zig/src/families/deepseek_v41/rank_shared.zig
+@@ -20,6 +20,8 @@ pub const names = [_]Name{
+     // the length of a slice is read on rank 0 alone (turns.zig)
+     .{ .name = "TF_DSV41_LAYER_TURNS", .compare = .on },
+     .{ .name = "TF_DSV41_ROUTER_WIDE" },
++    // the ranks pick the experts each by itself: one guarded alone would send its halves of other experts
++    .{ .name = "TF_DSV41_NON_BOS_GUARD" },
+     .{ .name = "TF_DSV41_GM_FP8_AHEAD" },
+     .{ .name = "TF_DSV41_GM_FP8_WIDE" },
+ };
+@@ -54,6 +56,7 @@ const wanted = [_]struct { [:0]const u8, []const u8 }{
+     .{ "TF_DSV41_PF_ATTN_OWN", "1" },
+     .{ "TF_DSV41_LAYER_TURNS", "250" },
+     .{ "TF_DSV41_ROUTER_WIDE", "1" },
++    .{ "TF_DSV41_NON_BOS_GUARD", "1" },
+     .{ "TF_DSV41_GM_FP8_AHEAD", "1" },
+     .{ "TF_DSV41_GM_FP8_WIDE", "4096" },
+     .{ "TF_DSV41_SESSION_KEEP_REPLY", "1" },
+diff --git a/zig/src/families/deepseek_v41/release_moe.zig b/zig/src/families/deepseek_v41/release_moe.zig
+index b462a8a033..723e2afbc9 100644
+--- a/zig/src/families/deepseek_v41/release_moe.zig
++++ b/zig/src/families/deepseek_v41/release_moe.zig
+@@ -54,6 +54,8 @@ pub fn body(e: *E, L: u32, n: i64, x: Arg, comptime bias: []const u8, out: Arg)
+             .{ .i = 0 },                                   .{ .b = false },                       .{ .list = &.{} },
+             .{ .f = route_eps },
+         });
++        if (comptime std.mem.eql(u8, bias, "bias"))
++            try @import("cuda_non_bos_guard.zig").route(e, L, if (e.o.image_rows != 0) "w.guard.text_pos" else "w.pos64", c0);
+     }
+     // the FFN input's round trip, read by the routed and the shared experts
+     const xq = try rd.actq(e, "moe", 0, x, n, D);
+diff --git a/zig/src/families/deepseek_v41/rowmode.zig b/zig/src/families/deepseek_v41/rowmode.zig
+index f2fc3345df..73dd2b20bf 100644
+--- a/zig/src/families/deepseek_v41/rowmode.zig
++++ b/zig/src/families/deepseek_v41/rowmode.zig
+@@ -118,6 +118,10 @@ pub const Rewriter = struct {
+             return out;
+         }
+         if (c.triton) return w.triton(out);
++        if (eq(c.name, "tf_dsv41_router_gemv_v2.route_guard")) {
++            args[@import("cuda_non_bos_guard.zig").position_arg].arg = w.col(.pos);
++            return out;
++        }
+         if (eq(c.name, "tf_dsv41_kv_glue_v1.norm_store")) {
+             if (args.len != 15) return error.BadCall;
+             args[5].arg = w.col(.pos);
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index 991518f662..a63b56e7d9 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -220,3 +220,15 @@ test "DeepSeek runtime: bounds and tool controls never leak into common startup"
+     try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_L2PF_ROWS", "0"));
+     try t.expectEqual(@as(?u64, 18446744073709551615), try e.parse("TF_DSV41_GRAPH_ROWS_MAX", "18446744073709551615"));
+ }
++
++test "non-BOS guard: registry defaults, strict values and named startup refusal" {
++    for ([_]?[]const u8{ null, "", "0" }) |raw| try t.expect(!try e.value(bool, "TF_DSV41_NON_BOS_GUARD", raw, false));
++    try t.expect(try e.value(bool, "TF_DSV41_NON_BOS_GUARD", "1", false));
++    for ([_][]const u8{ "2", "true", " 1", "1 ", " " }) |raw| {
++        const env: Fixture = .{ .name = "TF_DSV41_NON_BOS_GUARD", .raw = raw };
++        try t.expectError(error.InvalidEnvironment, e.checkScope(.dsv41, env));
++        const why = (try e.refusal(t.allocator, env, .{ .dsv41 = true })).?;
++        defer t.allocator.free(why);
++        try t.expect(std.mem.startsWith(u8, why, "TF_DSV41_NON_BOS_GUARD="));
++    }
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 9092f7c8e2..f37d159de5 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -112,6 +112,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_KV_SKIP_CLEAN_SYNC", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FLOAT_LINEAR", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROUTER_GROUP_ROT", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_NON_BOS_GUARD", .scope = .dsv41, .kind = .flag, .empty_default_only = true, .forms = "0 or 1 (1: only the begin-of-text token may pick 1214's 22 begin-of-text experts; replies change; unset or empty: 0)" },
+     .{ .name = "TF_DSV41_ROUTER_WIDE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1: a prompt's router through its faster kernel, the same bytes; not with TF_DSV41_PF_ROUTER_TC=1; unset or blank: 0)" },
+     .{ .name = "TF_DSV41_SESSION_DISK_THREAD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1 writes and reads kept conversations on a thread of their own, the ranks waiting in short votes; unset or blank: 0)" },
+     .{ .name = "TF_DSV41_SESSION_MARKS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1 keeps up to two more prompt snapshots: the system block's cuts and a rewind point near the end; unset or blank: 0)" },

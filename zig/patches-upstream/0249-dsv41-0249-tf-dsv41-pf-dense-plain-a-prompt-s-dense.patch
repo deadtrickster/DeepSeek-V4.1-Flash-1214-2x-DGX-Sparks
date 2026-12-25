@@ -1,0 +1,1440 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:08:14 -0500
+Subject: [PATCH 249/263] dsv41 0249: TF_DSV41_PF_DENSE_PLAIN, a prompt's dense
+ products on plain 8-bit copies of the weights
+
+The lower 20 layers multiply copies of the weights with the rotations already in: no decoding, no rotation. 1.09 or 1.60 GiB more a Spark.
+**Changes replies. Dropped, not served:** right in the kernel test on a Spark, but it saves too little. Leave it off.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/build/dsv41_units.zig                     |   1 +
+ zig/kernels/cuda/exl3_block/pfplain.cu        | 325 ++++++++++++++++++
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ .../families/deepseek_v41/block_prefill.zig   |  32 +-
+ .../deepseek_v41/block_prefill_attn.zig       |   3 +-
+ .../deepseek_v41/block_prefill_moe.zig        |   6 +-
+ zig/src/families/deepseek_v41/cuda_model.zig  |   1 +
+ zig/src/families/deepseek_v41/cuda_test.zig   |   2 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/kernels.zig     |  18 +
+ zig/src/families/deepseek_v41/kernels_ops.zig |   3 +
+ .../families/deepseek_v41/kernels_pfplain.zig | 240 +++++++++++++
+ .../families/deepseek_v41/kernels_replay.zig  |   1 +
+ .../deepseek_v41/launch_bounds_test.zig       | 113 ++++++
+ .../families/deepseek_v41/pfgroup_test.zig    |  58 +++-
+ zig/src/families/deepseek_v41/pfplain.zig     |  52 +++
+ .../families/deepseek_v41/pfplain_load.zig    | 136 ++++++++
+ zig/src/families/deepseek_v41/rank_shared.zig |   2 +
+ zig/src/families/deepseek_v41/serve_knobs.zig |   5 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   5 +
+ .../deepseek_v41/serve_knobs_test.zig         |  64 ++++
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 24 files changed, 1065 insertions(+), 9 deletions(-)
+ create mode 100644 zig/kernels/cuda/exl3_block/pfplain.cu
+ create mode 100644 zig/src/families/deepseek_v41/kernels_pfplain.zig
+ create mode 100644 zig/src/families/deepseek_v41/pfplain.zig
+ create mode 100644 zig/src/families/deepseek_v41/pfplain_load.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index bab3f5cf33..a8c760f543 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -528,6 +528,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_PF_ATTN_OWN` | tool, test | other |
+ | `TF_DSV41_PF_DENSE` | tool, test | other |
+ | `TF_DSV41_PF_DENSE_CFG` | tool, test | other |
++| `TF_DSV41_PF_DENSE_PLAIN` | tool, test | other |
+ | `TF_DSV41_PF_DENSE_TABLE` | tool, test | loads |
+ | `TF_DSV41_PF_GROUP` | tool, test | other |
+ | `TF_DSV41_PF_GROUP_SIDE` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 43ffae079a..25344f8dfa 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -683,6 +683,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_X3LD_EPI_GU_FILL` | 0, 1, 2 or 4 column blocks (default 0): the gate/up launch's blocks without an expert fetch the start of the down half's weights into L2; the same bits. Above 0 it needs `TF_DSV41_X3LD_EPI_GU_WIDE=1` and `TF_DSV41_X3LD_EPI_PD_GU=2`; without them the start is refused |
+ | `TF_DSV41_PF_DENSE` | off or 0 or no or false or fused (case-insensitive) |
+ | `TF_DSV41_GM_V2` | 0 or 1 or split |
++| `TF_DSV41_PF_DENSE_PLAIN` | 0, 1 or 2 (default 0). A prompt's dense products in the lower 20 layers multiply plain 8-bit copies of the weights, rotations already in, made from the 5-bit ones at each start (nothing is written to a drive): 1 copies the three largest products of a layer (1.09 GiB a Spark), 2 all seven (1.60 GiB). Pieces of 128 rows and more; writing keeps the 5-bit weights. Takes the place of the 8-bit EXL3 products, so it needs `TF_DSV41_PF_DENSE=fused` and `TF_DSV41_PF_DENSE_FP8` on, and replies change |
+ | `TF_DSV41_PF_DENSE_CFG` | configuration id 0-7, optionally followed by group 1-1024 (default 8) |
+ | `TF_DSV41_PF_OVERLAP` | a whole count 0..8 (default 0) |
+ | `TF_DSV41_MHC_SITE_ROWS` | a whole count 0 or 256..4096, a multiple of 16 (default 0) |
+diff --git a/zig/build/dsv41_units.zig b/zig/build/dsv41_units.zig
+index 3d3d1f2df0..b9a85a68ee 100644
+--- a/zig/build/dsv41_units.zig
++++ b/zig/build/dsv41_units.zig
+@@ -38,6 +38,7 @@ pub const optional = [_]cuda_build.Kernel{
+     .{ .name = "dsv41_sampling", .src = "deepseek_v41/sampling", .min_sm = 80, .flags = &.{ "-O3", "--fmad=false" } },
+     .{ .name = "dsv41_lin2", .src = "exl3_block/lin2", .min_sm = 90, .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
+     .{ .name = "dsv41_x3gm_fp8", .src = "exl3_block/x3gm_fp8", .min_sm = 89, .flags = &.{"-O3"} },
++    .{ .name = "dsv41_pfplain", .src = "exl3_block/pfplain", .min_sm = 89, .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
+ };
+ 
+ /// The release-format set (release_fp8 checkpoints): sm_121a's block-scaled mma only, IEEE glue arithmetic.
+diff --git a/zig/kernels/cuda/exl3_block/pfplain.cu b/zig/kernels/cuda/exl3_block/pfplain.cu
+new file mode 100644
+index 0000000000..78cfc8a466
+--- /dev/null
++++ b/zig/kernels/cuda/exl3_block/pfplain.cu
+@@ -0,0 +1,325 @@
++// TF_DSV41_PF_DENSE_PLAIN: a prompt's dense products with plain 8-bit copies of the weights (image dsv41_pfplain; kernels_pfplain.zig).
++// A copy is the EXL3 matrix with its two rotations multiplied in, W = diag(suh) H Wq H diag(svh) / 128, rounded to e4m3 under one
++// scale a column. Products then rotate nothing: the input is rounded to e4m3 under one scale a row, as in pfdense.cuh's 8-bit path.
++// The multiply (stages, barriers, the k order of a tile) is pfdense.cuh's pfd_fp8_body, the copy lying as that kernel decodes it.
++#include "pfdense.cuh"
++
++namespace dsv41_pfplain {
++
++using namespace tf_exl3;
++using dsv41_pfd::OUT_F16;
++using dsv41_pfd::OUT_BF16;
++using dsv41_pfd::OUT_F32;
++
++struct Args {
++    const uint8_t* x8;       // [M, K] e4m3, each 16 bytes in pfd_quant_e4m3_body's order
++    const float* xsc;        // [M]
++    const uint8_t* w8;       // [N / 128, K / 16, 8, 32, 8] e4m3: block of 128 columns, k tile, column tile, lane, its 8 values
++    const float* cs;         // [N]
++    void* out;               // [M, N] of out_type, rows o_stride elements apart
++    long long o_stride;
++    int M, K, N, group, out_type;
++};
++
++constexpr float E4M3_MAX = 448.0f;
++constexpr int TILE_BYTES = 256;                    // 16 x 16 values
++constexpr int KT_BYTES = 8 * TILE_BYTES;           // a k tile over 128 columns
++
++__device__ __forceinline__ uint32_t to_e4m3x4(float a, float b, float c, float d) {
++    return (uint32_t)__nv_cvt_float_to_fp8(a, __NV_SATFINITE, __NV_E4M3) |
++           ((uint32_t)__nv_cvt_float_to_fp8(b, __NV_SATFINITE, __NV_E4M3) << 8) |
++           ((uint32_t)__nv_cvt_float_to_fp8(c, __NV_SATFINITE, __NV_E4M3) << 16) |
++           ((uint32_t)__nv_cvt_float_to_fp8(d, __NV_SATFINITE, __NV_E4M3) << 24);
++}
++
++__device__ __forceinline__ void half4(const half* p, float (&v)[4]) {
++    const uint2 u = *reinterpret_cast<const uint2*>(p);
++    const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x)), b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
++    v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
++}
++
++// Four values of a row of x (F16, BF16, F32 as rot_in's dtypes: 0, 1, 2).
++__device__ __forceinline__ void load4(const void* x, int dt, size_t at, float (&v)[4]) {
++    if (dt == 1) {
++        const uint2 u = *reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(x) + at);
++        const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
++        const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
++        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
++    } else if (dt == 0) {
++        half4(static_cast<const half*>(x) + at, v);
++    } else {
++        const float4 u = *reinterpret_cast<const float4*>(static_cast<const float*>(x) + at);
++        v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
++    }
++}
++
++}  // namespace dsv41_pfplain
++
++// Wq [K, N] fp16 -> W [K, N] fp32 with both rotations and scales in; one block of 128 x 128 a CTA, grid (K / 128, N / 128).
++extern "C" __global__ void __launch_bounds__(256) tf_dsv41_pfplain_rot(const half* __restrict__ wq, const half* __restrict__ suh,
++                                                                       const half* __restrict__ svh, float* __restrict__ w, int N) {
++    using namespace dsv41_pfplain;
++    extern __shared__ __align__(16) float sm[][128];   // 65,536 bytes, given at the launch: past the 48 KB a kernel may declare
++    const int k0 = blockIdx.x * 128, n0 = blockIdx.y * 128, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    for (int r = warp; r < 128; r += 8) {          // along the columns: a row of the block
++        float v[4], sv[4];
++        half4(wq + (size_t)(k0 + r) * N + n0 + 4 * lane, v);
++        half4(svh + n0 + 4 * lane, sv);
++        fwht128(v, lane);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) sm[r][4 * lane + j] = v[j] * HAD_SCALE * sv[j];
++    }
++    __syncthreads();
++    float su[4];
++    half4(suh + k0 + 4 * lane, su);
++    for (int c = warp; c < 128; c += 8) {          // along k: a column of the block
++        float v[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] = sm[4 * lane + j][c];
++        fwht128(v, lane);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) w[(size_t)(k0 + 4 * lane + j) * N + n0 + c] = v[j] * HAD_SCALE * su[j];
++    }
++}
++
++// The scale of each column of W: its largest value on 448, then the best of eight steps up inside one factor of two (sum of squared
++// errors, the lower step on a tie). A larger scale cuts nothing off. One block of 128 columns a CTA.
++extern "C" __global__ void __launch_bounds__(256) tf_dsv41_pfplain_scale(const float* __restrict__ w, float* __restrict__ cs, int K, int N) {
++    using namespace dsv41_pfplain;
++    __shared__ __align__(16) float4 sm[8][32];
++    __shared__ __align__(16) float4 er[8][8][32];
++    const int n0 = blockIdx.x * 128, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, col = n0 + 4 * lane;
++    float m[4] = {0.f, 0.f, 0.f, 0.f};
++    for (int k = warp; k < K; k += 8) {
++        const float4 v = *reinterpret_cast<const float4*>(w + (size_t)k * N + col);
++        m[0] = fmaxf(m[0], fabsf(v.x)); m[1] = fmaxf(m[1], fabsf(v.y)); m[2] = fmaxf(m[2], fabsf(v.z)); m[3] = fmaxf(m[3], fabsf(v.w));
++    }
++    sm[warp][lane] = make_float4(m[0], m[1], m[2], m[3]);
++    __syncthreads();
++    for (int i = 0; i < 8; ++i) {
++        const float4 v = sm[i][lane];
++        m[0] = fmaxf(m[0], v.x); m[1] = fmaxf(m[1], v.y); m[2] = fmaxf(m[2], v.z); m[3] = fmaxf(m[3], v.w);
++    }
++    // 2^(i / 8)
++    const float step[8] = {1.0f, 1.0905077f, 1.1892071f, 1.2968396f, 1.4142136f, 1.5422108f, 1.6817929f, 1.8340081f};
++    float base[4], sum[8][4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) base[j] = fmaxf(m[j], 1e-30f) / E4M3_MAX;
++#pragma unroll
++    for (int i = 0; i < 8; ++i)
++#pragma unroll
++        for (int j = 0; j < 4; ++j) sum[i][j] = 0.0f;
++    for (int k = warp; k < K; k += 8) {
++        const float4 u = *reinterpret_cast<const float4*>(w + (size_t)k * N + col);
++        const float v[4] = {u.x / base[0], u.y / base[1], u.z / base[2], u.w / base[3]};
++#pragma unroll
++        for (int i = 0; i < 8; ++i)
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float s = step[i], q = __half2float(__nv_cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(v[j] / s, __NV_SATFINITE, __NV_E4M3), __NV_E4M3));
++                const float d = q * s - v[j];
++                sum[i][j] += d * d;
++            }
++    }
++#pragma unroll
++    for (int i = 0; i < 8; ++i) er[warp][i][lane] = make_float4(sum[i][0], sum[i][1], sum[i][2], sum[i][3]);
++    __syncthreads();
++    if (warp != 0) return;
++    float best[4], got[4];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        float t[4] = {0.f, 0.f, 0.f, 0.f};
++        for (int p = 0; p < 8; ++p) {
++            const float4 v = er[p][i][lane];
++            t[0] += v.x; t[1] += v.y; t[2] += v.z; t[3] += v.w;
++        }
++#pragma unroll
++        for (int j = 0; j < 4; ++j)
++            if (i == 0 || t[j] < best[j]) { best[j] = t[j]; got[j] = base[j] * step[i]; }
++    }
++    *reinterpret_cast<float4*>(cs + col) = make_float4(got[0], got[1], got[2], got[3]);
++}
++
++// W [K, N] fp32 under its columns' scales -> the copy; one k tile over 128 columns a CTA, a warp a tile, grid (K / 16, N / 128).
++extern "C" __global__ void __launch_bounds__(256) tf_dsv41_pfplain_pack(const float* __restrict__ w, const float* __restrict__ cs,
++                                                                        uint8_t* __restrict__ w8, int K, int N) {
++    using namespace dsv41_pfplain;
++    const int kt = blockIdx.x, nb = blockIdx.y, tile = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    float v[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        const int col = nb * 128 + tile * 16 + value_col(lane, j);
++        v[j] = w[(size_t)(kt * 16 + value_row(lane, j)) * N + col] / cs[col];
++    }
++    const uint2 f = make_uint2(to_e4m3x4(v[0], v[1], v[2], v[3]), to_e4m3x4(v[4], v[5], v[6], v[7]));
++    *reinterpret_cast<uint2*>(w8 + ((size_t)nb * (K / 16) + kt) * KT_BYTES + tile * TILE_BYTES + lane * 8) = f;
++}
++
++// x [M, K] (F16, BF16 or F32) -> x8 and a scale a row: pfd_quant_e4m3_body for rows that are not rotated. A CTA a row.
++extern "C" __global__ void __launch_bounds__(256) tf_dsv41_pfplain_quant(const void* __restrict__ x, int dt, uint8_t* __restrict__ x8,
++                                                                         float* __restrict__ xsc, int M, int K) {
++    using namespace dsv41_pfplain;
++    const int row = blockIdx.x;
++    if (row >= M) return;
++    __shared__ float sm[8];
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const size_t at = (size_t)row * K;
++    float amax = 0.0f;
++    for (int col = threadIdx.x * 4; col < K; col += 256 * 4) {
++        float v[4];
++        load4(x, dt, at + col, v);
++        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++    if (lane == 0) sm[warp] = amax;
++    __syncthreads();
++#pragma unroll
++    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, sm[i]);
++    const float sc = fmaxf(amax, 1e-30f) / E4M3_MAX, inv = 1.0f / sc;
++    if (threadIdx.x == 0) xsc[row] = sc;
++    const int q = lane & 3, base = lane & ~3;
++    for (int col = threadIdx.x * 4; col < K; col += 256 * 4) {
++        float v[4];
++        load4(x, dt, at + col, v);
++        const uint32_t p = to_e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
++        const uint32_t pa = __shfl_sync(0xffffffffu, p, base | (q >> 1));
++        const uint32_t pb = __shfl_sync(0xffffffffu, p, base | ((q >> 1) + 2));
++        *reinterpret_cast<uint32_t*>(x8 + at + col) = (q & 1) ? __byte_perm(pa, pb, 0x7632) : __byte_perm(pa, pb, 0x5410);
++    }
++}
++
++namespace dsv41_pfplain {
++
++// out [M, N] = (x8 * xsc) @ (w8 * cs). BM rows by BN columns a CTA, a warp 32 rows by 64 columns, 64 k a stage, NST stages of
++// shared memory. A row's sums are one chain in ascending k: no tile, group or neighbour row changes its bytes.
++template <int BM, int BN, int NST>
++__device__ __forceinline__ void multiply(const Args& a) {
++    constexpr int WM = BM / 32, WN = BN / 64, NW = WM * WN, THREADS = NW * 32, MT = 2, NT = 4, NC = BN / 128;
++    constexpr int K_STEP = 64, CPR = K_STEP / 16, KTS = K_STEP / 16;
++    constexpr int A_BYTES = BM * K_STEP, W_BLOCK = KTS * KT_BYTES, W_BYTES = NC * W_BLOCK, STAGE = A_BYTES + W_BYTES;
++    extern __shared__ __align__(128) unsigned char smem[];
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, wm = warp / WN, wn = warp % WN;
++    const int M = a.M, K = a.K, NB = a.N / BN, S = K / K_STEP;
++    const int pid = blockIdx.x, nm = (M + BM - 1) / BM, per = a.group * NB, first = (pid / per) * a.group;
++    const int rows = min(nm - first, a.group), pm = first + (pid % per) % rows, pn = (pid % per) / rows, m0 = pm * BM;
++
++    constexpr int A_ITERS = BM * CPR / THREADS, W_ITERS = W_BYTES / 16 / THREADS;
++    static_assert(A_ITERS >= 1 && W_ITERS >= 1, "whole copies a thread");
++    const uint8_t *a_src[A_ITERS], *w_src[W_ITERS];
++    uint32_t a_dst[A_ITERS];
++    bool a_ok[A_ITERS];
++#pragma unroll
++    for (int u = 0; u < A_ITERS; ++u) {
++        const int i = threadIdx.x + u * THREADS, r = i / CPR, c = i % CPR;
++        a_ok[u] = m0 + r < M;
++        a_src[u] = a.x8 + (size_t)(a_ok[u] ? m0 + r : 0) * K + c * 16;
++        a_dst[u] = (uint32_t)(r * K_STEP + (c ^ ((r >> 1) & 3)) * 16);
++    }
++    const size_t block = (size_t)(K / 16) * KT_BYTES;
++#pragma unroll
++    for (int u = 0; u < W_ITERS; ++u) {
++        const int i = (threadIdx.x + u * THREADS) * 16;
++        w_src[u] = a.w8 + (size_t)(pn * NC + i / W_BLOCK) * block + i % W_BLOCK;
++    }
++    auto load = [&](int s) {
++        unsigned char* p = smem + (s % NST) * STAGE;
++#pragma unroll
++        for (int u = 0; u < A_ITERS; ++u) tf_common::cp16z(p + a_dst[u], a_src[u] + s * K_STEP, a_ok[u]);
++#pragma unroll
++        for (int u = 0; u < W_ITERS; ++u) tf_common::cp16(p + A_BYTES + (threadIdx.x + u * THREADS) * 16, w_src[u] + (size_t)s * W_BLOCK);
++    };
++
++    float acc[MT][2 * NT][4];
++#pragma unroll
++    for (int i = 0; i < MT; ++i)
++#pragma unroll
++        for (int j = 0; j < 2 * NT; ++j)
++#pragma unroll
++            for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.f;
++#pragma unroll
++    for (int s = 0; s < NST - 1; ++s) {
++        if (s < S) load(s);
++        tf_common::cp_commit();
++    }
++    // this warp's columns: block wn / 2 of the CTA's, column tiles 4 (wn & 1) and on
++    const int w_at = A_BYTES + (wn >> 1) * W_BLOCK + ((wn & 1) * NT * 32 + lane) * 8;
++#pragma unroll 1
++    for (int s = 0; s < S; ++s) {
++        tf_common::cp_wait<NST - 2>();
++        __syncthreads();
++        if (s + NST - 1 < S) load(s + NST - 1);
++        tf_common::cp_commit();
++        const unsigned char* p = smem + (s % NST) * STAGE;
++#pragma unroll
++        for (int kq = 0; kq < 2; ++kq) {
++            uint32_t af[MT][4];
++#pragma unroll
++            for (int mt = 0; mt < MT; ++mt) {
++                const int r = (wm * MT + mt) * 16 + (lane & 15), c = 2 * kq + (lane >> 4);
++                qmm_frag::ldmatrix4(af[mt], p + r * K_STEP + (c ^ ((r >> 1) & 3)) * 16);
++            }
++#pragma unroll
++            for (int nt = 0; nt < NT; ++nt) {
++                const uint2 b0 = *reinterpret_cast<const uint2*>(p + w_at + 2 * kq * KT_BYTES + nt * TILE_BYTES);
++                const uint2 b1 = *reinterpret_cast<const uint2*>(p + w_at + (2 * kq + 1) * KT_BYTES + nt * TILE_BYTES);
++#pragma unroll
++                for (int mt = 0; mt < MT; ++mt) {
++                    dsv41_pfd::pfd_mma16832_e4m3(acc[mt][2 * nt], af[mt], b0.x, b1.x);
++                    dsv41_pfd::pfd_mma16832_e4m3(acc[mt][2 * nt + 1], af[mt], b0.y, b1.y);
++                }
++            }
++        }
++    }
++    tf_common::cp_wait<0>();
++    __syncthreads();
++
++    constexpr int ES = BN + 4;
++    float* E = reinterpret_cast<float*>(smem);
++    float4 cs[NC];
++#pragma unroll
++    for (int b = 0; b < NC; ++b) cs[b] = *reinterpret_cast<const float4*>(a.cs + pn * BN + b * 128 + 4 * lane);
++#pragma unroll
++    for (int mt = 0; mt < MT; ++mt) {
++        if (mt > 0) __syncthreads();
++        const int g = lane >> 2, t = lane & 3;
++#pragma unroll
++        for (int j = 0; j < 2 * NT; ++j) {
++            const int col = wn * 64 + 8 * j + 2 * t, r0 = wm * 16 + g;
++            *reinterpret_cast<float2*>(E + r0 * ES + col) = make_float2(acc[mt][j][0], acc[mt][j][1]);
++            *reinterpret_cast<float2*>(E + (r0 + 8) * ES + col) = make_float2(acc[mt][j][2], acc[mt][j][3]);
++        }
++        __syncthreads();
++        for (int rr = warp; rr < WM * 16; rr += NW) {
++            const long long row = m0 + ((rr >> 4) * MT + mt) * 16 + (rr & 15);
++            if (row >= M) continue;
++            const float s = a.xsc[row];
++#pragma unroll
++            for (int b = 0; b < NC; ++b) {
++                const float4 e = *reinterpret_cast<const float4*>(E + rr * ES + b * 128 + 4 * lane);
++                const float v[4] = {e.x * (s * cs[b].x), e.y * (s * cs[b].y), e.z * (s * cs[b].z), e.w * (s * cs[b].w)};
++                const long long at = row * a.o_stride + pn * BN + b * 128 + 4 * lane;
++                if (a.out_type == OUT_F32) {
++                    *reinterpret_cast<float4*>(static_cast<float*>(a.out) + at) = make_float4(v[0], v[1], v[2], v[3]);
++                } else {
++                    uint2 u;
++                    if (a.out_type == OUT_BF16) {
++                        const __nv_bfloat162 h0 = __floats2bfloat162_rn(v[0], v[1]), h1 = __floats2bfloat162_rn(v[2], v[3]);
++                        u = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
++                    } else {
++                        const half2 h0 = __floats2half2_rn(v[0], v[1]), h1 = __floats2half2_rn(v[2], v[3]);
++                        u = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
++                    }
++                    *reinterpret_cast<uint2*>(static_cast<unsigned char*>(a.out) + at * 2) = u;
++                }
++            }
++        }
++    }
++}
++
++}  // namespace dsv41_pfplain
++
++// Shared memory: the larger of NST stages and half a CTA's sums (kernels_pfplain.zig Tile.smem says the same).
++extern "C" __global__ void __launch_bounds__(256, 2) tf_dsv41_pfplain_128x128(const dsv41_pfplain::Args a) { dsv41_pfplain::multiply<128, 128, 3>(a); }
++extern "C" __global__ void __launch_bounds__(512, 1) tf_dsv41_pfplain_256x128(const dsv41_pfplain::Args a) { dsv41_pfplain::multiply<256, 128, 3>(a); }
++extern "C" __global__ void __launch_bounds__(512, 1) tf_dsv41_pfplain_128x256(const dsv41_pfplain::Args a) { dsv41_pfplain::multiply<128, 256, 3>(a); }
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 4b8176faac..113d7bc9f7 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -162,6 +162,8 @@ pub const Options = struct {
+     pool: ?Pool = null,
+     /// TF_DSV41_PF_DENSE=fused: prefill dense EXL3 GEMMs on the pfdense kernel; null: W_q unpack + `_gemm` (same bits)
+     pfd: ?*const knob_types.PfDense = null,
++    /// TF_DSV41_PF_DENSE_PLAIN: those products of the lower layers on plain 8-bit copies of the weights (pfplain.zig); replies change
++    pfd_plain: @import("pfplain.zig").Setting = .off,
+     /// TF_DSV41_GM_V2 (gm2pf.zig): prefill's routed experts on x3gm v2; off: v1. The same bits either way.
+     gm_v2: knob_types.GmMode = .off,
+     /// TF_DSV41_GM_GU2 (with gm_v2 `one`): a 4,096-row segment's gate / up at the 128-member tile GU2
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index eed9001108..c70a2e9f39 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -128,6 +128,7 @@ pub const Seg = struct {
+         // a float projection: one `_plain` launch over the segment's rows, into the same columns of `y`
+         if (e.w.plain(w)) return e.plain(.{ .w = w, .x = x, .k = @intCast(k), .n = @intCast(n), .y = try e.view(y.role, y.dt, &.{ m, n }, &.{ y.stride, 1 }, y.offset) });
+         const k2: i64 = try e.w.k2(w);
++        if (s.copied(w, @intCast(k2))) return e.ext("tf_dsv41_pfplain_v1.gemm", &([_]Arg{x} ++ try s.copy(w, k, n, y)));
+         const tw = 4 * k2;
+         const nb = @divExact(n, 128);
+         if (e.o.pfd) |p| if (PfDense.eligible(k, n, @intCast(k2), form == .lanes)) return s.fused(p, w, form, x, k, n, y);
+@@ -233,9 +234,38 @@ pub const Seg = struct {
+         }
+     }
+ 
++    /// Whether this segment's rows go through `w`'s plain 8-bit copy (TF_DSV41_PF_DENSE_PLAIN).
++    fn copied(s: *const Seg, w: []const u8, k2: u32) bool {
++        const e = s.e;
++        return e.o.pfd != null and e.n >= dk.pfplain.min_rows and @import("pfplain.zig").held(e.o.pfd_plain, e.cfg, w, k2);
++    }
++
++    /// A copy, its columns' scales, and the product's place.
++    fn copy(s: *Seg, w: []const u8, k: i64, n: i64, y: Out) ![3]Arg {
++        const e = s.e;
++        return .{
++            try e.weight("{s}.p8", .{w}, .u8, &.{ @divExact(n, 128), @divExact(k, 16), 2048 }),
++            try e.weight("{s}.p8cs", .{w}, .f32, &.{n}),
++            try e.view(y.role, y.dt, &.{ e.n, n }, &.{ y.stride, 1 }, y.offset),
++        };
++    }
++
+     /// A projection into a whole contiguous buffer.
+     pub fn proj(s: *Seg, w: []const u8, form: Form, x: Arg, k: i64, n: i64, y: Arg) !void {
+-        return s.matmul(w, form, x, k, n, .{ .role = y.t.role, .dt = y.t.dt, .stride = n, .offset = y.t.offset });
++        return s.matmul(w, form, x, k, n, whole(y, n));
++    }
++
++    fn whole(y: Arg, n: i64) Out {
++        return .{ .role = y.t.role, .dt = y.t.dt, .stride = n, .offset = y.t.offset };
++    }
++
++    /// Two projections of the same rows: where both have a plain 8-bit copy, the rows are brought to 8 bits once.
++    pub fn projPair(s: *Seg, form: Form, x: Arg, k: i64, w1: []const u8, n1: i64, y1: Arg, w2: []const u8, n2: i64, y2: Arg) !void {
++        const e = s.e;
++        if (e.o.pfd_plain != .off and s.copied(w1, try e.w.k2(w1)) and s.copied(w2, try e.w.k2(w2)))
++            return e.ext("tf_dsv41_pfplain_v1.pair", &([_]Arg{x} ++ try s.copy(w1, k, n1, whole(y1, n1)) ++ try s.copy(w2, k, n2, whole(y2, n2))));
++        try s.proj(w1, form, x, k, n1, y1);
++        try s.proj(w2, form, x, k, n2, y2);
+     }
+ 
+     pub const coefs = block_prefill_mhc.coefs;
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index 3d64399e9c..da2b568dc9 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -223,8 +223,7 @@ pub fn attention(s: *Seg, L: u32) !void {
+     {
+         e.n = m_in;
+         defer e.n = n;
+-        try s.proj(try e.fmt("L{d}.attn.wq_a", .{L}), .lanes, x, D, e.cfg.q_lora, qa);
+-        try s.proj(try e.fmt("L{d}.attn.wkv", .{L}), .lanes, x, D, hd, kva);
++        try s.projPair(.lanes, x, D, try e.fmt("L{d}.attn.wq_a", .{L}), e.cfg.q_lora, qa, try e.fmt("L{d}.attn.wkv", .{L}), hd, kva);
+     }
+     const cproj: Arg = if (own_kv) try s.compProj(L) else undefined;
+     const qn_in = try ownPart(e, cut, "L.qn", e.cfg.q_lora);
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index 115d2f444d..e01945e129 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -232,8 +232,7 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+             const ur = try rowsOf(e, u, .f32, r[0], m, I);
+             const ar = try rowsOf(e, act, .f32, r[0], m, I);
+             const yr = try rowsOf(e, sy, .f32, r[0], m, D);
+-            try s.proj(try e.fmt("{s}.w1", .{sh}), .stored, xr, D, I, gr);
+-            try s.proj(try e.fmt("{s}.w3", .{sh}), .stored, xr, D, I, ur);
++            try s.projPair(.stored, xr, D, try e.fmt("{s}.w1", .{sh}), I, gr, try e.fmt("{s}.w3", .{sh}), I, ur);
+             try e.glue("swiglu", &.{ gr, ur, ar, .{ .f = lim } });
+             try s.proj(try e.fmt("{s}.w2", .{sh}), .stored, ar, I, D, yr);
+             if (routed) |rbuf| {
+@@ -263,8 +262,7 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+         const u = try e.buf("L.sh.u", .{}, .f32, &.{ n, I });
+         const act = try e.buf("L.sh.act", .{}, .f32, &.{ n, I });
+         const sy = try e.buf("L.sh.y", .{}, .f32, &.{ n, D });
+-        try s.proj(try e.fmt("{s}.w1", .{sh}), .stored, x, D, I, g);
+-        try s.proj(try e.fmt("{s}.w3", .{sh}), .stored, x, D, I, u);
++        try s.projPair(.stored, x, D, try e.fmt("{s}.w1", .{sh}), I, g, try e.fmt("{s}.w3", .{sh}), I, u);
+         try e.glue("swiglu", &.{ g, u, act, .{ .f = lim } });
+         try s.proj(try e.fmt("{s}.w2", .{sh}), .stored, act, I, D, sy);
+         try finishMoeOutput(e, routed, y, w6, sy, part, n, D, topk);
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 04bf20469c..4a34434f4b 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -342,6 +342,7 @@ pub const Model = struct {
+         if (m.weights.non_bos_guard) std.log.info("non-BOS guard: {d} experts of {d} layers closed to every row but position 0's, gates checked (TF_DSV41_NON_BOS_GUARD=1; replies change)", .{ @import("non_bos_guard.zig").spine.len, m.weights.guarded_gates });
+         if (try @import("serve_knobs.zig").engramX8(&@import("serve_knobs.zig").env)) try @import("engram_x8_load.zig").install(&m.driver, &m.kernels, &m.weights, m.tcfg.rank);
+         if (try @import("serve_knobs.zig").ixWpKernel(&@import("serve_knobs.zig").env)) try @import("ix_wp_load.zig").install(&m.driver, &m.kernels, &m.weights, gpa, m.tcfg.rank);
++        try @import("pfplain_load.zig").install(&m.driver, &m.kernels, &m.weights, &m.cfg, try @import("serve_knobs.zig").pfDensePlain(&@import("serve_knobs.zig").env), gpa, m.tcfg.rank);
+         tr.step("weights", cuda.usage(false));
+         m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
+         try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index f610395eb6..65742d0cfa 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -4,6 +4,8 @@ test {
+     _ = @import("non_bos_guard_cuda_test.zig");
+     _ = @import("router_bias32.zig");
+     _ = @import("bias_count_open.zig");
++    _ = @import("pfplain_load.zig");
++    std.testing.refAllDecls(@import("pfplain_load.zig"));
+     _ = @import("stage_range.zig");
+     _ = @import("stage_cache.zig");
+     _ = @import("front_sync.zig");
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index b82bc844fc..8e8c077bcf 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 160, 86, 45, 63 }, counts);
++    try t.expectEqual([4]usize{ 160, 87, 45, 63 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 2373182971..a205c2f878 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -18,6 +18,7 @@ pub const mhc_pf_fused = @import("kernels_mhc_pf.zig");
+ pub const attn_pf = @import("kernels_attn_pf.zig");
+ pub const attn_rms2 = @import("kernels_attn_rms2.zig");
+ pub const attn_wr = @import("kernels_attn_wr.zig");
++pub const pfplain = @import("kernels_pfplain.zig");
+ /// sampling.cu (its own module, loaded by the keyed sampler)
+ pub const sampling = @import("sampling_kernels.zig");
+ 
+@@ -76,6 +77,11 @@ const X3gmFp8Blob = struct {
+ };
+ pub const x3gm_fp8_image: []const u8 = &X3gmFp8Blob.bytes;
+ 
++/// pfplain.cu (TF_DSV41_PF_DENSE_PLAIN): optional sm_89+ image, a prompt's dense products on plain 8-bit copies.
++const PfplainBlob = struct {
++    pub const bytes align(16) = @embedFile("dsv41_fatbin_dsv41_pfplain").*;
++};
++
+ /// The release-format images (sm_121a only, zig/build/dsv41_units.zig `release`); empty when the build has none.
+ pub const release_images = struct {
+     pub const proj: []const u8 = &Blob("dsv41_fatbin_dsv41_rel").bytes;
+@@ -148,6 +154,14 @@ pub const Kernels = struct {
+         if (try @import("sys").environment.read(bool, "TF_DSV41_NON_BOS_GUARD", false))
+             k.ops.non_bos_guard = try @import("kernels_non_bos_guard.zig").Set.load(d, if (available) &Blob("dsv41_fatbin_dsv41_router_guard").bytes else &.{});
+         errdefer if (k.ops.non_bos_guard) |*g| g.mod.unload();
++        if (try pfplain.knob(env(pfplain.name)) != .off) {
++            if (!ops.PfdFp8Scratch.enabled()) {
++                std.log.scoped(.dsv41).err("TF_DSV41_PF_DENSE_PLAIN takes the place of the 8-bit dense products: it needs TF_DSV41_PF_DENSE_FP8 on", .{});
++                return error.BadKnob;
++            }
++            k.ops.pf_plain = try pfplain.Set.load(d, &PfplainBlob.bytes, optin);
++        }
++        errdefer if (k.ops.pf_plain) |*x| x.mod.unload();
+         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
+         if (try @import("sys").environment.value(bool, "TF_DSV41_MHC_PF_FUSED", env("TF_DSV41_MHC_PF_FUSED"), false) and k.ops.mhc_pf_fused == null) return error.MhcPfFusedNotLoaded;
+         k.pfd_fp8_scratch = try ops.PfdFp8Scratch.create();
+@@ -270,6 +284,7 @@ pub const Kernels = struct {
+         if (k.rel) |*r| r.unload();
+         if (k.dense.lin2) |*l| l.module.unload();
+         if (k.ops.non_bos_guard) |*g| g.mod.unload();
++        if (k.ops.pf_plain) |*x| x.mod.unload();
+         for (&k.mods) |*m| m.unload();
+     }
+ 
+@@ -324,6 +339,9 @@ test {
+     _ = attn_pf;
+     _ = attn_rms2;
+     _ = attn_wr;
++    _ = pfplain;
++    std.testing.refAllDecls(pfplain);
++    std.testing.refAllDecls(pfplain.Set);
+     std.testing.refAllDecls(@import("kernels_replay_release.zig"));
+     _ = @import("kernels_shapes.zig");
+     _ = @import("bias_count.zig");
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 77099da38c..736f4d4a42 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -30,6 +30,8 @@ pub const BiasCount = @import("bias_count.zig").Count;
+ pub const Functions = struct {
+     /// TF_DSV41_NON_BOS_GUARD: the router image that takes a position a row; null: off (kernels.zig)
+     non_bos_guard: ?@import("kernels_non_bos_guard.zig").Set = null,
++    /// TF_DSV41_PF_DENSE_PLAIN: a prompt's dense products on plain 8-bit copies; null: off (kernels.zig)
++    pf_plain: ?@import("kernels_pfplain.zig").Set = null,
+     /// TF_DSV41_BIAS32_COUNT: rank 0's second pick beside a prompt's router; null: off
+     bias_count: ?*BiasCount = null,
+     /// TF_DSV41_ATTN_WRITE, resolved only when set
+@@ -125,6 +127,7 @@ pub const Functions = struct {
+     pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: cuda.Module, optin: u32) !Functions {
+         var f: Functions = undefined;
+         f.non_bos_guard = null;
++        f.pf_plain = null;
+         f.bias_count = null;
+         f.attn_wr = null;
+         inline for (0..8) |i| f.attn[i] = try m_attn.function(attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0));
+diff --git a/zig/src/families/deepseek_v41/kernels_pfplain.zig b/zig/src/families/deepseek_v41/kernels_pfplain.zig
+new file mode 100644
+index 0000000000..76dc96aad1
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kernels_pfplain.zig
+@@ -0,0 +1,240 @@
++//! TF_DSV41_PF_DENSE_PLAIN: a prompt's dense products on plain 8-bit copies of the weights (pfplain.cu, image dsv41_pfplain).
++//! A copy is the EXL3 matrix with its rotations multiplied in, e4m3 under one scale a column. pfplain.zig says which weights have one,
++//! pfplain_load.zig makes them at the start; the 5-bit weights stay, since writing reads them.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const ops = @import("kernels_ops.zig");
++const OutType = @import("kernels_shapes.zig").pfd.OutType;
++const fitShared = cuda.qlinear.block.experts.fitShared;
++
++pub const name: [:0]const u8 = "TF_DSV41_PF_DENSE_PLAIN";
++
++/// Which weights are copied: none, the three largest products of a layer, or all seven.
++pub const Setting = enum(u2) { off = 0, large = 1, all = 2 };
++
++pub fn knob(raw: ?[]const u8) !Setting {
++    return @fromBackingInt(@as(u2, @intCast(try @import("sys").environment.value(u32, name, raw, 0))));
++}
++
++/// Shorter pieces keep today's launches, as the 8-bit EXL3 path does.
++pub const min_rows: i64 = 128;
++
++/// The multiply's tiles: rows and columns of a block. A row's sums are one chain in ascending k, so no tile changes a byte.
++pub const Tile = enum {
++    r128c128,
++    r256c128,
++    r128c256,
++
++    pub fn rows(t: Tile) usize {
++        return if (t == .r256c128) 256 else 128;
++    }
++    pub fn cols(t: Tile) usize {
++        return if (t == .r128c256) 256 else 128;
++    }
++    pub fn threads(t: Tile) u32 {
++        return @intCast(t.rows() * t.cols() / 64);
++    }
++    /// Three stages of 64 k (inputs, weights), or half the block's sums if larger.
++    pub fn smem(t: Tile) u32 {
++        const stage = t.rows() * 64 + t.cols() / 128 * 8192;
++        return @intCast(@max(3 * stage, t.rows() / 2 * (t.cols() + 4) * 4));
++    }
++    pub fn symbol(t: Tile) [:0]const u8 {
++        return switch (t) {
++            .r128c128 => "tf_dsv41_pfplain_128x128",
++            .r256c128 => "tf_dsv41_pfplain_256x128",
++            .r128c256 => "tf_dsv41_pfplain_128x256",
++        };
++    }
++};
++
++/// The tile of an [m, k] @ [k, n] product.
++pub fn tile(m: usize, k: usize, n: usize) Tile {
++    if (n % 256 == 0 and n >= 4 * k) return .r128c256; // wq_b: few k, many columns
++    return if (m >= 256) .r256c128 else .r128c128;
++}
++
++/// Row tiles a band: the band's 8-bit rows stay within 12 MiB of the L2.
++pub fn group(t: Tile, m: usize, k: usize) usize {
++    const nm = (m + t.rows() - 1) / t.rows();
++    return @min(@max((12 << 20) / (t.rows() * k), 1), nm);
++}
++
++/// ABI mirror of dsv41_pfplain::Args.
++pub const Args = extern struct {
++    x8: u64,
++    xsc: u64,
++    w8: u64,
++    cs: u64,
++    out: u64,
++    o_stride: i64,
++    m: c_int,
++    k: c_int,
++    n: c_int,
++    group: c_int,
++    out_type: c_int,
++};
++comptime {
++    std.debug.assert(@offsetOf(Args, "o_stride") == 40 and @offsetOf(Args, "m") == 48 and @sizeOf(Args) == 72);
++}
++
++pub fn check(a: Args) error{Shape}!void {
++    if (a.m < 1 or a.k < 128 or @rem(a.k, 128) != 0 or a.n < 128 or @rem(a.n, 128) != 0) return error.Shape;
++    if (a.o_stride < a.n or @rem(a.o_stride, 128) != 0 or a.group < 1 or a.out_type < 0 or a.out_type > 2) return error.Shape;
++    for ([_]u64{ a.x8, a.xsc, a.w8, a.cs, a.out }) |p| if (p == 0 or p % 16 != 0) return error.Shape;
++}
++
++const rot_symbol: [:0]const u8 = "tf_dsv41_pfplain_rot";
++/// a block of 128 x 128 fp32
++const rot_smem: u32 = 65536;
++
++pub const Set = struct {
++    mod: cuda.Module,
++    rot: cuda.Function,
++    scale: cuda.Function,
++    pack: cuda.Function,
++    quant: cuda.Function,
++    tiles: [3]cuda.Function,
++
++    pub fn load(d: *const cuda.Driver, image: []const u8, optin: u32) !Set {
++        if (image.len == 0) return error.PfDensePlainKernelsNotBuilt;
++        var m = try cuda.Module.load(d, image);
++        errdefer m.unload();
++        var s: Set = .{
++            .mod = m,
++            .rot = try m.function(rot_symbol),
++            .scale = try m.function("tf_dsv41_pfplain_scale"),
++            .pack = try m.function("tf_dsv41_pfplain_pack"),
++            .quant = try m.function("tf_dsv41_pfplain_quant"),
++            .tiles = undefined,
++        };
++        if (!try fitShared(s.rot, rot_symbol, rot_smem, optin)) return error.SharedMemoryTooSmall;
++        for (std.enums.values(Tile), &s.tiles) |t, *f| {
++            f.* = try m.function(t.symbol());
++            if (!try fitShared(f.*, t.symbol(), t.smem(), optin)) return error.SharedMemoryTooSmall;
++        }
++        return s;
++    }
++};
++
++/// A stored EXL3 matrix and where its copy goes. `wq` [K, N] fp16 and `w` [K, N] fp32 are workspaces.
++pub const Source = struct { trellis: u64, suh: u64, svh: u64, k: usize, n: usize, k2: u32, wq: u64, w: u64, w8: u64, cs: u64 };
++
++/// Makes one copy: decode, both rotations and scales in, a scale a column, e4m3.
++pub fn make(o: ops.Ops, x: Source) !void {
++    const s = o.f.pf_plain orelse return error.PfDensePlainNotLoaded;
++    if (x.k < 128 or x.k % 128 != 0 or x.n < 128 or x.n % 128 != 0) return error.Shape;
++    const k: c_int = @intCast(x.k);
++    const n: c_int = @intCast(x.n);
++    const words: i64 = 4 * @as(i64, x.k2);
++    try o.pfdDequant(x.trellis, @as(i64, @intCast(x.n / 16)) * words, 8 * words, x.wq, x.k, x.n, x.k2, false);
++    var r: cuda.Args = .{};
++    r.add(x.wq);
++    r.add(x.suh);
++    r.add(x.svh);
++    r.add(x.w);
++    r.add(n);
++    try o.go(s.rot, .{ x.k / 128, x.n / 128, 1 }, 256, rot_smem, null, &r);
++    var c: cuda.Args = .{};
++    c.add(x.w);
++    c.add(x.cs);
++    c.add(k);
++    c.add(n);
++    try o.go(s.scale, .{ x.n / 128, 1, 1 }, 256, 0, null, &c);
++    var p: cuda.Args = .{};
++    p.add(x.w);
++    p.add(x.cs);
++    p.add(x.w8);
++    p.add(k);
++    p.add(n);
++    try o.go(s.pack, .{ x.k / 16, x.n / 128, 1 }, 256, 0, null, &p);
++}
++
++/// One product of rows already in 8 bits. `with`: a tile of the caller's (the kit); null: `tile`'s.
++pub fn multiply(o: ops.Ops, a: Args, with: ?Tile) !void {
++    const s = o.f.pf_plain orelse return error.PfDensePlainNotLoaded;
++    try check(a);
++    const m: usize = @intCast(a.m);
++    const n: usize = @intCast(a.n);
++    const t = with orelse tile(m, @intCast(a.k), n);
++    if (n % t.cols() != 0) return error.Shape;
++    var args: cuda.Args = .{};
++    args.add(a);
++    try o.go(s.tiles[@backingInt(t)], .{ (m + t.rows() - 1) / t.rows() * (n / t.cols()), 1, 1 }, t.threads(), t.smem(), null, &args);
++}
++
++/// tf_dsv41_pfplain_v1.gemm(x, w8, cs, out) and .pair(x, w8, cs, out, w8, cs, out): one or two products of the same rows, which are
++/// brought to 8 bits once.
++pub fn ext(o: ops.Ops, func: []const u8, args: anytype, kwargs: anytype, comptime rp: type) !bool {
++    const s = o.f.pf_plain orelse return error.PfDensePlainNotLoaded;
++    const sc = o.pfd_scratch orelse return error.PfDensePlainNotLoaded;
++    const products: usize = if (std.mem.eql(u8, func, "gemm")) 1 else if (std.mem.eql(u8, func, "pair")) 2 else return error.WrongArgument;
++    const c: rp.Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "w8", "cs", "out", "w8_b", "cs_b", "out_b" } };
++    const x = try c.tensor(0);
++    if (x.shape.len != 2 or x.stride[0] != x.shape[1] or x.stride[1] != 1 or x.ptr % 16 != 0) return error.WrongArgument;
++    const m: usize = @intCast(x.shape[0]);
++    const k: usize = @intCast(x.shape[1]);
++    if (m < 1 or k < 128 or k % 128 != 0) return error.Shape;
++    const x8_bytes = std.mem.alignForward(usize, m * k, 256);
++    var a: [2]Args = undefined;
++    for (a[0..products], 0..) |*p, i| {
++        const w8 = try c.tensor(1 + 3 * i);
++        const cs = try c.tensor(2 + 3 * i);
++        const out = try c.tensor(3 + 3 * i);
++        if (out.shape.len != 2 or out.shape[0] != x.shape[0] or out.stride[1] != 1) return error.WrongArgument;
++        const n: usize = @intCast(out.shape[1]);
++        if (w8.dtype != .u8 or cs.dtype != .f32 or rp.numel(w8) != @as(i64, @intCast(k * n)) or rp.numel(cs) != @as(i64, @intCast(n))) return error.WrongArgument;
++        const ot: OutType = switch (out.dtype) {
++            .f32 => .f32,
++            .bf16 => .bf16,
++            .f16 => .f16,
++            else => return error.WrongArgument,
++        };
++        p.* = .{ .x8 = 256, .xsc = 256, .w8 = w8.ptr, .cs = cs.ptr, .out = out.ptr, .o_stride = out.stride[0], .m = @intCast(m), .k = @intCast(k), .n = @intCast(n), .group = @intCast(group(tile(m, k, n), m, k)), .out_type = @backingInt(ot) };
++        try check(p.*); // before anything is launched; the scratch's addresses come below
++    }
++    const lease = try sc.acquire(o.s, x8_bytes + m * @sizeOf(f32));
++    defer lease.release();
++    var q: cuda.Args = .{};
++    q.add(x.ptr);
++    q.add(@as(c_int, @backingInt(try rp.ioType(x.dtype))));
++    q.add(lease.ptr);
++    q.add(lease.ptr + x8_bytes);
++    q.add(a[0].m);
++    q.add(a[0].k);
++    try o.go(s.quant, .{ m, 1, 1 }, 256, 0, null, &q);
++    for (a[0..products]) |*p| {
++        p.x8 = lease.ptr;
++        p.xsc = lease.ptr + x8_bytes;
++        try multiply(o, p.*, null);
++    }
++    return true;
++}
++
++test "pfplain: the switch, the tiles' sizes and choice, the checks" {
++    const t = std.testing;
++    try t.expectEqual(Setting.off, try knob(null));
++    try t.expectEqual(Setting.off, try knob("0"));
++    try t.expectEqual(Setting.large, try knob("1"));
++    try t.expectEqual(Setting.all, try knob("2"));
++    try t.expectError(error.InvalidEnvironment, knob("3"));
++    // three stages: 128 x 64 + 8,192; 256 x 64 + 8,192; 128 x 64 + 16,384. Half a block's sums are 33,792, 67,584 and 66,560
++    for (std.enums.values(Tile), [_]u32{ 49152, 73728, 73728 }, [_]u32{ 256, 512, 512 }) |x, bytes, threads| {
++        try t.expectEqual(bytes, x.smem());
++        try t.expectEqual(threads, x.threads());
++    }
++    try t.expectEqual(Tile.r128c256, tile(2048, 1280, 16384)); // wq_b
++    try t.expectEqual(Tile.r256c128, tile(2048, 4096, 1024)); // wo_a
++    try t.expectEqual(Tile.r256c128, tile(256, 4096, 5120)); // wo_b
++    try t.expectEqual(Tile.r128c128, tile(255, 5120, 1152)); // w1
++    try t.expectEqual(@as(usize, 9), group(.r256c128, 4096, 5120));
++    try t.expectEqual(@as(usize, 4), group(.r256c128, 1024, 5120));
++    const ok: Args = .{ .x8 = 256, .xsc = 256, .w8 = 256, .cs = 256, .out = 256, .o_stride = 1024, .m = 300, .k = 4096, .n = 1024, .group = 2, .out_type = 1 };
++    try check(ok);
++    inline for (.{ .{ "m", 0 }, .{ "k", 4160 }, .{ "n", 1000 }, .{ "o_stride", 896 }, .{ "group", 0 }, .{ "out_type", 3 }, .{ "out", 264 }, .{ "w8", 0 } }) |bad| {
++        var a = ok;
++        @field(a, bad[0]) = bad[1];
++        try t.expectError(error.Shape, check(a));
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index ce7e67205c..c01a643083 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -211,6 +211,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     }
+     if (is(ext, "tf_dsv41_router_gemv_v2") and is(func, "route")) return route(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_pfdense_v1")) return pfdenseExt(k.others(s), k.linears(s), func, args, kwargs);
++    if (is(ext, "tf_dsv41_pfplain_v1")) return @import("kernels_pfplain.zig").ext(k.others(s), func, args, kwargs, @This());
+     if (is(ext, "tf_dsv41_l2pace_v1") and is(func, "paced")) return paced(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_l2pf_v1") and is(func, "segments")) return segments(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_glue_v1") and is(func, "engram_fuse_dec")) return engramFuseDec(k.others(s), args, kwargs);
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index a2496b381e..d97d0ae02c 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -244,3 +244,116 @@ test "DeepSeek bounds: gate/up's forms take the emitted arguments; the fill form
+     }
+     try t.expectEqual(@as(usize, 3), Fake.n);
+ }
++
++test "DeepSeek bounds: TF_DSV41_PF_DENSE_PLAIN's launches, two products of the same rows and the making of a copy" {
++    const abi = cuda.abi;
++    const Arg = dk.replay.Arg;
++    const pfplain = dk.pfplain;
++    const Seen = struct { f: usize, grid: [3]c_uint, threads: c_uint, shared: c_uint, bytes: [72]u8 };
++    const Fake = struct {
++        // each kernel's argument sizes, by its handle: the decode, quant, rot, scale, pack, then the three tiles
++        const sizes = [_][]const usize{ &.{ 8, 8, 8, 8, 4 }, &.{ 8, 4, 8, 8, 4, 4 }, &.{ 8, 8, 8, 8, 4 }, &.{ 8, 8, 4, 4 }, &.{ 8, 8, 8, 4, 4 }, &.{72}, &.{72}, &.{72} };
++        var seen: [4]Seen = undefined;
++        var n: usize = 0;
++        fn launch(f: abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, _: c_uint, _: c_uint, shared: c_uint, _: abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
++            const h = @intFromPtr(f.?);
++            var x: Seen = .{ .f = h, .grid = .{ gx, gy, gz }, .threads = bx, .shared = shared, .bytes = @splat(0) };
++            var at: usize = 0;
++            for (sizes[h - 1], 0..) |size, i| {
++                const p: [*]const u8 = @ptrCast(args.?[i].?);
++                @memcpy(x.bytes[at..][0..size], p[0..size]);
++                at += size;
++            }
++            seen[n] = x;
++            n += 1;
++            return abi.success;
++        }
++        fn u(i: usize, at: usize) u64 {
++            return std.mem.readInt(u64, seen[i].bytes[at..][0..8], .little);
++        }
++        fn w(i: usize, at: usize) u32 {
++            return std.mem.readInt(u32, seen[i].bytes[at..][0..4], .little);
++        }
++    };
++    var driver: cuda.Driver = undefined;
++    driver.func_name = null;
++    driver.api.cuLaunchKernel = Fake.launch;
++    const ctx: abi.Context = @ptrFromInt(0x70b2);
++    const was = cuda.launch.currentContext();
++    try cuda.launch.retainSharedOptin(ctx, 101_376);
++    cuda.launch.setCurrentContext(ctx);
++    defer {
++        cuda.launch.setCurrentContext(was);
++        _ = cuda.launch.releaseSharedOptin(ctx);
++    }
++    const fun = struct {
++        fn fun(d: *const cuda.Driver, h: usize) cuda.Function {
++            return .{ .d = d, .handle = @ptrFromInt(h) };
++        }
++    }.fun;
++    var scratch: dk.replay.Scratch = .{ .ptr = 0, .len = 0 };
++    var sc: dk.ops.PfdFp8Scratch = .{};
++    sc.slots[0] = .{ .used = true, .handle = null, .buf = .{ .d = &driver, .ptr = 0x100000, .len = 1 << 30, .borrowed = true }, .cap = 1 << 30 };
++    var k: dk.Kernels = undefined;
++    k.plain_blas = null;
++    k.pfd_fp8_scratch = &sc;
++    k.ops.pfd_dequant = @splat(@splat(null));
++    k.ops.pfd_dequant[1][0] = fun(&driver, 1); // 5 bits, as the weights are stored
++    k.ops.pf_plain = .{ .mod = undefined, .quant = fun(&driver, 2), .rot = fun(&driver, 3), .scale = fun(&driver, 4), .pack = fun(&driver, 5), .tiles = .{ fun(&driver, 6), fun(&driver, 7), fun(&driver, 8) } };
++    const s: cuda.Stream = .{ .d = &driver, .handle = null };
++    const m: i64 = 1000;
++    const row = [_]i64{ 5120, 1 };
++    const at = struct {
++        fn at(ptr: u64, dtype: anytype, shape: []const i64, stride: []const i64) Arg {
++            return .{ .tensor = .{ .ptr = ptr, .dtype = dtype, .shape = shape, .stride = stride } };
++        }
++    }.at;
++    // wq_a and wkv of the same 1,000 rows
++    var args = [_]Arg{
++        at(0x1000, .bf16, &.{ m, 5120 }, &row),
++        at(0x2000, .u8, &.{ 10, 320, 2048 }, &.{ 655360, 2048, 1 }),
++        at(0x3000, .f32, &.{1280}, &.{1}),
++        at(0x4000, .bf16, &.{ m, 1280 }, &.{ 1280, 1 }),
++        at(0x5000, .u8, &.{ 4, 320, 2048 }, &.{ 655360, 2048, 1 }),
++        at(0x6000, .f32, &.{512}, &.{1}),
++        at(0x7000, .f32, &.{ m, 512 }, &.{ 4096, 1 }),
++    };
++    Fake.n = 0;
++    try t.expect(try dk.replay.call(&k, s, "tf_dsv41_pfplain_v1", "pair", &args, &.{}, &scratch));
++    try t.expectEqual(@as(usize, 3), Fake.n);
++    const scales: u64 = 0x100000 + 5_120_000; // behind the rows, which end on a multiple of 256
++    // the rows once: x, its type (1 bf16), where to, the scales, M, K; a block a row
++    try t.expectEqualDeep(Seen{ .f = 2, .grid = .{ 1000, 1, 1 }, .threads = 256, .shared = 0, .bytes = Fake.seen[0].bytes }, Fake.seen[0]);
++    try t.expect(Fake.u(0, 0) == 0x1000 and Fake.w(0, 8) == 1 and Fake.u(0, 12) == 0x100000 and Fake.u(0, 20) == scales and Fake.w(0, 28) == 1000 and Fake.w(0, 32) == 5120);
++    // four blocks of 256 rows by ten, then by four, of 128 columns; bf16 with rows 1,280 apart, fp32 with rows 4,096 apart
++    for ([_]usize{ 1, 2 }, [_]c_uint{ 40, 16 }, [_][3]u64{ .{ 0x2000, 0x3000, 0x4000 }, .{ 0x5000, 0x6000, 0x7000 } }, [_]u64{ 1280, 4096 }, [_]u32{ 1280, 512 }, [_]u32{ 1, 2 }) |i, blocks, p, stride, n, form| {
++        try t.expectEqualDeep(Seen{ .f = 7, .grid = .{ blocks, 1, 1 }, .threads = 512, .shared = 73728, .bytes = Fake.seen[i].bytes }, Fake.seen[i]);
++        try t.expect(Fake.u(i, 0) == 0x100000 and Fake.u(i, 8) == scales);
++        for (p, 2..) |want, j| try t.expectEqual(want, Fake.u(i, 8 * j));
++        try t.expectEqual(stride, Fake.u(i, 40));
++        // M, K, N, row blocks a band (all four fit), the output's type
++        for ([_]u32{ 1000, 5120, n, 4, form }, 12..) |want, j| try t.expectEqual(want, Fake.w(i, 4 * j));
++    }
++    // rows with gaps, a copy of another size, an output off the 16-byte grid: refused, and nothing is launched
++    Fake.n = 0;
++    const good = args;
++    args[0] = at(0x1000, .bf16, &.{ m, 5120 }, &.{ 5248, 1 });
++    try t.expectError(error.WrongArgument, dk.replay.call(&k, s, "tf_dsv41_pfplain_v1", "gemm", args[0..4], &.{}, &scratch));
++    args = good;
++    args[4] = good[1];
++    try t.expectError(error.WrongArgument, dk.replay.call(&k, s, "tf_dsv41_pfplain_v1", "pair", &args, &.{}, &scratch));
++    args = good;
++    args[6] = at(0x7008, .f32, &.{ m, 512 }, &.{ 4096, 1 });
++    try t.expectError(error.Shape, dk.replay.call(&k, s, "tf_dsv41_pfplain_v1", "pair", &args, &.{}, &scratch));
++    try t.expectEqual(@as(usize, 0), Fake.n);
++    // a copy of wo_b: decoded, rotated, a scale a column, packed
++    try pfplain.make(k.others(s), .{ .trellis = 0x1000, .suh = 0x2000, .svh = 0x3000, .k = 4096, .n = 5120, .k2 = 10, .wq = 0x4000, .w = 0x5000, .w8 = 0x6000, .cs = 0x7000 });
++    try t.expectEqual(@as(usize, 4), Fake.n);
++    for ([_]usize{ 1, 3, 4, 5 }, [_][3]c_uint{ .{ 128, 40, 1 }, .{ 32, 40, 1 }, .{ 40, 1, 1 }, .{ 256, 40, 1 } }, [_]c_uint{ 128, 256, 256, 256 }, [_]c_uint{ 0, 65536, 0, 0 }, 0..) |f, grid, threads, shared, i|
++        try t.expectEqualDeep(Seen{ .f = f, .grid = grid, .threads = threads, .shared = shared, .bytes = Fake.seen[i].bytes }, Fake.seen[i]);
++    // words between k tiles (320 column tiles of 40 words) and between blocks of 128 columns
++    try t.expect(Fake.u(0, 0) == 0x1000 and Fake.u(0, 8) == 12800 and Fake.u(0, 16) == 320 and Fake.u(0, 24) == 0x4000 and Fake.w(0, 32) == 5120);
++    try t.expect(Fake.u(1, 0) == 0x4000 and Fake.u(1, 8) == 0x2000 and Fake.u(1, 16) == 0x3000 and Fake.u(1, 24) == 0x5000 and Fake.w(1, 32) == 5120);
++    try t.expect(Fake.u(2, 0) == 0x5000 and Fake.u(2, 8) == 0x7000 and Fake.w(2, 16) == 4096 and Fake.w(2, 20) == 5120);
++    try t.expect(Fake.u(3, 0) == 0x5000 and Fake.u(3, 8) == 0x7000 and Fake.u(3, 16) == 0x6000 and Fake.w(3, 24) == 4096 and Fake.w(3, 28) == 5120);
++}
+diff --git a/zig/src/families/deepseek_v41/pfgroup_test.zig b/zig/src/families/deepseek_v41/pfgroup_test.zig
+index a16cd50cbd..4461da2689 100644
+--- a/zig/src/families/deepseek_v41/pfgroup_test.zig
++++ b/zig/src/families/deepseek_v41/pfgroup_test.zig
+@@ -54,6 +54,9 @@ const effects = [_]Effect{
+     .{ .name = "tf_dsv41_dense3_v1.unpack", .w = &.{1} },
+     .{ .name = "_gemm", .w = &.{5} },
+     .{ .name = "tf_dsv41_pfdense_v1.gemm", .w = &.{6} },
++    // TF_DSV41_PF_DENSE_PLAIN: one or two products of the same rows on copies of the weights
++    .{ .name = "tf_dsv41_pfplain_v1.gemm", .w = &.{3} },
++    .{ .name = "tf_dsv41_pfplain_v1.pair", .w = &.{ 3, 6 } },
+     .{ .name = "_rms2", .w = &.{ 3, 10 } },
+     .{ .name = "_rope", .w = &.{3} },
+     // the ring's rows outside [start - W + 1, end) are read by nobody: the window before the rows comes in here, the rows by _kv_store
+@@ -505,7 +508,8 @@ fn sameAsSingly(o: block.Options, cse: Case, writers: bool, fp8: bool, how: ?Spo
+     defer arena.deinit();
+     const a = arena.allocator();
+     const cfg: Config = .{};
+-    const w = try widths(a);
++    var w = try widths(a);
++    if (o.pfd_plain != .off) try fiveBits(&w);
+     var one: Machine = .{ .a = a, .rank = o.rank };
+     var all: Machine = .{ .a = a, .rank = o.rank };
+     const parts = try placed(a, cse.rows, cse.start, 0);
+@@ -587,6 +591,58 @@ test "TF_DSV41_PF_GROUP: programs with one thing wrong are told from the segment
+     }
+ }
+ 
++/// The served pack's projections: 5 bits each but the index's own.
++fn fiveBits(w: *block.Widths) !void {
++    var changed: usize = 0;
++    var it = w.dense.iterator();
++    while (it.next()) |d| if (std.mem.indexOf(u8, d.key_ptr.*, ".attn.w") != null or std.mem.indexOf(u8, d.key_ptr.*, ".shared.") != null) {
++        d.value_ptr.* = 10;
++        changed += 1;
++    };
++    try testing.expect(changed > 0);
++}
++
++test "TF_DSV41_PF_DENSE_PLAIN inside a group leaves every byte its segments leave, alone, split and beside a chat that writes" {
++    for (cases) |cse| for ([_]@import("pfplain.zig").Setting{ .large, .all }) |setting| for ([_]block.Options{ served, beside, halves(served, 0, true, true), halves(beside, 1, true, true) }) |base| {
++        var o = base;
++        o.pfd_plain = setting;
++        try testing.expect(try sameAsSingly(o, cse, true, true, null));
++    };
++}
++
++test "TF_DSV41_PF_DENSE_PLAIN inside a group: every member's rows go through the copies, and one left out is told" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    var w = try widths(a);
++    try fiveBits(&w);
++    var o = served;
++    o.pfd_plain = .all;
++    const cse: Case = .{ .rows = &.{ 2048, 2048, 300 }, .start = 8192 };
++    const parts = try placed(a, cse.rows, cse.start, 0);
++    var one: Machine = .{ .a = a };
++    try runSingly(&one, &cfg, &w, o, parts, false);
++    const cs = try group.emitGroup(a, &cfg, &w, o, true, &enc, cse.rows, cse.start);
++    // the encoder's 20 layers: wq_b, wo_a x 4, wo_b, w2 one by one; wq_a + wkv and w1 + w3 in pairs
++    for ([_][]const u8{ "tf_dsv41_pfplain_v1.gemm", "tf_dsv41_pfplain_v1.pair" }, [_]usize{ 7 * 20, 2 * 20 }) |name, each| {
++        var of: [3]usize = @splat(0);
++        for (cs) |c| of[c.member] += @intFromBool(std.mem.eql(u8, c.name, name));
++        try testing.expectEqual([3]usize{ each, each, each }, of);
++        var kept: std.ArrayList(calls.Call) = .empty;
++        var out: usize = 0;
++        for (cs) |c| if (out == 0 and c.member == 1 and std.mem.eql(u8, c.name, name)) {
++            out += 1;
++        } else try kept.append(a, c);
++        try testing.expectEqual(@as(usize, 1), out);
++        for ([_][]const calls.Call{ cs, kept.items }, [_]bool{ true, false }) |program, right| {
++            var all: Machine = .{ .a = a };
++            try runGroup(&all, program, parts, false);
++            try testing.expectEqual(right, sameReads(one.log.items, all.log.items, parts.len, right));
++        }
++    }
++}
++
+ test "TF_DSV41_PF_GROUP: a member with another's scales is told (8-bit inputs)" {
+     var arena = std.heap.ArenaAllocator.init(testing.allocator);
+     defer arena.deinit();
+diff --git a/zig/src/families/deepseek_v41/pfplain.zig b/zig/src/families/deepseek_v41/pfplain.zig
+new file mode 100644
+index 0000000000..8643d5ad58
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/pfplain.zig
+@@ -0,0 +1,52 @@
++//! TF_DSV41_PF_DENSE_PLAIN: which weights have a plain 8-bit copy. The loader (pfplain_load.zig) and the emitter (block_prefill.zig) both
++//! ask here, so a prompt never names a copy that was not made.
++
++const std = @import("std");
++const dk = @import("dsv41_kernels");
++const Config = @import("config.zig").Config;
++
++pub const Setting = dk.pfplain.Setting;
++
++/// One product of a layer.
++pub const Product = struct { name: []const u8, large: bool };
++
++/// Without the index's own query (6 bits, two layers) and the projections the pack keeps as floats.
++pub const products = [_]Product{
++    .{ .name = "attn.wq_b", .large = true },
++    .{ .name = "attn.wo_a", .large = true }, // a matrix a group: ".0" and on
++    .{ .name = "attn.wo_b", .large = true },
++    .{ .name = "attn.wq_a", .large = false },
++    .{ .name = "attn.wkv", .large = false },
++    .{ .name = "moe.shared.0.w1", .large = false },
++    .{ .name = "moe.shared.0.w2", .large = false },
++    .{ .name = "moe.shared.0.w3", .large = false },
++};
++
++/// Whether weight `w` ("L<layer>.<product>") at `k2` half bits has a copy: a prompt's lower layers, whose rows are all read; the upper
++/// ones read the last rows alone.
++pub fn held(setting: Setting, cfg: *const Config, w: []const u8, k2: u32) bool {
++    if (setting == .off or (k2 != 10 and k2 != 12) or w.len < 2 or w[0] != 'L') return false;
++    const dot = std.mem.indexOfScalar(u8, w, '.') orelse return false;
++    const layer = std.fmt.parseInt(u32, w[1..dot], 10) catch return false;
++    if (layer >= (@import("ced.zig").decoderStart(cfg) catch return false)) return false;
++    var rest = w[dot + 1 ..];
++    if (std.mem.startsWith(u8, rest, "attn.wo_a.")) rest = "attn.wo_a";
++    for (products) |p| if (std.mem.eql(u8, rest, p.name)) return p.large or setting == .all;
++    return false;
++}
++
++test "pfplain.held: the lower layers' products by setting, widths of 5 and 6 bits" {
++    const t = std.testing;
++    const cfg: Config = .{};
++    const d = try @import("ced.zig").decoderStart(&cfg);
++    try t.expectEqual(@as(u32, 20), d);
++    for ([_][]const u8{ "L0.attn.wq_b", "L19.attn.wo_a.0", "L7.attn.wo_a.3", "L3.attn.wo_b" }) |w| {
++        try t.expect(!held(.off, &cfg, w, 10));
++        try t.expect(held(.large, &cfg, w, 10) and held(.all, &cfg, w, 10) and held(.all, &cfg, w, 12));
++        try t.expect(!held(.all, &cfg, w, 8) and !held(.all, &cfg, w, 16) and !held(.all, &cfg, w, 0));
++    }
++    for ([_][]const u8{ "L0.attn.wq_a", "L19.attn.wkv", "L4.moe.shared.0.w1", "L4.moe.shared.0.w2", "L4.moe.shared.0.w3" }) |w|
++        try t.expect(!held(.large, &cfg, w, 10) and held(.all, &cfg, w, 10));
++    for ([_][]const u8{ "L20.attn.wq_b", "L39.attn.wo_b", "L2.attn.ix_wq_b", "L2.attn.comp_wkv", "L1.engram.wkv", "dspark.0.attn.wq_b", "Lx.attn.wq_b", "L3" }) |w|
++        try t.expect(!held(.all, &cfg, w, 10));
++}
+diff --git a/zig/src/families/deepseek_v41/pfplain_load.zig b/zig/src/families/deepseek_v41/pfplain_load.zig
+new file mode 100644
+index 0000000000..b2ca79903f
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/pfplain_load.zig
+@@ -0,0 +1,136 @@
++//! TF_DSV41_PF_DENSE_PLAIN's copies (pfplain.zig), made on the card from the 5-bit weights once those are up; the weights own their
++//! memory. Nothing is written to a drive. It runs before the dense forms are laid over their trellis and before the KV pool is sized.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const pfplain = @import("pfplain.zig");
++const Config = @import("config.zig").Config;
++const load = @import("cuda_weights.zig");
++
++const log = std.log.scoped(.dsv41);
++
++/// A weight to copy and where the copy lies in the one buffer.
++pub const Item = struct {
++    name: []const u8,
++    k: usize,
++    n: usize,
++    k2: u32,
++    at: usize,
++
++    /// The 8-bit values, then a scale a column.
++    pub fn scales(x: Item) usize {
++        return x.at + x.k * x.n;
++    }
++};
++
++pub const Plan = struct { items: []const Item, bytes: usize, largest: usize };
++
++/// Every weight `pfplain.held` names, layer by layer. A layer without one of its products, or with one of another width, is an error,
++/// said in `why`.
++pub fn plan(a: std.mem.Allocator, setting: pfplain.Setting, cfg: *const Config, weights: *const load.Weights, why: *[]const u8) !Plan {
++    var items: std.ArrayList(Item) = .empty;
++    var out: Plan = .{ .items = &.{}, .bytes = 0, .largest = 0 };
++    for (0..try @import("ced.zig").decoderStart(cfg)) |L| for (pfplain.products) |p| {
++        if (!p.large and setting != .all) continue;
++        const parts = std.mem.eql(u8, p.name, "attn.wo_a");
++        var g: usize = 0;
++        while (true) : (g += 1) {
++            const name = if (parts) try std.fmt.allocPrint(a, "L{d}.{s}.{d}", .{ L, p.name, g }) else try std.fmt.allocPrint(a, "L{d}.{s}", .{ L, p.name });
++            const t = weights.get(try std.fmt.allocPrint(a, "{s}.trellis", .{name})) orelse {
++                if (parts and g > 0) break;
++                why.* = try std.fmt.allocPrint(a, "{s} has no EXL3 weight to copy", .{name});
++                return error.PfDensePlainNoWeight;
++            };
++            const x: Item = .{ .name = name, .k = t.shape[0] * 16, .n = t.shape[1] * 16, .k2 = @intCast(t.shape[2] / 8), .at = out.bytes };
++            if (t.rank != 3 or x.k % 128 != 0 or x.n % 128 != 0 or t.len != x.k * x.n / 16 * x.k2 or !pfplain.held(setting, cfg, name, x.k2)) {
++                why.* = try std.fmt.allocPrint(a, "{s} is {d} x {d} at {d} half bits, which the copies do not take", .{ name, x.k, x.n, x.k2 });
++                return error.PfDensePlainWeight;
++            }
++            try items.append(a, x);
++            out.bytes = std.mem.alignForward(usize, x.scales() + x.n * @sizeOf(f32), 256);
++            out.largest = @max(out.largest, x.k * x.n);
++            if (!parts) break;
++        }
++    };
++    out.items = items.items;
++    return out;
++}
++
++pub fn install(d: *const cuda.Driver, k: *const dk.Kernels, weights: *load.Weights, cfg: *const Config, setting: pfplain.Setting, gpa: std.mem.Allocator, rank: u32) !void {
++    if (setting == .off) return;
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var why: []const u8 = "no reason";
++    const p = plan(a, setting, cfg, weights, &why) catch |e| {
++        log.err("TF_DSV41_PF_DENSE_PLAIN: {s}", .{why});
++        return e;
++    };
++    try weights.bufs.ensureUnusedCapacity(weights.gpa, 1);
++    try weights.map.ensureUnusedCapacity(weights.gpa, @intCast(2 * p.items.len));
++    const buf = try cuda.DeviceBuffer.alloc(d, p.bytes);
++    weights.bufs.appendAssumeCapacity(buf);
++    weights.bytes += buf.len;
++    {
++        // the decoded matrix (fp16) and the rotated one (fp32), one product at a time; back before the KV pool is sized
++        var tmp = try cuda.DeviceBuffer.allocVia(d, p.largest * 6, null);
++        defer tmp.free();
++        const o = k.others(.borrowed(d, null));
++        for (p.items) |x| {
++            var key: [96]u8 = undefined;
++            const suh = weights.get(try std.fmt.bufPrint(&key, "{s}.suh", .{x.name})) orelse return error.PfDensePlainNoWeight;
++            const svh = weights.get(try std.fmt.bufPrint(&key, "{s}.svh", .{x.name})) orelse return error.PfDensePlainNoWeight;
++            if (suh.kind != .f16 or svh.kind != .f16 or suh.len != 2 * x.k or svh.len != 2 * x.n) return error.PfDensePlainWeight;
++            const trellis = weights.get(try std.fmt.bufPrint(&key, "{s}.trellis", .{x.name})).?;
++            try dk.pfplain.make(o, .{ .trellis = trellis.ptr, .suh = suh.ptr, .svh = svh.ptr, .k = x.k, .n = x.n, .k2 = x.k2, .wq = tmp.ptr, .w = tmp.ptr + p.largest * 2, .w8 = buf.ptr + x.at, .cs = buf.ptr + x.scales() });
++        }
++        try d.synchronize();
++    }
++    for (p.items) |x| {
++        const w8 = try std.fmt.allocPrint(weights.gpa, "{s}.p8", .{x.name});
++        weights.map.putAssumeCapacityNoClobber(w8, .{ .ptr = buf.ptr + x.at, .len = x.k * x.n, .kind = .u8, .sha256 = @splat(0), .shape = .{ x.n / 128, x.k / 16, 2048, 1 }, .rank = 3 });
++        const cs = try std.fmt.allocPrint(weights.gpa, "{s}.p8cs", .{x.name});
++        weights.map.putAssumeCapacityNoClobber(cs, .{ .ptr = buf.ptr + x.scales(), .len = x.n * @sizeOf(f32), .kind = .f32, .sha256 = @splat(0), .shape = .{ x.n, 1, 1, 1 }, .rank = 1 });
++    }
++    // every rank says it: a run counts only if both have their copies
++    log.info("dense copies: rank {d}: {d} matrices also in plain 8 bits for reading, +{d} MiB, made at this start (TF_DSV41_PF_DENSE_PLAIN={d}; replies change)", .{ rank, p.items.len, p.bytes >> 20, @backingInt(setting) });
++}
++
++test "pfplain_load.plan: the served pack's copies, 1.09 and 1.60 GiB a Spark; a missing weight or another width stops the start" {
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    var w: load.Weights = .{ .gpa = a };
++    // rank 0's shapes of the served pack: the width of each product, 5 bits
++    const shapes = [_]struct { []const u8, usize, usize }{
++        .{ "attn.wq_a", 5120, 1280 },       .{ "attn.wkv", 5120, 512 },     .{ "attn.wq_b", 1280, 16384 }, .{ "attn.wo_a.0", 4096, 1024 },     .{ "attn.wo_a.1", 4096, 1024 },
++        .{ "attn.wo_a.2", 4096, 1024 },     .{ "attn.wo_a.3", 4096, 1024 }, .{ "attn.wo_b", 4096, 5120 },  .{ "moe.shared.0.w1", 5120, 1152 }, .{ "moe.shared.0.w3", 5120, 1152 },
++        .{ "moe.shared.0.w2", 1152, 5120 },
++    };
++    for (0..cfg.layers) |L| for (shapes) |s|
++        try w.map.put(a, try std.fmt.allocPrint(a, "L{d}.{s}.trellis", .{ L, s[0] }), .{ .ptr = 256, .len = s[1] * s[2] / 16 * 10, .kind = .i16, .sha256 = @splat(0), .shape = .{ s[1] / 16, s[2] / 16, 80, 1 }, .rank = 3 });
++    var why: []const u8 = "";
++    const large = try plan(a, .large, &cfg, &w, &why);
++    const all = try plan(a, .all, &cfg, &w, &why);
++    try t.expectEqual(@as(usize, 20 * 6), large.items.len);
++    try t.expectEqual(@as(usize, 20 * 11), all.items.len);
++    // 58,720,256 and 85,590,016 values a layer, 4 bytes a column: 25,600 and 34,816 columns, each a multiple of 256 bytes
++    try t.expectEqual(@as(usize, 20 * (58_720_256 + 4 * 25_600)), large.bytes);
++    try t.expectEqual(@as(usize, 20 * (85_590_016 + 4 * 34_816)), all.bytes);
++    try t.expectEqual(@as(usize, 1280 * 16384), all.largest);
++    // no two copies share a byte
++    var end: usize = 0;
++    for (all.items) |x| {
++        try t.expect(x.at >= end and x.at % 256 == 0);
++        end = x.scales() + 4 * x.n;
++    }
++    w.map.getPtr("L4.attn.wo_b.trellis").?.shape[2] = 64;
++    try t.expectError(error.PfDensePlainWeight, plan(a, .large, &cfg, &w, &why));
++    try t.expectEqualStrings("L4.attn.wo_b is 4096 x 5120 at 8 half bits, which the copies do not take", why);
++    _ = w.map.remove("L4.attn.wo_b.trellis");
++    try t.expectError(error.PfDensePlainNoWeight, plan(a, .large, &cfg, &w, &why));
++    try t.expectEqualStrings("L4.attn.wo_b has no EXL3 weight to copy", why);
++}
+diff --git a/zig/src/families/deepseek_v41/rank_shared.zig b/zig/src/families/deepseek_v41/rank_shared.zig
+index ee8030b0e3..491226898e 100644
+--- a/zig/src/families/deepseek_v41/rank_shared.zig
++++ b/zig/src/families/deepseek_v41/rank_shared.zig
+@@ -38,6 +38,7 @@ pub const names = [_]Name{
+     .{ .name = "TF_DSV41_PF_MOE_BF16_Y" },
+     .{ .name = "TF_DSV41_PF_ROUTER_TC" },
+     .{ .name = "TF_DSV41_PF_DENSE_FP8" },
++    .{ .name = "TF_DSV41_PF_DENSE_PLAIN" },
+ };
+ 
+ /// The set ones as "NAME=value ", in this file's order; empty when all are unset or 0 (the digest as without them).
+@@ -84,6 +85,7 @@ const wanted = [_]struct { [:0]const u8, []const u8 }{
+     .{ "TF_DSV41_PF_MOE_BF16_Y", "1" },
+     .{ "TF_DSV41_PF_ROUTER_TC", "1" },
+     .{ "TF_DSV41_PF_DENSE_FP8", "1" },
++    .{ "TF_DSV41_PF_DENSE_PLAIN", "2" },
+     .{ "TF_DSV41_GM_FP8_AHEAD", "1" },
+     .{ "TF_DSV41_GM_FP8_WIDE", "4096" },
+ };
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index dda0e533f0..1a6c5c2d4b 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -74,6 +74,11 @@ pub fn attnRms2Cuda(get: Get) !bool {
+     return dk.attn_rms2.knob(get(dk.attn_rms2.name));
+ }
+ 
++/// TF_DSV41_PF_DENSE_PLAIN (0 / 1 / 2, default 0): a prompt's dense products on plain 8-bit copies of the weights (pfplain.zig).
++pub fn pfDensePlain(get: Get) !dk.pfplain.Setting {
++    return dk.pfplain.knob(get(dk.pfplain.name));
++}
++
+ /// TF_DSV41_PF_OVERLAP (unset / 0 / 1: off): a prefill segment's two exchanges a layer in this many row pieces (2-8).
+ pub fn pfOverlap(get: Get) !i64 {
+     const v = try @import("sys").environment.value(i64, "TF_DSV41_PF_OVERLAP", get("TF_DSV41_PF_OVERLAP"), 0);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 9df4f5061d..dafc7ecc42 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -86,6 +86,11 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.l2pf_f2 = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_F2", false);
+     f.opts.l2pf_engram_late = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_ENGRAM_LATE", true);
+     f.opts.pfd = try pfDense(a, io, &env);
++    f.opts.pfd_plain = try pk.pfDensePlain(&env);
++    if (f.opts.pfd_plain != .off and f.opts.pfd == null) {
++        std.log.scoped(.dsv41).err("TF_DSV41_PF_DENSE_PLAIN needs TF_DSV41_PF_DENSE=fused", .{});
++        return error.BadKnob;
++    }
+     // TF_DSV41_PF_4K: the forward's own options keep 2,048-row segments; 4,096-row ones use the prefill workspace
+     const big = try pf4k(&env);
+     if (try prefillRows(&env)) |r| if (!big) {
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_test.zig b/zig/src/families/deepseek_v41/serve_knobs_test.zig
+index 4881849020..695d4fa96f 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_test.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_test.zig
+@@ -7,6 +7,7 @@ const bp = @import("block_prefill.zig");
+ const check = @import("calls_check.zig");
+ const pk = @import("serve_knobs.zig");
+ const knob_types = @import("knob_types.zig");
++const pfplain = @import("pfplain.zig");
+ const Config = @import("config.zig").Config;
+ 
+ // CED replay's programs on the same emitter (TF_DSV41_PREFILL=replay)
+@@ -19,6 +20,7 @@ test {
+     _ = @import("pfovl_test.zig");
+     _ = @import("pftbo_test.zig");
+     _ = @import("streamrb_test.zig");
++    _ = @import("pfplain.zig");
+ }
+ 
+ const Fake = struct {
+@@ -224,6 +226,68 @@ test "TF_DSV41_PF_DENSE=fused on the prefill emitter: one fused GEMM a projectio
+     }
+ }
+ 
++test "TF_DSV41_PF_DENSE_PLAIN on the prefill emitter: the copies take exactly the products they are of, every other call as before" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const aa = arena.allocator();
++    const cfg: Config = .{};
++    var w = try widths(aa);
++    try fiveBits(&w);
++    const pfd: knob_types.PfDense = .{};
++    // 1 and 2 have an index query of their own, 20 on are the upper layers
++    const layers = [_]u32{ 1, 2, 3, 19, 20, 21 };
++    // products that leave a layer's list: wq_b, four wo_a, wo_b; and wq_a, wkv, w1, w2, w3
++    for ([_]pfplain.Setting{ .off, .large, .all }, [_]usize{ 0, 6, 11 }) |setting, a_layer| for ([_]i64{ 2048, 300, 128, 127, 12 }) |n| {
++        const off = try bp.emitPrefill(aa, &cfg, &w, .{ .pfd = &pfd }, &layers, n, 0, true);
++        const on = try bp.emitPrefill(aa, &cfg, &w, .{ .pfd = &pfd, .pfd_plain = setting }, &layers, n, 0, true);
++        var i: usize = 0;
++        var copies: usize = 0;
++        for (on) |c| {
++            const pair = std.mem.eql(u8, c.name, "tf_dsv41_pfplain_v1.pair");
++            if (!pair and !std.mem.eql(u8, c.name, "tf_dsv41_pfplain_v1.gemm")) {
++                try testing.expectEqualDeep(off[i], c);
++                i += 1;
++                continue;
++            }
++            for (0..if (pair) 2 else 1) |j| {
++                const g = off[i];
++                i += 1;
++                copies += 1;
++                try testing.expectEqualStrings("tf_dsv41_pfdense_v1.gemm", g.name);
++                try testing.expectEqualDeep(g.args[11].arg, c.args[0].arg); // the rows, not rotated
++                try testing.expectEqualDeep(g.args[6].arg, c.args[3 + 3 * j].arg); // where they go
++                // the copy is of the matrix whose rotation (suh) the other call names
++                const suh = roleName(tensor(g.args[12].arg));
++                const name = suh[0 .. suh.len - ".suh".len];
++                const w8 = tensor(c.args[1 + 3 * j].arg);
++                const cs = tensor(c.args[2 + 3 * j].arg);
++                try testing.expectEqualStrings(try std.fmt.allocPrint(aa, "{s}.p8", .{name}), roleName(w8));
++                try testing.expectEqualStrings(try std.fmt.allocPrint(aa, "{s}.p8cs", .{name}), roleName(cs));
++                const k = tensor(g.args[11].arg).shape[1];
++                const cols = tensor(g.args[6].arg).shape[1];
++                try testing.expectEqualSlices(i64, &.{ @divExact(cols, 128), @divExact(k, 16), 2048 }, w8.shape);
++                try testing.expectEqualSlices(i64, &.{cols}, cs.shape);
++                try testing.expect(pfplain.held(setting, &cfg, name, 10));
++            }
++        }
++        try testing.expectEqual(off.len, i);
++        try testing.expectEqual(if (n >= 128) 4 * a_layer else 0, copies);
++    };
++    // without the fused path there is nothing to take the place of (the start refuses it)
++    for (try bp.emitPrefill(aa, &cfg, &w, .{ .pfd_plain = .all }, &layers, 2048, 0, true)) |c| try testing.expect(std.mem.indexOf(u8, c.name, "pfplain") == null);
++}
++
++/// The served pack's projections: 5 bits each but the index's own.
++fn fiveBits(w: *block.Widths) !void {
++    var changed: usize = 0;
++    var it = w.dense.iterator();
++    while (it.next()) |d| if (std.mem.indexOf(u8, d.key_ptr.*, ".attn.w") != null or std.mem.indexOf(u8, d.key_ptr.*, ".shared.") != null) {
++        d.value_ptr.* = 10;
++        changed += 1;
++    };
++    try testing.expect(changed > 0);
++}
++
+ test "the stream top-k's resident scratch for the boot check: none under the threshold, stream_topk.BUDGET at 1M" {
+     const cfg: Config = .{};
+     // 4,096 positions: no layer sees 4,096 compressed keys
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 9ac05f9808..df0ba1fe47 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -67,6 +67,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DSPARK_FORCE_W", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0 (auto) or forced DSpark width 1..5 for controlled ablations" },
+     .{ .name = "TF_DSV41_DSPARK_WIDE_UPTO", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .forms = "0 (width priced each round), 1 or 2: a round in which at most this many replies draft takes the whole DSpark block" },
+     .{ .name = "TF_DSV41_DSPARK_EMIT_J", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0 (J==W) or decoupled FULL Markov emission depth 1..W" },
++    .{ .name = "TF_DSV41_PF_DENSE_PLAIN", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .forms = "0, 1 or 2 (a prompt's dense products on plain 8-bit copies of the weights, made at the start: 1 the three largest of a layer, 2 all; needs TF_DSV41_PF_DENSE=fused and TF_DSV41_PF_DENSE_FP8 on; replies change)" },
+     .{ .name = "TF_DSV41_PF_DENSE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_MOE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_FP8_AHEAD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 needs TF_DSV41_PF_MOE_FP8=1: the 8-bit expert kernels ask for their weights ahead)" },

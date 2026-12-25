@@ -1,4 +1,4 @@
-From 62479c50b993194a2d5dddb9e93a9deafbf0f77c Mon Sep 17 00:00:00 2001
+From bf85b18f110cd495d2f6eb278c56a53356ae500f Mon Sep 17 00:00:00 2001
 From: Iliia Khaprov <i.khaprov@gmail.com>
 Date: Thu, 24 Dec 2026 01:59:03 +0100
 Subject: [PATCH] dsv41: 0137 a turn's end is saved before the next lookup
@@ -7,26 +7,25 @@ The rounds settle deferred releases in admitted(), after the pass has
 already looked up the store. With keep_reply the turn's end is saved
 there, so the next turn of the same chat never finds it and resumes at
 the prompt snapshot. Settle at the end of the round instead.
+
+(cherry picked from commit 62479c50b993194a2d5dddb9e93a9deafbf0f77c)
 ---
- zig/src/families/deepseek_v41/sched_host.zig | 5 ++++-
- 1 file changed, 4 insertions(+), 1 deletion(-)
+ zig/src/families/deepseek_v41/sched_host.zig | 2 ++
+ 1 file changed, 2 insertions(+)
 
 diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
-index 8cdd5d76d..d36870977 100644
+index c739091ce..60ac2e1e4 100644
 --- a/zig/src/families/deepseek_v41/sched_host.zig
 +++ b/zig/src/families/deepseek_v41/sched_host.zig
-@@ -207,7 +207,10 @@ pub const SchedHost = struct {
-     }
- 
-     fn after(ctx: *anyopaque, piece_s: f64, decode_s: f64) void {
--        self(ctx).p.after(piece_s, decode_s);
-+        const h = self(ctx);
-+        h.p.after(piece_s, decode_s);
+@@ -231,6 +231,8 @@ pub const SchedHost = struct {
+         h.p.after(piece_s, decode_s);
+         // rank 0's launches run ahead of its card by a part of a group; a failure is told again by the next piece
+         if (h.p.watchful()) h.gt.f.runner.stream.synchronize() catch |e| std.log.warn("round sync failed: {t}", .{e});
 +        // a turn's end is saved before the next pass looks up the store, or the next turn misses it (0136)
 +        if (h.gt.f.keep_reply) h.gt.settleReleases();
      }
  
-     /// Rank 0 waits for the piece's GPU work (all ranks run the leader's plan in the same order).
+     /// The lane host lends its writing rounds for a round's pieces, or takes them back.
 -- 
 2.53.0
 

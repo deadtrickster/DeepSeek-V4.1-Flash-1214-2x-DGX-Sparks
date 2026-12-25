@@ -1,0 +1,2348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:07:22 -0500
+Subject: [PATCH 232/247] dsv41 0232: TF_DSV41_LAYER_TURNS and
+ TF_DSV41_DEBT_BOUND, a long prompt's piece stops between two layers for the
+ replies being written
+
+The value is the milliseconds a slice may take. Rank 0 alone reads the clock and tells rank 1 the number of slices. The state is that of the same pieces read
+without a stop. DEBT_BOUND: a reply that starts is owed only the last piece's time (TensorFold 79e082b8ae, ajbmachon, Apache-2.0).
+---
+ docs/environment-names.md                     |   2 +
+ docs/environment.md                           |   2 +
+ zig/build/dsv41_draft.zig                     |   2 +
+ zig/src/core/lane_host_end.zig                |  62 +-
+ zig/src/core/lane_rounds.zig                  |  21 +-
+ zig/src/core/lane_turns.zig                   |  75 ++
+ zig/src/core/lanes/backend.zig                |   2 +
+ zig/src/families/deepseek_v41/cuda_model.zig  |   4 +-
+ zig/src/families/deepseek_v41/draft/iface.zig |   5 +
+ zig/src/families/deepseek_v41/draft/lanes.zig |   8 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../families/deepseek_v41/forward_follow.zig  |  23 +
+ .../families/deepseek_v41/forward_prefill.zig |  24 +-
+ .../deepseek_v41/forward_prefill_group.zig    |   5 +-
+ .../deepseek_v41/forward_prefill_k4.zig       |   2 +
+ zig/src/families/deepseek_v41/kv/sched.zig    |  36 +-
+ .../deepseek_v41/kv/sched_crash_test.zig      | 102 +++
+ .../deepseek_v41/pfgroup_forward_test.zig     |   5 +
+ .../families/deepseek_v41/pfgroup_test.zig    |  38 +-
+ .../families/deepseek_v41/phases_timed.zig    |   6 +-
+ zig/src/families/deepseek_v41/sched_host.zig  |  29 +-
+ zig/src/families/deepseek_v41/serve_knobs.zig |   5 +
+ .../deepseek_v41/serve_knobs_apply.zig        |  13 +
+ .../deepseek_v41/session_protocol.zig         |  17 +-
+ zig/src/families/deepseek_v41/state_test.zig  |   1 +
+ zig/src/families/deepseek_v41/target.zig      |  11 +-
+ zig/src/families/deepseek_v41/turns.zig       | 315 +++++++++
+ .../deepseek_v41/turns_roles_test.zig         | 166 +++++
+ .../deepseek_v41/turns_sched_test.zig         | 664 ++++++++++++++++++
+ .../platform/environment_deepseek_test.zig    |   2 +
+ zig/src/platform/environment_dsv41_rules.zig  |   2 +
+ 31 files changed, 1590 insertions(+), 61 deletions(-)
+ create mode 100644 zig/src/core/lane_turns.zig
+ create mode 100644 zig/src/families/deepseek_v41/turns.zig
+ create mode 100644 zig/src/families/deepseek_v41/turns_roles_test.zig
+ create mode 100644 zig/src/families/deepseek_v41/turns_sched_test.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 8213ba12f8..2ab2a0a185 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -380,6 +380,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_COPY_DRAFTER` | tool, test | other |
+ | `TF_DSV41_COPY_LOGISTIC` | tool, test | other |
+ | `TF_DSV41_CSA2_SGMM` | release, tool, test | other |
++| `TF_DSV41_DEBT_BOUND` | tool, test | other |
+ | `TF_DSV41_DECODE_TP_LANES` | tool | other |
+ | `TF_DSV41_DECODE_TP_PREFILL` | tool | other |
+ | `TF_DSV41_DECODE_TP_PROF_ROWS` | tool, test | other |
+@@ -491,6 +492,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_LANE_ALLOC` | tool, test | other |
+ | `TF_DSV41_LAYERS` | tool, test | other |
+ | `TF_DSV41_LAYER_HASH` | tool, test | writes-content |
++| `TF_DSV41_LAYER_TURNS` | tool, test | other |
+ | `TF_DSV41_LIN2` | release, tool, test | other |
+ | `TF_DSV41_LIN2_CLUSTER` | release, tool, test | other |
+ | `TF_DSV41_LIN2_PF` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index b0bc318204..df7bcafd2e 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -660,6 +660,8 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_4K` | 0 or 1 |
+ | `TF_DSV41_PF_4K_MEMORY_OK` | 0 or 1 |
+ | `TF_DSV41_PREFETCH_LATE` | 0 or 1 (default 0). 1: the Engram rows of a prompt's next piece are asked for behind the running piece's launches, not in front of them; asking holds the launching thread (a 2,048-token piece of new text: 0.05 to 0.15 s on a Spark's drive), and with a reply being written beside it the GPU stood idle that long. The same bits. Needs `TF_DSV41_PREFETCH_AHEAD=1` |
++| `TF_DSV41_LAYER_TURNS` | milliseconds, 0 to 5000 (default 0: off). A prompt piece read beside a writing stream is cut between its layers about every so many ms and the writing streams get whole rounds there, as many as `TF_DSV41_PREFILL_SHARE` owes them; the piece may then be a whole group (`TF_DSV41_PF_GROUP`) without a long pause. While a waiting prompt could end within one piece and another waits too, a round keeps `TF_DSV41_PREFILL_DECODE_ROWS` rows. While a new request waits for the piece to end, the writing streams get one round a slice and the rest later; with `TF_DSV41_BATCH_SHORT=2048` a short step then goes in at once. The same bits. Needs `TF_DSV41_PREFILL=replay` and `TF_DSV41_PREFILL_PIECES=1`; not with `TF_DSV41_PF_TBO`, `TF_DSV41_PF_OVERLAP_SITE`, `TF_DSV41_KV_SPLIT`, `TF_DSV41_PIECE_RUNS` or `TF_DSV41_PF_4K` with `TF_DSV41_PF_WS_SHARE`; on or off alike on every rank |
++| `TF_DSV41_DEBT_BOUND` | 0 or 1 (default 0). 1: a stream that starts to write is owed only the last prompt piece's time, not all that was read before it began, so a long prompt goes on at once (TensorFold 79e082b8ae) |
+ | `TF_DSV41_PF_OVERLAP_SITE` | 0 or 1 |
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+diff --git a/zig/build/dsv41_draft.zig b/zig/build/dsv41_draft.zig
+index 2e2ce5aec3..e8508e3158 100644
+--- a/zig/build/dsv41_draft.zig
++++ b/zig/build/dsv41_draft.zig
+@@ -24,6 +24,8 @@ pub fn steps(b: *std.Build) void {
+     b.step("test-draft-dsv41-host", "DeepSeek draft source and host capability metadata without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = source, .filters = &.{ "draft sources:", "host info:" } })).step);
+     const verdicts = @import("dsv41_cuda.zig").module(b, b.graph.host, "sched_verdict_test.zig", false);
+     b.step("test-dsv41-wait-reasons-host", "DeepSeek planner verdicts reach the load ledger as their wait reasons, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = verdicts })).step);
++    const turned = @import("dsv41_cuda.zig").moduleAt(b, b.graph.host, .ReleaseSafe, "turns_sched_test.zig", false);
++    b.step("test-dsv41-turns", "Prompt pieces cut between layers: the real lane host, planner and plan link, two ranks, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = turned, .filters = &.{"layer turns"} })).step);
+     inline for (.{ false, true }) |cross| {
+         const target = if (cross) b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu }) else b.graph.host;
+         const root = @import("dsv41_cuda.zig").moduleAt(b, target, if (cross) .Debug else .ReleaseSafe, "device_host_test.zig", cross);
+diff --git a/zig/src/core/lane_host_end.zig b/zig/src/core/lane_host_end.zig
+index f1e91bf468..72bc6d05e5 100644
+--- a/zig/src/core/lane_host_end.zig
++++ b/zig/src/core/lane_host_end.zig
+@@ -29,26 +29,56 @@ pub fn takeCancels(h: *LaneHost) void {
+             break;
+         };
+         h.unlock();
+-        if (found) |job| {
+-            if (job.fill_began and job.prefilled == null and !job.stream.finished) if (h.core.backend.vtable.cancel_prefill) |keep_prefix| {
+-                h.core.settleOrKeep(); // a partial prompt is kept with no pipelined round in flight
+-                @import("lane_host_load.zig").calling(h, job);
+-                keep_prefix(h.core.backend.ptr, &job.stream) catch |err| {
+-                    _ = dropFailed(h, job, err);
+-                    continue;
+-                };
+-            };
+-            if (job.started and !job.stream.finished) h.core.discard(&job.stream);
+-            // a cancel between two prompt calls ends the request with no call failing: this line marks the end
+-            if (job.fill_began) if (h.trace) |t| {
+-                const at = t.now();
+-                t.line(.{ .t0_ns = at, .t1_ns = at, .kind = .cancel, .id = job.id, .stream = job.seq, .rows_to = job.stream.fill_at.load(.monotonic) });
++        if (found) |job| endCancelled(h, job);
++    }
++}
++
++/// `takeCancels` inside a prompt piece (lane_turns.zig): only streams that write end here. A name of a prompt being read,
++/// or of one this round's plan holds, stays for `takeCancels` after the round. One name at a time, so nothing is allocated.
++pub fn takeWriterCancels(h: *LaneHost) void {
++    while (true) {
++        var found: ?*Job = null;
++        h.lock();
++        for (h.cancels.items, 0..) |id, i| if (writer(h, id)) |job| {
++            _ = h.cancels.orderedRemove(i);
++            for (h.admitted.items, 0..) |x, at| if (x == job) {
++                _ = h.admitted.orderedRemove(at);
++                break;
+             };
+-            h.finish(job, .cancelled, "");
+-        }
++            found = job;
++            break;
++        };
++        h.unlock();
++        endCancelled(h, found orelse return);
+     }
+ }
+ 
++/// The admitted job of this name whose stream the core has in its rounds.
++fn writer(h: *const LaneHost, id: @FieldType(Job, "id")) ?*Job {
++    for (h.admitted.items) |job| if (job.id == id and job.started)
++        for (h.core.live.items) |s| if (s == &job.stream) return job;
++    return null;
++}
++
++/// Ends a cancelled job that has left the lists.
++fn endCancelled(h: *LaneHost, job: *Job) void {
++    if (job.fill_began and job.prefilled == null and !job.stream.finished) if (h.core.backend.vtable.cancel_prefill) |keep_prefix| {
++        h.core.settleOrKeep(); // a partial prompt is kept with no pipelined round in flight
++        @import("lane_host_load.zig").calling(h, job);
++        keep_prefix(h.core.backend.ptr, &job.stream) catch |err| {
++            _ = dropFailed(h, job, err);
++            return;
++        };
++    };
++    if (job.started and !job.stream.finished) h.core.discard(&job.stream);
++    // a cancel between two prompt calls ends the request with no call failing: this line marks the end
++    if (job.fill_began) if (h.trace) |t| {
++        const at = t.now();
++        t.line(.{ .t0_ns = at, .t1_ns = at, .kind = .cancel, .id = job.id, .stream = job.seq, .rows_to = job.stream.fill_at.load(.monotonic) });
++    };
++    h.finish(job, .cancelled, "");
++}
++
+ /// The backend's failure hook hears a round's or request's error; the caller chooses the message.
+ pub fn failed(h: *const LaneHost, err: anyerror) void {
+     if (h.failure) |f| f.call(f.ctx, err);
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index f6f459ae55..64231c5d2b 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -23,6 +23,10 @@ pub const Rounds = struct {
+         pub fn step(h: *LaneHost) bool {
+             return round(h, h.rounds.?);
+         }
++        /// What the loop does before a round: requests whose clients left end.
++        pub fn cancels(h: *LaneHost) void {
++            ends.takeCancels(h);
++        }
+         /// Ends every request a stepped host still holds (a family's test has no engine thread to stop).
+         pub fn close(h: *LaneHost) void {
+             ends.closeAll(h);
+@@ -55,7 +59,11 @@ pub const Rounds = struct {
+         /// Wait for the backend's stream to finish the round's pieces when decoders are active (null: none),
+         /// so `piece_s` includes the GPU work that `step` would otherwise wait for.
+         sync: ?*const fn (ctx: *anyopaque) anyerror!void = null,
++        /// Around the round's pieces while a stream writes: the family may stop a piece between its layers for writing
++        /// rounds, and accounts them and the slices before them itself; null after the pieces. `after` gets the rest.
++        turns: ?*const fn (ctx: *anyopaque, t: ?Turns) void = null,
+     };
++    pub const Turns = @import("lane_turns.zig").Turns;
+ };
+ 
+ /// Makes and frees a request's copy proposer (`prompt` and `eos` outlive it).
+@@ -118,6 +126,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         const why: Rounds.Wait = if (h.stale.load(.acquire)) .engine_unavailable else if (pressure.holds(h)) .memory_pressure else .engine_busy;
+         for (h.queued.items) |job| job.wait_reason = why;
+     }
++    const told = h.queued.items.len;
+     h.unlock();
+     for (refused.items) |x| h.finish(x.job, .failed, x.why);
+     rd.vtable.admitted(rd.ctx) catch |e| {
+@@ -143,6 +152,9 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         return true;
+     };
+     const t0 = std.Io.Clock.awake.now(h.io).toNanoseconds();
++    var writers: @import("lane_turns.zig").Writers = .{ .h = h, .queued = told };
++    const lend = if (h.pieces.items.len > 0 and h.core.activeCount() > 0) rd.vtable.turns else null;
++    if (lend) |f| f(rd.ctx, writers.turns());
+     if (h.core.cfg.piece_runs and h.core.backend.vtable.pieces != null) {
+         // bounded calls for the round's pieces; a failed batch drops each affected job once
+         var list: [16]lanes.backend.Backend.Piece = undefined;
+@@ -180,6 +192,11 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+             dropPiece(h, job, h.words(e));
+         };
+     }
++    if (lend) |f| f(rd.ctx, null);
++    if (writers.failed) |e| {
++        ends.failRound(h, e);
++        return true;
++    }
+     // A piece beside decoders: wait for its GPU work before t1, or the decode step would wait for it and the
+     // piece's time would count as decode_s: the fair-share debt would never build. A failure is only logged
+     // here: the decode step waits for the same stream next and fails the round.
+@@ -215,13 +232,13 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+     }
+     const t2 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+     deliverReady(h, &.{});
+-    rd.vtable.after(rd.ctx, seconds(t1 - t0), seconds(t2 - t1));
++    rd.vtable.after(rd.ctx, seconds(t1 - (writers.resumed orelse t0)), seconds(t2 - t1));
+     return did;
+ }
+ 
+ /// Flushes newly emitted tokens (and finished streams) to their sinks; skips any job in `skip` so
+ /// pointers held in `h.finals` stay live until `runFinals` consumes them.
+-fn deliverReady(h: *LaneHost, skip: []const usize) void {
++pub fn deliverReady(h: *LaneHost, skip: []const usize) void {
+     var i: usize = 0;
+     while (i < h.admitted.items.len) {
+         const job = h.admitted.items[i];
+diff --git a/zig/src/core/lane_turns.zig b/zig/src/core/lane_turns.zig
+new file mode 100644
+index 0000000000..dd3a2a520e
+--- /dev/null
++++ b/zig/src/core/lane_turns.zig
+@@ -0,0 +1,75 @@
++//! Writing rounds inside a prompt piece: what the lane host lends a family that can stop a piece between its layers.
++const std = @import("std");
++const LaneHost = @import("lane_host.zig").LaneHost;
++
++/// What a family gets for a round's pieces (`Rounds.VTable.turns`); each call on the engine's thread, inside a piece.
++pub const Turns = struct {
++    ctx: *anyopaque,
++    /// One round of every writing stream, its tokens sent: its seconds; null: nobody writes, or a round failed.
++    round: *const fn (ctx: *anyopaque) ?f64,
++    /// A request has come since the piece began and a lane is free for it: it waits for the piece to end.
++    arrived: *const fn (ctx: *anyopaque) bool,
++    /// No round in flight and the piece's stream current again: the device is the piece's. Ends every turn.
++    settle: *const fn (ctx: *anyopaque) anyerror!void,
++};
++
++/// The lane host's side for one round.
++pub const Writers = struct {
++    h: *LaneHost,
++    /// requests queued when the round's pieces began, each already told to wait
++    queued: usize,
++    /// when the piece last went on (ns): what follows is the only time of the piece the planner has not been told
++    resumed: ?i96 = null,
++    /// a writing round's error: no later one runs, the piece goes on, and the lane host fails the round after it
++    failed: ?anyerror = null,
++
++    pub fn turns(w: *Writers) Turns {
++        return .{ .ctx = w, .round = round, .arrived = arrived, .settle = settle };
++    }
++
++    fn self(ctx: *anyopaque) *Writers {
++        return @ptrCast(@alignCast(ctx));
++    }
++
++    fn now(w: *const Writers) i96 {
++        return std.Io.Clock.awake.now(w.h.io).toNanoseconds();
++    }
++
++    fn round(ctx: *anyopaque) ?f64 {
++        const w = self(ctx);
++        const h = w.h;
++        if (w.failed != null) return null;
++        const t0 = w.now();
++        // a client that left takes its writing stream out here: the piece may run for seconds yet
++        @import("lane_host_end.zig").takeWriterCancels(h);
++        if (h.core.activeCount() == 0) return null;
++        const lt = @import("lane_trace.zig");
++        var traced = if (h.trace) |t| lt.Event.round(t, h.core.live.items.len) else undefined;
++        h.core.step() catch |e| {
++            if (h.trace) |t| t.endFailed(&traced);
++            w.failed = e;
++            return null;
++        };
++        if (h.trace) |t| t.end(&traced);
++        // the prompts this round's plan carries to their ends stay in the list: the finals after the pieces hold them
++        @import("lane_rounds.zig").deliverReady(h, h.finals.items);
++        return @as(f64, @floatFromInt(w.now() - t0)) / 1e9;
++    }
++
++    fn arrived(ctx: *anyopaque) bool {
++        const w = self(ctx);
++        w.h.lock();
++        defer w.h.unlock();
++        return w.h.queued.items.len > w.queued and w.h.admitted.items.len < w.h.info_.lanes;
++    }
++
++    fn settle(ctx: *anyopaque) anyerror!void {
++        const w = self(ctx);
++        w.h.core.settle() catch |e| {
++            w.failed = w.failed orelse e;
++        };
++        const back = w.h.core.backend.vtable.resume_piece orelse return error.NoPieces;
++        try back(w.h.core.backend.ptr);
++        w.resumed = w.now();
++    }
++};
+diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
+index 7fbfb78214..6537d125f3 100644
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -140,6 +140,8 @@ pub const Backend = struct {
+         verify_issue: ?*const fn (ptr: *anyopaque, windows: []const Window) anyerror!void = null,
+         /// The oldest issued verify (these windows) finished into `out`; other rounds' calls may come in between.
+         verify_complete: ?*const fn (ptr: *anyopaque, windows: []const Window, out: []Verified) anyerror!void = null,
++        /// After writing rounds inside a `piece` (lane_turns.zig): the device and the piece's stream as the piece left them.
++        resume_piece: ?*const fn (ptr: *anyopaque) anyerror!void = null,
+         /// Before a verify: false when the stream's caches find no memory for `w`'s rows; it ends with `length`.
+         grow: ?*const fn (ptr: *anyopaque, w: Window) bool = null,
+         /// Roll each stream's caches back to its kept rows (a prefix count, or a tree's path).
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index fce2af5319..e263f68e59 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -231,8 +231,8 @@ pub const Model = struct {
+         try protocol.preflight(&m.session.plan);
+         // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
+         const vision = try @import("image_opts.zig").fromEnv();
+-        protocol.agree(&m.session.plan, protocol.imageWire(vision.images, vision.bias)) catch |err| {
+-            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES and TF_DSV41_BIAS_VL must be the same on both ranks", .{@errorName(err)});
++        protocol.agree(&m.session.plan, protocol.imageWire(vision.images, vision.bias, try @import("sys").environment.read(u32, "TF_DSV41_LAYER_TURNS", 0) > 0)) catch |err| {
++            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL and TF_DSV41_LAYER_TURNS (on or off) must be the same on both ranks", .{@errorName(err)});
+             return err;
+         };
+         if (vision.images and !cuda_stage.isStaged(o))
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+index 0f7da87da9..a368f0671c 100644
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -63,6 +63,8 @@ pub const Target = struct {
+         /// Prompt in pieces between rounds (kv/sched.zig): `begin`, `piece`s, `finish`. null: whole prompts.
+         begin: ?*const fn (ptr: *anyopaque, slot: u32, ids: []const u32) anyerror!Begun = null,
+         piece: ?*const fn (ptr: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void = null,
++        /// Inside `piece`, after other slots' windows (TF_DSV41_LAYER_TURNS): its slot current again. null: never cut.
++        resume_piece: ?*const fn (ptr: *anyopaque) anyerror!void = null,
+         finish: ?*const fn (ptr: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 = null,
+         /// TF_DSV41_TAIL_JOIN: `finish` short of the last token, so a round's shared window runs it. null: `finish`.
+         tail: ?*const fn (ptr: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!?u32 = null,
+@@ -174,6 +176,9 @@ pub const Target = struct {
+     pub fn piece(t: Target, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) !void {
+         return (t.vtable.piece orelse return error.NoPieces)(t.ptr, slot, ids, start, end, save);
+     }
++    pub fn resumePiece(t: Target) !void {
++        return (t.vtable.resume_piece orelse return error.NoPieces)(t.ptr);
++    }
+     pub fn finish(t: Target, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) !u32 {
+         return (t.vtable.finish orelse return error.NoPieces)(t.ptr, slot, ids, sampling, draw);
+     }
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 0bbe5ad934..0665f406e2 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -111,6 +111,7 @@ pub const Lanes = struct {
+         var v = vtable;
+         v.begin = begin;
+         v.piece = piece;
++        v.resume_piece = resumePiece;
+         v.finish = finish;
+         v.join = join;
+         v.pieces = roundPieces;
+@@ -254,6 +255,13 @@ pub const Lanes = struct {
+         return x.target.piece(st.slot, s.prompt(), start, end, save);
+     }
+ 
++    /// After writing rounds inside a piece: no drafter pass running, then the piece's slot current again on every rank.
++    fn resumePiece(ptr: *anyopaque) anyerror!void {
++        const x = self(ptr);
++        try x.settle();
++        return x.target.resumePiece();
++    }
++
+     /// A round's pieces of several streams: the target's (one forward over their slots' rows where it can).
+     fn roundPieces(ptr: *anyopaque, list: []const be.Backend.Piece) anyerror!void {
+         const x = self(ptr);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index e4d4aee1a5..9c8e2abb26 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 150, 83, 45, 61 }, counts);
++    try t.expectEqual([4]usize{ 151, 84, 45, 61 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 6725afee0b..ad73fd3bbc 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -251,6 +251,29 @@ pub fn follow(f: *Forward) !void {
+     }
+ }
+ 
++/// What a follower's operations keep between two messages: a window's ids, a prompt's frames, a pick's rows.
++pub const Kept = struct {
++    ids: std.ArrayList(u32) = .empty,
++    prompt: std.ArrayList(u32) = .empty,
++    picks: std.ArrayList(u32) = .empty,
++
++    pub fn deinit(k: *Kept, gpa: std.mem.Allocator) void {
++        k.ids.deinit(gpa);
++        k.prompt.deinit(gpa);
++        k.picks.deinit(gpa);
++    }
++};
++
++/// One of the leader's operations inside a cut prompt piece (turns.zig), refused as `follow` refuses it; a stop never comes there.
++pub fn one(f: *Forward, msg: []const i64, k: *Kept) !void {
++    const ended = followOp(f, msg, &k.ids, &k.prompt, &k.picks) catch |e| {
++        if (!recoverable(msg[0], e)) return e;
++        std.log.scoped(.dsv41).warn("rank {d}: operation {d} failed ({t}) inside a prompt piece, as on rank 0: the next one", .{ f.comm.rank(), msg[0], e });
++        return;
++    };
++    if (ended) return error.StopInsideTurn;
++}
++
+ /// One of the leader's operations (follow); true: `stop`.
+ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *std.ArrayList(u32), picks: *std.ArrayList(u32)) !bool {
+     switch (msg[0]) {
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 5e888dce8a..806f551524 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -9,6 +9,7 @@ const run = @import("run.zig");
+ const block = @import("block.zig");
+ const block_prefill = @import("block_prefill.zig");
+ const longpf = @import("longpf.zig");
++const turns = @import("turns.zig");
+ const image_opts = @import("image_opts.zig");
+ const fwd = @import("forward.zig");
+ const eh = @import("engram_host.zig");
+@@ -70,6 +71,8 @@ pub const State = struct {
+     /// what "w.taps" holds after the prompt: positions [taps_at, taps_at + taps_rows) at rows 0 ..: the DSpark hand-off
+     taps_at: u64 = 0,
+     taps_rows: u32 = 0,
++    /// TF_DSV41_LAYER_TURNS: the writing streams' rounds between a piece's layers
++    turns: turns.State = .{},
+ 
+     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
+         s.long.deinit(gpa);
+@@ -174,7 +177,7 @@ pub fn planPrograms(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u3
+             defer ea.deinit();
+             // replay's segments run the encoder (no head); headless front_stage never loads "head"
+             const head = state(f).mode != .replay and !f.front_stage;
+-            try p.add(try block_prefill.emitPrefill(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), layers, n, start, head));
++            try p.add(try turns.own(&state(f).turns, ea.allocator(), try block_prefill.emitPrefill(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), layers, n, start, head)));
+         }
+     }
+     if (state(f).mode == .replay) try planReplay(f, p, rows, layers);
+@@ -208,8 +211,8 @@ fn planReplay(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u32) !vo
+     const dec = try decoderLayers(f, layers);
+     var ea = std.heap.ArenaAllocator.init(f.gpa);
+     defer ea.deinit();
+-    try p.add(try block_prefill.emitReplay(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), enc, rows, 0, .encoder));
+-    for ((try block_prefill.planUnsplit(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), enc, rows)).items) |cs| try p.add(cs);
++    try p.add(try turns.own(&state(f).turns, ea.allocator(), try block_prefill.emitReplay(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), enc, rows, 0, .encoder)));
++    for ((try block_prefill.planUnsplit(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), enc, rows)).items) |cs| try p.add(try turns.own(&state(f).turns, ea.allocator(), cs));
+     for ([_]u32{ 16, 17, 32, 33, 64, 65, ced.keep }) |m| {
+         if (m > rows) continue;
+         const top = try lastStart(f, dec, m, .decoder);
+@@ -543,7 +546,7 @@ fn segmentPart(f: *Forward, ids: []const u32, head: bool, part: block_prefill.Pa
+         if (e == error.Unsupported) if (!quiet) log.warn("prefill: the {d}-row segment at {d} is not on the prefill path (block_prefill: Unsupported)", .{ n, start });
+         return e;
+     };
+-    const cs = if (big) try block_prefill.ownCallsKeep(a, plain, K4.tag, &st.k4ws.keep) else plain;
++    const cs = try turns.own(&st.turns, a, if (big) try block_prefill.ownCallsKeep(a, plain, K4.tag, &st.k4ws.keep) else plain);
+     if (big) try k4Acquire(f);
+     // the glue reads the ids (embedding, Engram) and the pending window (positions)
+     f.ids = ids;
+@@ -556,12 +559,15 @@ fn segmentPart(f: *Forward, ids: []const u32, head: bool, part: block_prefill.Pa
+     if (big) {
+         std.mem.swap(?cuda.DeviceBuffer, &f.send, &st.k4ws.send);
+         std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
++        st.turns.lent = .{ .ctx = f, .swap = swapLent };
+     }
+     defer if (big) {
++        st.turns.lent = null;
+         std.mem.swap(?cuda.DeviceBuffer, &f.send, &st.k4ws.send);
+         std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
+     };
+-    try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
++    // TF_DSV41_LAYER_TURNS: in slices, the writing streams' rounds between them; a rewind pass reads rows, it is never cut
++    if (part == .encoder and replay) try turns.window(f, &st.turns, &st.long, start, cs, n) else try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
+     if (f.runner.prof) |pr| try pr.prefillRows(@intCast(n), start, false);
+     if (big) try commitRoles(f, n, 0, K4.tag, n) else try commit(f, n);
+     // replay.encode: the stash's ids follow its rows (a segment that does not continue it starts it over)
+@@ -571,6 +577,14 @@ fn segmentPart(f: *Forward, ids: []const u32, head: bool, part: block_prefill.Pa
+     st.taps_rows = if (replay) 0 else n;
+ }
+ 
++/// turns.Lent.swap: the forward's own send and gathered buffers in the workspace's place, or back.
++fn swapLent(ctx: *anyopaque) void {
++    const f: *Forward = @ptrCast(@alignCast(ctx));
++    const ws = &state(f).k4ws;
++    std.mem.swap(?cuda.DeviceBuffer, &f.send, &ws.send);
++    std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &ws.gathered);
++}
++
+ /// Pool pages agreed before any device table upload or model launch, on the same stream as the program.
+ pub fn reservePages(f: *Forward, needs: []const @import("pool_growth.zig").Need) !void {
+     const st = state(f);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_group.zig b/zig/src/families/deepseek_v41/forward_prefill_group.zig
+index 6cea346789..2179d39dc7 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_group.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_group.zig
+@@ -6,7 +6,7 @@ const block = @import("block.zig");
+ const block_prefill = @import("block_prefill.zig");
+ const group = @import("block_prefill_group.zig");
+ const image_opts = @import("image_opts.zig");
+-const longpf = @import("longpf.zig");
++const turns = @import("turns.zig");
+ const fwd = @import("forward.zig");
+ const Forward = fwd.Forward;
+ const pf = @import("forward_prefill.zig");
+@@ -128,7 +128,8 @@ pub fn segments(f: *Forward, ids: []const u32, g: Split) !bool {
+     f.runner.glue = .{ .ctx = f, .run = @import("forward_prefill_glue.zig").glueFn };
+     {
+         defer st.flight = null;
+-        try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
++        // TF_DSV41_LAYER_TURNS: beside a writing stream the group is cut between its layers; its roles are its own (Call.begin)
++        try turns.window(f, &st.turns, &st.long, start, cs, n);
+     }
+     if (f.runner.prof) |pr| try pr.prefillRows(n, start, false);
+     // the commit: every member's rows as one segment, the carries from the last member's last row
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+index 78458a5e3d..db0ed5cb6f 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -261,6 +261,8 @@ fn wsKeepEnabled() !bool {
+ pub fn k4Leave(f: *Forward) !void {
+     const ws = &pf.state(f).k4ws;
+     if (ws.buf == null or ws.kept or f.slot.workspace != ws.allocs) return;
++    // the releases wait for the piece's end: in a cut of this prompt the rest of its layers still reads the workspace
++    if (pf.state(f).turns.in_turn) return error.PromptInsideTurn;
+     try k4Release(f);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index affcde8064..2db1c3aafd 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -169,9 +169,11 @@ pub const Floor = struct {
+ 
+ pub const Settings = struct {
+     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
+-    /// TF_DSV41_PF_GROUP: a round's rows while one prompt is read and no other request is in (0: `rows`)
++    /// TF_DSV41_PF_GROUP: a round's rows while one prompt is read and no other request is in, or in turns (0: `rows`)
+     alone_rows: u64 = 0,
+     decode_rows: u64 = 512, // TF_DSV41_PREFILL_DECODE_ROWS: cap rows/round while decoders are active (0: uncapped)
++    turns: bool = false, // TF_DSV41_LAYER_TURNS: a piece beside decoders is cut between layers, so it takes the full rows
++    debt_bound: bool = false, // TF_DSV41_DEBT_BOUND: a new decoder is owed the last piece alone
+     oldest_pct: u64 = 0, // TF_DSV41_PREFILL_OLDEST_PCT: reserve for the oldest prefill, 0 disables it
+     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
+     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
+@@ -187,6 +189,7 @@ pub const Settings = struct {
+         var s: Settings = .{};
+         if (try envInt("TF_DSV41_PREFILL_ROWS")) |v| s.rows = v;
+         if (try envInt("TF_DSV41_PREFILL_DECODE_ROWS")) |v| s.decode_rows = v;
++        s.debt_bound = try @import("sys").environment.read(bool, "TF_DSV41_DEBT_BOUND", false);
+         if (try envInt("TF_DSV41_PREFILL_OLDEST_PCT")) |pct| {
+             if (pct > 100) return error.BadSettings;
+             s.oldest_pct = pct;
+@@ -498,9 +501,7 @@ pub const Planner = struct {
+         defer waiting.deinit(p.gpa);
+         for (p.seqs.items) |*x| if (!x.decoding and x.done < x.n - 1) try waiting.append(p.gpa, x);
+         var budget: u64 = if (waiting.items.len > 0) try p.roundRows(waiting.items, mem) else p.s.rows;
+-        if (decoding and p.s.decode_rows > 0) budget = @min(budget, p.s.decode_rows);
+-        // the whole group only for the one request there is, and not when memory has cut the rows
+-        if (p.seqs.items.len == 1 and waiting.items.len == 1 and budget == p.s.rows) budget = @max(budget, p.s.alone_rows);
++        const cut_by_memory = budget != p.s.rows;
+         std.mem.sort(*Seq, waiting.items, {}, struct {
+             fn less(_: void, a: *Seq, b: *Seq) bool {
+                 const la = a.n - 1 - a.done;
+@@ -508,6 +509,13 @@ pub const Planner = struct {
+                 return la < lb or (la == lb and a.submitted < b.submitted);
+             }
+         }.less);
++        // TF_DSV41_LAYER_TURNS: the decoders write between a piece's layers, so it is not held small for them, unless another
++        // prompt waits that a piece could end: its first token would wait for the long one's whole piece
++        const ending = waiting.items.len > 1 and waiting.items[0].n - 1 - waiting.items[0].done <= p.s.rows;
++        const turned = decoding and p.s.turns and !ending;
++        if (decoding and p.s.decode_rows > 0 and !turned) budget = @min(budget, p.s.decode_rows);
++        // a whole group for the one request there is, or beside decoders in turns; not when memory has cut the rows
++        if (!cut_by_memory and (turned or (p.seqs.items.len == 1 and waiting.items.len == 1))) budget = @max(budget, p.s.alone_rows);
+         // Reserve a minimum for the oldest prompt when eligible. Spend slack
+         // on the usual shortest-first pass, including on that arrival itself.
+         // A session cut may make even a very long prompt need only a few rows.
+@@ -591,9 +599,23 @@ pub const Planner = struct {
+             x.long = x.n > p.s.long_prompt;
+             x.save_at = if (p.s.sessions) snapshotPoint(x.n) else null;
+         };
+-        var prefilling = false;
+-        for (p.seqs.items) |x| prefilling = prefilling or !x.decoding;
+-        p.fair.after(piece_s, decode_s, prefilling);
++        var decoders: usize = 0;
++        for (p.seqs.items) |x| decoders += @intFromBool(x.decoding);
++        // TF_DSV41_DEBT_BOUND (TensorFold 79e082b8ae, ajbmachon): with nobody decoding, only this piece carries over
++        if (p.s.debt_bound and decoders == 0) p.fair.debt = 0;
++        p.fair.after(piece_s, decode_s, decoders < p.seqs.items.len);
++    }
++
++    /// A slice of a piece took `slice_s`: the decoders' rounds until their share of it is paid, one at least. `w.round`:
++    /// one round's seconds, null when nobody decodes. `w.arrived`: somebody waits for the piece's end; the writers then get
++    /// their one round a slice, and the rest stays owed until the piece is through. False: no further cut is worth making.
++    pub fn turn(p: *Planner, slice_s: f64, w: anytype) bool {
++        p.fair.after(slice_s, 0, true);
++        while (!p.fair.allow(true)) {
++            p.fair.after(0, w.round(w.ctx) orelse return false, true);
++            if (w.arrived(w.ctx)) return true;
++        }
++        return true;
+     }
+ };
+ 
+diff --git a/zig/src/families/deepseek_v41/kv/sched_crash_test.zig b/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
+index 981e6deb36..81f36a6351 100644
+--- a/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
++++ b/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
+@@ -71,6 +71,40 @@ test "TF_DSV41_PF_GROUP: a whole group's rows only for the one request there is"
+     try std.testing.expectEqual(@as(u64, 2048), (try planOnce(&q)).pieces[0].end);
+ }
+ 
++test "TF_DSV41_LAYER_TURNS: beside a writer the piece is a whole group, but today's rows while a short prompt waits with a long one" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const s: sched.Settings = .{ .rows = 2048, .alone_rows = 8192, .decode_rows = 1024, .sessions = false, .turns = true };
++    var writer = seqOf(9, 100, 99, 0);
++    writer.decoding = true;
++    const taken = struct {
++        fn of(pieces: []const sched.Piece) u64 {
++            var n: u64 = 0;
++            for (pieces) |x| n += x.end - x.start;
++            return n;
++        }
++    }.of;
++    // two long prompts and a writer: one group; the same round without turns has 1,024 rows
++    for ([_]bool{ true, false }) |on| {
++        var q = s;
++        q.turns = on;
++        var p = sched.Planner.init(arena.allocator(), q);
++        for ([_]sched.Seq{ writer, seqOf(1, 97_000, 0, 1), seqOf(2, 60_000, 0, 2) }) |x| try p.seqs.append(p.gpa, x);
++        const n = taken((try planOnce(&p)).pieces);
++        try std.testing.expect(if (on) n >= 8192 and n < 8192 + sched.grid else n <= 1024 + sched.grid - 1);
++        // a step of 600 tokens comes: it is read whole in a round of today's rows, with turns too
++        try p.seqs.append(p.gpa, seqOf(3, 600, 0, 3));
++        p.after(0, 100); // whatever was owed is paid
++        const r = (try planOnce(&p)).pieces;
++        try std.testing.expectEqual(@as(usize, 3), r[0].key);
++        try std.testing.expect(taken(r) <= 1024 + sched.grid - 1);
++    }
++    // alone beside the writer a short prompt is no reason to hold back: it is the only one
++    var p = sched.Planner.init(arena.allocator(), s);
++    for ([_]sched.Seq{ writer, seqOf(1, 5_000, 0, 1) }) |x| try p.seqs.append(p.gpa, x);
++    try std.testing.expectEqual(@as(u64, 4999), taken((try planOnce(&p)).pieces));
++}
++
+ test "edge cases: n 1 and cached n - 1 are finals at once; nothing is planned for them" {
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+     defer arena.deinit();
+@@ -81,3 +115,71 @@ test "edge cases: n 1 and cached n - 1 are finals at once; nothing is planned fo
+     try std.testing.expectEqual(@as(usize, 0), r.pieces.len);
+     try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, r.finals);
+ }
++
++test "TF_DSV41_DEBT_BOUND: a new decoder is owed the last piece, not the whole solo prefill" {
++    // TensorFold 79e082b8ae's case: 32 pieces of 0.25 s alone, then a 17-token request; 0.5 s owed at 62.5 ms a round
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    for ([_]bool{ true, false }) |bound| {
++        var p = sched.Planner.init(arena.allocator(), .{ .sessions = false, .share = 0.5, .debt_bound = bound });
++        try p.seqs.append(p.gpa, seqOf(1, 150_000, 0, 0));
++        for (0..32) |_| {
++            _ = try planOnce(&p);
++            p.after(0.25, 0);
++        }
++        try p.seqs.append(p.gpa, seqOf(2, 17, 0, 8));
++        try std.testing.expectEqualSlices(usize, &.{2}, (try planOnce(&p)).finals);
++        p.after(0.25, 0.0625);
++        var waits: usize = 0;
++        while ((try planOnce(&p)).pieces.len == 0) : (waits += 1) {
++            try std.testing.expect(waits < 256);
++            p.after(0, 0.0625);
++        }
++        try std.testing.expectEqual(@as(usize, if (bound) 7 else 131), waits);
++    }
++}
++
++test "TF_DSV41_LAYER_TURNS: a slice is paid in whole rounds, one at least, and the piece takes the full rows" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const W = struct {
++        ctx: *u32,
++        left: u32,
++        fn round(ctx: *u32) ?f64 {
++            if (ctx.* == 0) return null;
++            ctx.* -= 1;
++            return 0.0625;
++        }
++        /// a request comes when 85 rounds are left
++        fn arrived(ctx: *u32) bool {
++            return ctx.* <= 85 and ctx.* >= 80;
++        }
++    };
++    var p = sched.Planner.init(arena.allocator(), .{ .sessions = false, .share = 0.5, .rows = 2048, .decode_rows = 1024, .turns = true });
++    try p.seqs.append(p.gpa, seqOf(1, 150_000, 0, 0));
++    var writer = seqOf(2, 17, 0, 8);
++    writer.decoding = true;
++    try p.seqs.append(p.gpa, writer);
++    const r = try planOnce(&p);
++    try std.testing.expectEqual(@as(u64, 2048), r.pieces[0].end);
++    var rounds: u32 = 100;
++    const w: struct { ctx: *u32, round: *const fn (*u32) ?f64, arrived: *const fn (*u32) bool } = .{ .ctx = &rounds, .round = W.round, .arrived = W.arrived };
++    try std.testing.expect(p.turn(0.25, w)); // 0.25 s at half: four rounds
++    try std.testing.expectEqual(@as(u32, 96), rounds);
++    try std.testing.expect(p.turn(0.01, w)); // less than a round: one
++    try std.testing.expectEqual(@as(u32, 95), rounds);
++    // what the last round overpaid (0.0525 s) is no credit: the next slice is paid whole
++    try std.testing.expect(p.turn(0.25, w));
++    try std.testing.expectEqual(@as(u32, 91), rounds);
++    // somebody waits for the piece's end: one round a slice; once nobody does, all that stayed owed is written
++    rounds = 86;
++    for ([_]u32{ 85, 84, 83, 82, 81, 80 }) |left| {
++        try std.testing.expect(p.turn(0.25, w));
++        try std.testing.expectEqual(left, rounds);
++    }
++    try std.testing.expect(p.turn(0.0625, w)); // 6 x 0.25 + 0.0625 s less the 6 rounds written: 1.1875 s, 19 rounds
++    try std.testing.expectEqual(@as(u32, 61), rounds);
++    rounds = 2;
++    try std.testing.expect(!p.turn(0.25, w)); // the writers ended inside the turn: no further cut
++    try std.testing.expectEqual(@as(u32, 0), rounds);
++}
+diff --git a/zig/src/families/deepseek_v41/pfgroup_forward_test.zig b/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
+index df909c9fcf..4513f652b4 100644
+--- a/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
++++ b/zig/src/families/deepseek_v41/pfgroup_forward_test.zig
+@@ -208,6 +208,11 @@ test "TF_DSV41_PF_GROUP: a prompt that leaves before its end gives the workspace
+     try b.f.release();
+     try testing.expect(mock.live[held.ptr / 256]);
+     b.f.slot = mine;
++    // TF_DSV41_LAYER_TURNS: not while the piece stands in a cut, its other layers still read it
++    b.st.turns.in_turn = true;
++    try testing.expectError(error.PromptInsideTurn, hooks.set.prefill.?.leave(&b.f));
++    try testing.expect(mock.live[held.ptr / 256]);
++    b.st.turns.in_turn = false;
+     // the client left: its slot is emptied, on both ranks through this same call
+     try b.f.release();
+     try testing.expect(b.st.k4ws.buf == null);
+diff --git a/zig/src/families/deepseek_v41/pfgroup_test.zig b/zig/src/families/deepseek_v41/pfgroup_test.zig
+index 8295aab502..a40d730263 100644
+--- a/zig/src/families/deepseek_v41/pfgroup_test.zig
++++ b/zig/src/families/deepseek_v41/pfgroup_test.zig
+@@ -23,7 +23,7 @@ pub fn widths(a: std.mem.Allocator) !block.Widths {
+ }
+ 
+ /// CED's encoder: layers 0 .. 20 (20's site and compressor).
+-const enc = blk: {
++pub const enc = blk: {
+     var x: [21]u32 = undefined;
+     for (&x, 0..) |*l, i| l.* = i;
+     break :blk x;
+@@ -92,18 +92,20 @@ const effects = [_]Effect{
+     .{ .name = "glue.mhc_swap", .w = &.{1} },
+     .{ .name = "glue.mhc_gather_out", .w = &.{ 1, 2 } },
+     .{ .name = "glue.own_gather", .w = &.{ 1, 2 } },
++    // TF_DSV41_INDEX_TP_SHARD: every rank's rows of a selection, the last rank's share padded
++    .{ .name = "glue.select_gather", .w = &.{1} },
+     .{ .name = "glue.mhc_sync_tail", .w = &.{ 4, 5 }, .rw = &.{ 0, 1, 2, 3 } },
+ };
+ 
+ const Span = struct { a: i64, b: i64, v: u64 };
+ 
+ /// One argument a call read: which call, which argument, under what name, and the value.
+-const Seen = struct { member: usize, name: []const u8, arg: usize, role: []const u8, v: u64 };
++pub const Seen = struct { member: usize, name: []const u8, arg: usize, role: []const u8, v: u64 };
+ 
+ /// One segment as the machine sees it: where it starts and what a host step reads for it.
+-const Where = struct { start: i64, n: i64, member: usize = 0 };
++pub const Where = struct { start: i64, n: i64, member: usize = 0 };
+ 
+-const Machine = struct {
++pub const Machine = struct {
+     a: std.mem.Allocator,
+     /// a role's bytes as spans of values; bytes never written are the role's name itself
+     mem: std.StringHashMapUnmanaged(std.ArrayList(Span)) = .empty,
+@@ -115,6 +117,8 @@ const Machine = struct {
+     scales: [group.max_members]u64 = @splat(0),
+     rounds: u64 = 0,
+     rank: u32 = 0,
++    /// the roles the writing programs use, where a test knows them (turns_roles_test.zig); null: every one that is not named apart
++    used: ?*const std.StringArrayHashMapUnmanaged(void) = null,
+     /// what every call but the routed experts' read, a member's in its order
+     log: std.ArrayList(Seen) = .empty,
+ 
+@@ -206,7 +210,7 @@ const Machine = struct {
+     }
+ 
+     /// Runs `c` for the segment at `at`; `parts`: the segments whose rows an expert call holds, in order.
+-    fn run(m: *Machine, c: *const calls.Call, at: Where, parts: []const Where) !void {
++    pub fn run(m: *Machine, c: *const calls.Call, at: Where, parts: []const Where) !void {
+         if (std.mem.eql(u8, c.name, "glue.gm_ticket")) return;
+         if (std.mem.eql(u8, c.name, "glue.gm_plan")) {
+             const p = c.args[0].arg.t;
+@@ -231,7 +235,10 @@ const Machine = struct {
+                     // halves that differ by a row travel padded to the larger: the receiver drops the padding
+                     const pads = i == 0 and (std.mem.eql(u8, c.name, "glue.mhc_gather_out") or std.mem.eql(u8, c.name, "glue.own_gather"));
+                     const row = t.stride[0] * @as(i64, @intCast(buffers.dtSize(t.dt)));
+-                    const upto = if (pads) @import("mhc_split.zig").Cut.of(at.n).rows(m.rank) * row else @as(i64, @intCast(buffers.extent(t)));
++                    const upto = if (pads) @import("mhc_split.zig").Cut.of(at.n).rows(m.rank) * row else if (i == 0 and std.mem.eql(u8, c.name, "glue.select_gather")) blk: {
++                        const share = @import("block_prefill_select.zig").Shard.of(at.n, 2, m.rank).?;
++                        break :blk (share.hi - share.lo) * row;
++                    } else @as(i64, @intCast(buffers.extent(t)));
+                     const v = m.read(r, t.offset, upto, at);
+                     h.update(std.mem.asBytes(&v));
+                     // a carry's copy stands at the commit in the one and in the layer in the other: the next member's read of it is compared
+@@ -284,7 +291,7 @@ const Machine = struct {
+         return .{ .role = t.role, .dt = t.dt, .shape = shape2(t, n), .stride = t.stride, .offset = x.offset };
+     }
+ 
+-    var shapes: [2]i64 = undefined;
++    threadlocal var shapes: [2]i64 = undefined; // turns_sched_test.zig runs a machine a thread
+     fn shape2(t: calls.Tensor, n: i64) []const i64 {
+         shapes[0] = n;
+         if (t.shape.len > 1) shapes[1] = t.shape[1];
+@@ -297,20 +304,21 @@ const Machine = struct {
+     }
+ 
+     /// Other slots' writing rounds: they write over every role that is not this slot's state or the group's workspace.
+-    fn round(m: *Machine) !void {
++    pub fn round(m: *Machine) !void {
+         m.rounds += 1;
+         var it = m.mem.iterator();
+         while (it.next()) |x| {
+             const r = x.key_ptr.*;
+             if (std.mem.indexOfScalar(u8, r, '~') != null) continue;
+             if (std.mem.startsWith(u8, r, "s.") and !scratch(r)) continue;
++            if (m.used) |u| if (!u.contains(r)) continue;
+             x.value_ptr.clearRetainingCapacity();
+             try x.value_ptr.append(m.a, .{ .a = 0, .b = 1 << 40, .v = std.hash.Wyhash.hash(m.rounds, "another slot's") });
+         }
+     }
+ 
+     /// The slot's state after `n` rows: every "s." role but scratch, KV and index rows with it.
+-    fn left(m: *Machine, end: i64) !u64 {
++    pub fn left(m: *Machine, end: i64) !u64 {
+         var names: std.ArrayList([]const u8) = .empty;
+         var it = m.mem.keyIterator();
+         while (it.next()) |k| if (std.mem.startsWith(u8, k.*, "s.") and !scratch(k.*) and std.mem.indexOfScalar(u8, k.*, '~') == null) try names.append(m.a, k.*);
+@@ -331,7 +339,7 @@ const Machine = struct {
+ };
+ 
+ /// The commit's part a next segment reads: the ratio-2 carries (forward_prefill_finish.commitRoles).
+-fn commit(m: *Machine, comptime pre: []const u8, at: Where) !void {
++pub fn commit(m: *Machine, comptime pre: []const u8, at: Where) !void {
+     const cfg: Config = .{};
+     const row: i64 = 2 * 4 * @as(i64, cfg.head_dim);
+     for (enc) |L| if (cfg.isKvSource(L) and cfg.compressRatio(L) == 2) {
+@@ -360,7 +368,7 @@ fn runGroup(m: *Machine, cs: []const calls.Call, parts: []const Where, writers:
+ }
+ 
+ /// The segments one after another, each committed, as the forward runs them today.
+-fn runSingly(m: *Machine, cfg: *const Config, w: *const block.Widths, o: block.Options, parts: []const Where, writers: bool) !void {
++pub fn runSingly(m: *Machine, cfg: *const Config, w: *const block.Widths, o: block.Options, parts: []const Where, writers: bool) !void {
+     for (parts) |at| {
+         for (try bp.emitReplay(m.a, cfg, w, o, &enc, at.n, at.start, .encoder)) |*c| try m.run(c, at, &.{at});
+         try commit(m, "w.", at);
+@@ -368,7 +376,7 @@ fn runSingly(m: *Machine, cfg: *const Config, w: *const block.Widths, o: block.O
+     }
+ }
+ 
+-fn placed(a: std.mem.Allocator, rows: []const i64, start: i64, member: usize) ![]Where {
++pub fn placed(a: std.mem.Allocator, rows: []const i64, start: i64, member: usize) ![]Where {
+     const out = try a.alloc(Where, rows.len);
+     var at = start;
+     for (rows, out, 0..) |n, *p, i| {
+@@ -379,7 +387,7 @@ fn placed(a: std.mem.Allocator, rows: []const i64, start: i64, member: usize) ![
+ }
+ 
+ /// Every call of every member reads the values it reads when its segment runs alone; prints the first that does not.
+-fn sameReads(alone: []const Seen, grouped: []const Seen, members: usize, loud: bool) bool {
++pub fn sameReads(alone: []const Seen, grouped: []const Seen, members: usize, loud: bool) bool {
+     for (0..members) |k| {
+         var i: usize = 0;
+         for (alone) |s| if (s.member == k) {
+@@ -757,12 +765,12 @@ test "TF_DSV41_PF_GROUP: no attention of a group finds its window overwritten in
+ }
+ 
+ /// `served` with the exchanges on the side stream (block_prefill_group_side.zig), and with the split mixing's halves.
+-const beside: block.Options = blk: {
++pub const beside: block.Options = blk: {
+     var o = served;
+     o.pf_group_side = true;
+     break :blk o;
+ };
+-fn halves(o: block.Options, rank: u32, fused: bool, own: bool) block.Options {
++pub fn halves(o: block.Options, rank: u32, fused: bool, own: bool) block.Options {
+     var x = o;
+     x.world = 2;
+     x.rank = rank;
+diff --git a/zig/src/families/deepseek_v41/phases_timed.zig b/zig/src/families/deepseek_v41/phases_timed.zig
+index e4c4acc182..257801dabf 100644
+--- a/zig/src/families/deepseek_v41/phases_timed.zig
++++ b/zig/src/families/deepseek_v41/phases_timed.zig
+@@ -17,7 +17,7 @@ pub const TimedTarget = struct {
+         return .{ .ptr = t, .vtable = if (t.inner.vtable.scored_prompt != null) &scored_vtable else &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .key = key, .marks = marks, .resumed = resumed, .first_mask = firstMask };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .resume_piece = resumePiece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .key = key, .marks = marks, .resumed = resumed, .first_mask = firstMask };
+ 
+     fn images(p: *anyopaque, slot: u32, list: []const lanes.stream.Image) anyerror!void {
+         return self(p).inner.setImages(slot, list);
+@@ -96,6 +96,10 @@ pub const TimedTarget = struct {
+         return t.inner.piece(slot, ids, start, end, save);
+     }
+ 
++    fn resumePiece(p: *anyopaque) anyerror!void {
++        return self(p).inner.resumePiece();
++    }
++
+     fn finish(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+         const t = self(p);
+         const tm = ph.start(t.p, .prefill);
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index f9dc3f1462..3e82b76ca0 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -28,6 +28,8 @@ pub const SchedHost = struct {
+     prefills: kv.progress.Prefills = .{},
+     /// the pages the last pool decision wanted (an admission wait's line)
+     want: u32 = 0,
++    /// the lane host's writing rounds while a round's pieces run (TF_DSV41_LAYER_TURNS)
++    writers: ?api.Rounds.Turns = null,
+     /// this admission pass's refusal words (the lane host sends them after the pass; reset when the next begins)
+     said: std.heap.ArenaAllocator,
+ 
+@@ -52,6 +54,7 @@ pub const SchedHost = struct {
+         s.rows = @intCast(@import("forward_prefill.zig").segmentRows(gt.f));
+         // TF_DSV41_PF_TBO: a round's piece holds a pair of segments (forward_prefill.prompt runs them on two streams)
+         if (gt.f.opts.pf_tbo) s.rows *= 2;
++        s.turns = @import("forward_prefill.zig").state(gt.f).turns.on() and gt.rows != null;
+         s.alone_rows = @import("forward_prefill.zig").aloneRows(gt.f);
+         s.sessions = gt.sessions != null;
+         if (try flag("TF_DSV41_PIECES_FLOOR")) try s.withFloorFromEnv();
+@@ -59,9 +62,16 @@ pub const SchedHost = struct {
+     }
+ 
+     pub fn rounds(h: *SchedHost) api.Rounds {
+-        return .{ .ctx = h, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after, .sync = sync } };
++        return .{ .ctx = h, .vtable = if (h.p.s.turns) &turned else &uncut };
+     }
+ 
++    const uncut: api.Rounds.VTable = .{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after, .sync = sync };
++    const turned: api.Rounds.VTable = blk: {
++        var v = uncut;
++        v.turns = turnsFn;
++        break :blk v;
++    };
++
+     pub fn describe(h: *const SchedHost, buf: []u8) []const u8 {
+         const s = h.p.s;
+         return std.fmt.bufPrint(buf, "prompts in pieces of {d} rows between decode rounds (short {d}, share {d}, long > {d} tokens {d} at a time{s})", .{ s.rows, s.short, s.share, s.long_prompt, s.concurrent, if (s.floor != null) ", memory floor and adaptive rows" else "" }) catch "prompts in pieces";
+@@ -211,6 +221,23 @@ pub const SchedHost = struct {
+         self(ctx).p.after(piece_s, decode_s);
+     }
+ 
++    /// The lane host lends its writing rounds for a round's pieces, or takes them back.
++    fn turnsFn(ctx: *anyopaque, t: ?api.Rounds.Turns) void {
++        const h = self(ctx);
++        h.writers = t;
++        @import("forward_prefill.zig").state(h.gt.f).turns.lead = if (t != null) .{ .ctx = h, .run = turn } else null;
++    }
++
++    /// A cut in a piece (turns.zig): the slice is owed at the writers' share, and whole rounds run until it is paid.
++    /// Then the reading slot is current again on every rank. False: nobody writes any more.
++    fn turn(ctx: *anyopaque, slice_ns: u64) anyerror!bool {
++        const h = self(ctx);
++        const w = h.writers orelse return error.BadWindow;
++        const more = h.p.turn(@as(f64, @floatFromInt(slice_ns)) / 1e9, w);
++        try w.settle(w.ctx);
++        return more;
++    }
++
+     /// Rank 0 waits for the piece's GPU work (all ranks run the leader's plan in the same order).
+     fn sync(ctx: *anyopaque) anyerror!void {
+         const h = self(ctx);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 8e536dc520..7276f02256 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -157,6 +157,11 @@ pub fn prefetchLate(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_PREFETCH_LATE", get("TF_DSV41_PREFETCH_LATE"), false);
+ }
+ 
++/// TF_DSV41_LAYER_TURNS (0 by default): ms of a prompt piece after which the writing streams get their rounds, between layers.
++pub fn layerTurns(get: Get) !u32 {
++    return @import("sys").environment.value(u32, "TF_DSV41_LAYER_TURNS", get("TF_DSV41_LAYER_TURNS"), 0);
++}
++
+ /// TF_DSV41_KV_NORM_STORE=1: KV-only RMS + SWA RoPE/FP8 store, default off.
+ pub fn kvNormStore(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_KV_NORM_STORE", get("TF_DSV41_KV_NORM_STORE"), false);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 6e270e71e1..943108614f 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -12,6 +12,7 @@ const indexBound = pk.indexBound;
+ const shortIdxSkip = pk.shortIdxSkip;
+ const indexBudget = pk.indexBudget;
+ const kvNormStore = pk.kvNormStore;
++const layerTurns = pk.layerTurns;
+ const mhcPfRows = pk.mhcPfRows;
+ const gmFp8Wide = pk.gmFp8Wide;
+ const mhcSiteRows = pk.mhcSiteRows;
+@@ -176,6 +177,18 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+         std.log.scoped(.dsv41).err("TF_DSV41_PF_OVERLAP_SITE=1 needs TF_DSV41_PF_OVERLAP=2..8 (the pieces it overlaps)", .{});
+         return error.BadKnob;
+     }
++    // TF_DSV41_LAYER_TURNS: before the buffer plan, which gives a piece's roles names of their own
++    pf.state(f).turns.slice_ns = @as(u64, try layerTurns(&env)) * std.time.ns_per_ms;
++    if (pf.state(f).turns.on()) {
++        if (pf.state(f).mode != .replay or !try @import("sys").environment.read(bool, "TF_DSV41_PREFILL_PIECES", false) or f.opts.pf_overlap_site or f.opts.pf_tbo or try @import("sys").environment.read(bool, "TF_DSV41_KV_SPLIT", false) or
++            // several prompts in one run are not cut; a role shared with the forward has its size checked under the forward's name
++            try @import("sys").environment.read(bool, "TF_DSV41_PIECE_RUNS", false) or try pf.keepsShared(f))
++        {
++            std.log.scoped(.dsv41).err("TF_DSV41_LAYER_TURNS needs TF_DSV41_PREFILL=replay and TF_DSV41_PREFILL_PIECES=1, and none of TF_DSV41_PF_TBO, TF_DSV41_PF_OVERLAP_SITE, TF_DSV41_KV_SPLIT, TF_DSV41_PIECE_RUNS and TF_DSV41_PF_4K with TF_DSV41_PF_WS_SHARE", .{});
++            return error.BadKnob;
++        }
++        if (rank == 0) std.log.scoped(.dsv41).info("layer turns: a prompt piece beside a writing stream is cut between layers every {d} ms", .{pf.state(f).turns.slice_ns / std.time.ns_per_ms});
++    }
+     // TF_DSV41_PF_TBO: the second micro-batch on the side stream, CED's encoder segments only; x3gm's grid capped
+     if (f.opts.pf_tbo) {
+         if (!f.opts.branches or pf.state(f).mode != .replay) {
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index cb8fb7d1e7..1ac2d33361 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -7,8 +7,9 @@ pub const identity = [2]i64{ 0x4453563431534553, 6 };
+ 
+ /// TF_DSV41_IMAGES / TF_DSV41_BIAS_VL as one boot frame ("DSV41IMG", bit 0 images, bit 1 the image bias): both decide
+ /// the bias tensors a rank loads and the prefill programs both ranks enter, so a rank set otherwise must refuse to boot.
+-pub fn imageWire(images: bool, bias: bool) [2]i64 {
+-    return .{ 0x44535634314d4947, @as(i64, @intFromBool(images)) | @as(i64, @intFromBool(bias)) << 1 };
++/// Bit 2: TF_DSV41_LAYER_TURNS, whose messages both ranks must expect (the slices' length is rank 0's alone).
++pub fn imageWire(images: bool, bias: bool, turns: bool) [2]i64 {
++    return .{ 0x44535634314d4947, @as(i64, @intFromBool(images)) | @as(i64, @intFromBool(bias)) << 1 | @as(i64, @intFromBool(turns)) << 2 };
+ }
+ const timeout_ns = 5 * std.time.ns_per_s;
+ 
+@@ -101,9 +102,9 @@ test "session protocol: solo uses no sockets and invalid ranks fail before contr
+ 
+ test "session protocol: ranks with different image settings both refuse; the same settings agree" {
+     const t = std.testing;
+-    try t.expect(!std.mem.eql(i64, &imageWire(true, true), &imageWire(true, false)));
+-    try t.expect(!std.mem.eql(i64, &imageWire(true, false), &imageWire(false, false)));
+-    for ([_][2]bool{ .{ true, true }, .{ true, false }, .{ false, false } }) |other| {
++    try t.expect(!std.mem.eql(i64, &imageWire(true, true, false), &imageWire(true, false, false)));
++    try t.expect(!std.mem.eql(i64, &imageWire(true, false, false), &imageWire(false, false, false)));
++    for ([_][3]bool{ .{ true, true, false }, .{ true, false, false }, .{ false, false, false }, .{ true, true, true } }) |other| {
+         const listener = try tp.bootstrap.testListener();
+         defer tp.sock.close(listener.fd);
+         const deadline = tp.sock.nowNs() + timeout_ns;
+@@ -118,10 +119,10 @@ test "session protocol: ranks with different image settings both refuse; the sam
+         var follower = tp.planlink.PlanLink.init(1, 2, follower_fds);
+         defer follower.close();
+         var result: [2]?anyerror = .{ null, null };
+-        const thread = try std.Thread.spawn(.{}, run, .{ &follower, imageWire(other[0], other[1]), &result[1] });
+-        run(&root, imageWire(true, true), &result[0]);
++        const thread = try std.Thread.spawn(.{}, run, .{ &follower, imageWire(other[0], other[1], other[2]), &result[1] });
++        run(&root, imageWire(true, true, false), &result[0]);
+         thread.join();
+-        const expected: ?anyerror = if (other[0] and other[1]) null else error.SessionProtocolMismatch;
++        const expected: ?anyerror = if (other[0] and other[1] and !other[2]) null else error.SessionProtocolMismatch;
+         for (result) |err| try t.expectEqual(expected, err);
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/state_test.zig b/zig/src/families/deepseek_v41/state_test.zig
+index 52acf1b394..186504743f 100644
+--- a/zig/src/families/deepseek_v41/state_test.zig
++++ b/zig/src/families/deepseek_v41/state_test.zig
+@@ -14,6 +14,7 @@ test {
+ }
+ test {
+     _ = @import("kv_io_test.zig");
++    _ = @import("turns_roles_test.zig");
+     inline for (.{ @import("forward.zig").Forward, @import("run.zig").Runner, @import("graphs.zig").Statics, @import("graphs.zig").EngramStage, @import("cuda_kv.zig").Kv, @import("forward_prefill.zig"), @import("longpf.zig"), @import("ced.zig"), @import("sessions_gpu.zig").Sessions, @import("slots.zig").SlotSet, @import("engine_hooks.zig") }) |m| std.testing.refAllDecls(m);
+     _ = @import("kv_state.zig");
+     _ = @import("ced_test.zig");
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 3be5fd3d4f..394843a2d4 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -61,6 +61,8 @@ pub const GpuTarget = struct {
+     last_miss: [16]?@import("kv").sessions.store.Miss = @splat(null),
+     /// releases wait for `settleReleases` (the rounds: after the next round's admissions are decided)
+     defer_release: bool = false,
++    /// the slot of the prompt piece that runs (`resumePiece`)
++    reading: u32 = 0,
+     /// TF_DSV41_ENGRAM_WARM=1 (`warm`): commit and draft-end Engram warms (every rank alike)
+     engram_warm: bool = false,
+     releasing: [16]bool = @splat(false),
+@@ -135,7 +137,7 @@ pub const GpuTarget = struct {
+         return .{ .ptr = t, .vtable = &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .key = setKey, .marks = setMarks };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .resume_piece = resumePiece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .key = setKey, .marks = setMarks };
+ 
+     fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
+         const t = self_(p);
+@@ -471,6 +473,7 @@ pub const GpuTarget = struct {
+     fn piece(p: *anyopaque, slot: u32, raw_ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
+         const t = self_(p);
+         try t.onSlot(slot);
++        t.reading = slot;
+         const plan = &t.slot_media[slot].plan;
+         const ids = t.modelOf(slot, raw_ids);
+         if (start == end and save) {
+@@ -531,6 +534,12 @@ pub const GpuTarget = struct {
+         if (at_mark and !save and keep_end) t.noteMark(slot, end);
+     }
+ 
++    /// TF_DSV41_LAYER_TURNS: the piece's slot after other slots' windows ran inside it (their pending windows kept).
++    fn resumePiece(p: *anyopaque) anyerror!void {
++        const t = self_(p);
++        return t.onSlot(t.reading);
++    }
++
+     /// A mark's snapshot in pieces, counted with the whole prefill's (the log line at the first and every 64th).
+     fn noteMark(t: *GpuTarget, slot: u32, at: u64) void {
+         t.marks_saved += 1;
+diff --git a/zig/src/families/deepseek_v41/turns.zig b/zig/src/families/deepseek_v41/turns.zig
+new file mode 100644
+index 0000000000..72067ae6b6
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/turns.zig
+@@ -0,0 +1,315 @@
++//! TF_DSV41_LAYER_TURNS: a prompt piece cut between its layers, the writing streams' whole rounds in the cuts.
++
++// A piece of 8,192 rows takes seconds; the streams writing beside it wait that long. Here rank 0 names the slices of a piece
++// before its first launch, and after each one runs whole writing rounds until the writers' share is paid (sched_host.zig).
++// The piece keeps its rows, its program and its launches' order, so its bits are the uncut piece's. What it holds across a cut
++// must have a name no writing program uses: a group's roles have (block_prefill_group.zig), a single segment's get one (`own`).
++//
++// Every rank takes the same decisions because only rank 0 takes any: how many slices (op_slices), every operation of a writing
++// round (the operations it sends for a round anyway), and when the piece goes on and whether it is cut again (op_resume). The
++// others compute the cuts from the slice count and the program, which is the same on every rank, and between two slices run
++// what rank 0 sends until op_resume. The clock, the debt and the requests are read on rank 0 alone.
++const std = @import("std");
++const calls = @import("block_calls.zig");
++const longpf = @import("longpf.zig");
++const fwd = @import("forward.zig");
++const follow = @import("forward_follow.zig");
++const ph = @import("phases.zig");
++const Forward = fwd.Forward;
++
++/// 70: [op, slices] before a piece's first launch; 71: [op, 1 cut on | 0 no further cut] rank 0 goes on with the piece
++pub const op_slices: i64 = 70;
++pub const op_resume: i64 = 71;
++
++/// The namespace of the roles a single segment holds across a layer boundary.
++pub const tag = "lt~";
++
++/// Rank 0's side of a cut: the writers' rounds, then the reading slot current again; false: nobody writes, cut no more.
++pub const Lead = struct {
++    ctx: *anyopaque,
++    run: *const fn (ctx: *anyopaque, slice_ns: u64) anyerror!bool,
++};
++
++pub const State = struct {
++    /// a slice's length in ns (TF_DSV41_LAYER_TURNS, ms); 0: off, no message, no renamed role
++    slice_ns: u64 = 0,
++    /// set by the round planner around a round's pieces while a stream writes (rank 0)
++    lead: ?Lead = null,
++    /// a piece is stopped in a cut: no other prompt may be read
++    in_turn: bool = false,
++    /// the segment's send and gathered buffers are the workspace's (forward_prefill.zig): the writers get theirs back
++    lent: ?Lent = null,
++    price: Price = .{},
++    stats: Stats = .{},
++
++    pub fn on(s: *const State) bool {
++        return s.slice_ns > 0;
++    }
++};
++
++/// Puts the forward's own buffers in place of the workspace's, and back when called again.
++pub const Lent = struct {
++    ctx: *anyopaque,
++    swap: *const fn (ctx: *anyopaque) void,
++};
++
++/// What rank 0 logs (the first cut piece, then every 256th).
++pub const Stats = struct { pieces: u64 = 0, cuts: u64 = 0, slice_max_ns: u64 = 0 };
++
++/// What a row of a whole piece costs, from the slices timed so far: a moving mean, one eighth of each new one.
++pub const Price = struct {
++    /// 2,048 rows in 0.715 s (MEASURED 2026-12-24, reading at 100,000 tokens)
++    row_ns: u64 = 349_000,
++
++    pub fn slices(p: Price, rows: u64, slice_ns: u64, layers: usize) usize {
++        if (slice_ns == 0) return 1;
++        const est = p.row_ns * rows;
++        return @intCast(std.math.clamp((est + slice_ns / 2) / slice_ns, 1, layers));
++    }
++
++    /// A slice of `layers` of `all` layers over `rows` rows took `ns`.
++    pub fn saw(p: *Price, ns: u64, rows: u64, layers: usize, all: usize) void {
++        if (rows == 0 or layers == 0) return;
++        const row = ns * all / layers / rows;
++        p.row_ns = (7 * p.row_ns + row) / 8;
++    }
++};
++
++/// The first call of slice `k` of `n` (k >= 1) falls at this layer of `layers`.
++pub fn cutLayer(layers: usize, n: usize, k: usize) usize {
++    return layers * k / n;
++}
++
++/// The layers of a program: one more than its boundaries.
++pub fn layersOf(cs: []const calls.Call) usize {
++    var n: usize = 1;
++    for (cs) |c| n += @intFromBool(c.begin == .layer);
++    return n;
++}
++
++/// Whether a role lives across a layer boundary under a name the writing programs use too: a window's own, but for the ones
++/// other code finds by name ("w.L<i>.proj" for the commit, split KV's, the head's and the taps, which no encoder pass writes).
++pub fn crosses(role: []const u8) bool {
++    if (!std.mem.startsWith(u8, role, "w.") or std.mem.indexOfScalar(u8, role, '~') != null) return false;
++    for ([_][]const u8{ "w.L", "w.kx.", "w.logits", "w.taps" }) |p| if (std.mem.startsWith(u8, role, p)) return false;
++    return true;
++}
++
++fn ownArg(a: std.mem.Allocator, x: calls.Arg) !calls.Arg {
++    return switch (x) {
++        .t, .opaque_table => |t| blk: {
++            if (t.role != .buf or !crosses(t.role.buf)) break :blk x;
++            var u = t;
++            u.role = .{ .buf = try std.fmt.allocPrint(a, "w." ++ tag ++ "{s}", .{t.role.buf[2..]}) };
++            break :blk if (x == .t) .{ .t = u } else .{ .opaque_table = u };
++        },
++        .list => |l| blk: {
++            const out = try a.alloc(calls.Arg, l.len);
++            for (l, out) |y, *z| z.* = try ownArg(a, y);
++            break :blk .{ .list = out };
++        },
++        else => x,
++    };
++}
++
++/// An encoder pass with the roles it holds across a boundary under names of its own; with the switch off, `cs` itself.
++pub fn own(s: *const State, a: std.mem.Allocator, cs: []const calls.Call) ![]const calls.Call {
++    return if (s.on()) rename(a, cs) else cs;
++}
++
++pub fn rename(a: std.mem.Allocator, cs: []const calls.Call) ![]const calls.Call {
++    const out = try a.alloc(calls.Call, cs.len);
++    for (cs, out) |c, *x| {
++        x.* = c;
++        const args = try a.alloc(calls.Named, c.args.len);
++        for (c.args, args) |y, *z| z.* = .{ .name = y.name, .arg = try ownArg(a, y.arg) };
++        x.args = args;
++    }
++    return out;
++}
++
++/// `longpf.window` of an encoder pass over `rows` rows, in slices when a stream writes beside it. Every rank.
++pub fn window(f: *Forward, s: *State, long: *longpf.State, start: u64, cs: []const calls.Call, rows: u64) !void {
++    if (!s.on()) return longpf.window(long, f.gpa, f.runner, f.kv, start, cs);
++    var r: Rank = .{ .f = f, .s = s, .long = long, .start = start };
++    defer r.deinit();
++    return slices(&r, s, cs, rows);
++}
++
++/// The piece in slices on one rank, `r`: its device, its side of the plan link and its state (`Rank`; the tests bring their own).
++pub fn slices(r: anytype, s: *State, cs: []const calls.Call, rows: u64) !void {
++    if (s.in_turn) return error.PromptInsideTurn; // a writing round never reads a prompt
++    const layers = layersOf(cs);
++    const leads = r.leads();
++    var n: usize = 1;
++    if (leads) {
++        if (s.lead != null) n = s.price.slices(rows, s.slice_ns, layers);
++        try r.send(&.{ op_slices, @intCast(n) });
++    } else {
++        const msg = try r.next();
++        if (msg.len != 2 or msg[0] != op_slices or msg[1] < 1 or msg[1] > layers) return error.BadPlan;
++        n = @intCast(msg[1]);
++    }
++    if (n == 1) return r.issue(cs);
++    try r.ready(cs); // the whole piece has its variants before its first slice runs
++    s.stats.pieces += 1;
++    var at: usize = 0; // the slice's first call
++    var from: usize = 0; // and layer
++    var k: usize = 1;
++    var layer: usize = 0;
++    var t0 = r.now();
++    for (cs, 0..) |c, i| {
++        if (c.begin != .layer) continue;
++        layer += 1;
++        if (k >= n or layer != cutLayer(layers, n, k)) continue;
++        try r.issue(cs[at..i]);
++        var slice_ns: u64 = 0;
++        if (leads) {
++            try r.drain(); // the slice's own time: the writers are owed for what the GPU did, not for the launches
++            slice_ns = r.now() - t0;
++            s.price.saw(slice_ns, rows, layer - from, layers);
++            s.stats.slice_max_ns = @max(s.stats.slice_max_ns, slice_ns);
++        }
++        s.stats.cuts += 1;
++        const more = try turn(r, s, slice_ns);
++        t0 = r.now();
++        at = i;
++        from = layer;
++        k = if (more) k + 1 else n;
++    }
++    if (leads and (s.stats.pieces == 1 or s.stats.pieces % 256 == 0)) r.say(s.stats);
++    return r.issue(cs[at..]);
++}
++
++/// One cut: the writers' rounds on every rank, then the piece's state again; false: no further cut.
++fn turn(r: anytype, s: *State, slice_ns: u64) !bool {
++    const held = try r.leave();
++    errdefer r.lend();
++    s.in_turn = true;
++    defer s.in_turn = false;
++    var more = false;
++    if (r.leads()) {
++        const l = s.lead orelse return error.BadWindow;
++        // an error here (the device or the link) sends no op_resume: rank 1 stays in the cut and refuses the next prompt
++        // (PromptInsideTurn), so the server ends; no reply is written from a half-read piece
++        more = try l.run(l.ctx, slice_ns);
++        try r.send(&.{ op_resume, @intFromBool(more) });
++    } else while (true) {
++        const msg = try r.next();
++        if (msg.len == 0) return error.BadPlan;
++        if (msg[0] == op_resume) {
++            if (msg.len != 2) return error.BadPlan;
++            more = msg[1] == 1;
++            break;
++        }
++        try r.op(msg);
++    }
++    try r.back(held);
++    return more;
++}
++
++/// Engram batches of the piece wait through this many writing rounds before they are dropped unread.
++const turn_patience: u8 = 200;
++
++/// `slices`' rank over the forward.
++const Rank = struct {
++    f: *Forward,
++    s: *State,
++    long: *longpf.State,
++    start: u64,
++    /// a follower's messages (`next`), and what its operations keep between two of them
++    buf: std.ArrayList(i64) = .empty,
++    ops: follow.Kept = .{},
++    /// the Engram reader's patience before this piece: a cut one lends it more
++    patience: ?u8 = null,
++
++    /// The forward as the piece holds it: a writing round leaves its own there.
++    const Held = struct {
++        ids: []const u32,
++        vision: ?*anyopaque,
++        glue: @FieldType(@import("run.zig").Runner, "glue"),
++        rows: @FieldType(@import("run.zig").Runner, "rows"),
++        phase: @import("layer_hash.zig").Phase,
++        last_rows: u32,
++        pending: @FieldType(fwd.Slot, "pending"),
++    };
++
++    fn deinit(r: *Rank) void {
++        if (r.patience) |p| r.f.engram_rows.?.patience = p;
++        r.ops.deinit(r.f.gpa);
++        r.buf.deinit(r.f.gpa);
++    }
++
++    fn leads(r: *const Rank) bool {
++        return r.f.comm.rank() == 0;
++    }
++
++    fn send(r: *Rank, ints: []const i64) !void {
++        if (r.f.link) |l| try l.send(ints);
++    }
++
++    fn next(r: *Rank) ![]const i64 {
++        return r.f.link.?.recvGrow(r.f.gpa, &r.buf);
++    }
++
++    fn op(r: *Rank, msg: []const i64) !void {
++        if (r.f.runner.progress) |p| p.touch();
++        return follow.one(r.f, msg, &r.ops);
++    }
++
++    fn now(_: *const Rank) u64 {
++        return ph.nowNs();
++    }
++
++    fn drain(r: *Rank) !void {
++        return r.f.runner.stream.synchronize();
++    }
++
++    fn issue(r: *Rank, cs: []const calls.Call) !void {
++        return longpf.window(r.long, r.f.gpa, r.f.runner, r.f.kv, r.start, cs);
++    }
++
++    fn ready(r: *Rank, cs: []const calls.Call) !void {
++        try r.f.runner.guard(cs);
++        if (r.f.engram_rows) |x| {
++            r.patience = x.patience;
++            x.patience = @max(x.patience, turn_patience);
++        }
++    }
++
++    fn say(_: *const Rank, st: Stats) void {
++        std.log.scoped(.dsv41).info("layer turns: {d} pieces cut so far, {d} cuts, longest slice {d} ms", .{ st.pieces, st.cuts, st.slice_max_ns / std.time.ns_per_ms });
++    }
++
++    fn leave(r: *Rank) !Held {
++        const f = r.f;
++        if (f.multi != null) return error.BadWindow;
++        const held: Held = .{ .ids = f.ids, .vision = f.vision, .glue = f.runner.glue, .rows = f.runner.rows, .phase = f.hash_phase, .last_rows = f.last_rows, .pending = f.slot.pending orelse return error.BadWindow };
++        r.lend(); // the forward's own, for the writers
++        f.quiet = false;
++        f.vision = null;
++        f.hash_phase = .decode;
++        return held;
++    }
++
++    fn back(r: *Rank, h: Held) !void {
++        const f = r.f;
++        f.ids = h.ids;
++        f.vision = h.vision;
++        f.runner.glue = h.glue;
++        f.runner.rows = h.rows;
++        f.hash_phase = h.phase;
++        f.last_rows = h.last_rows;
++        f.gated = false; // the piece's Engram steps read their rows themselves, not at the gate the last round armed
++        f.quiet = true;
++        // the reading slot is current again with its window pending, or the piece would run on another chat's state
++        const p = f.slot.pending orelse return error.TurnLostSlot;
++        if (p.start != h.pending.?.start or p.n != h.pending.?.n) return error.TurnLostSlot;
++        r.lend();
++    }
++
++    /// A 4,096-row segment's workspace buffers and the forward's own change places.
++    fn lend(r: *Rank) void {
++        if (r.s.lent) |l| l.swap(l.ctx);
++    }
++};
+diff --git a/zig/src/families/deepseek_v41/turns_roles_test.zig b/zig/src/families/deepseek_v41/turns_roles_test.zig
+new file mode 100644
+index 0000000000..cf8cbac30e
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/turns_roles_test.zig
+@@ -0,0 +1,166 @@
++//! TF_DSV41_LAYER_TURNS on the host: a cut segment reads what an uncut one reads; the slices; the renaming and its memory.
++const std = @import("std");
++const testing = std.testing;
++const calls = @import("block_calls.zig");
++const buffers = @import("buffers.zig");
++const block = @import("block.zig");
++const block_prefill = @import("block_prefill.zig");
++const rowmode = @import("rowmode.zig");
++const dspark_emit = @import("dspark_emit.zig");
++const check = @import("calls_check.zig");
++const ced = @import("ced.zig");
++const turns = @import("turns.zig");
++const vals = @import("pfgroup_test.zig");
++const Config = @import("config.zig").Config;
++
++const Seen = struct { first: usize, last: usize, bytes: u64, arg: []const u8, call: []const u8 };
++const Roles = std.StringArrayHashMapUnmanaged(Seen);
++
++fn note(a: std.mem.Allocator, m: *Roles, at: usize, c: *const calls.Call, name: []const u8, x: calls.Arg) !void {
++    switch (x) {
++        .list => |l| for (l) |y| try note(a, m, at, c, name, y),
++        .t, .opaque_table => |t| if (t.role == .buf) {
++            const g = try m.getOrPut(a, t.role.buf);
++            if (!g.found_existing) g.value_ptr.* = .{ .first = at, .last = at, .bytes = 0, .arg = name, .call = c.name };
++            g.value_ptr.last = at;
++            g.value_ptr.bytes = @max(g.value_ptr.bytes, buffers.extent(t));
++        },
++        else => {},
++    }
++}
++
++const Shape = struct { cfg: Config = .{}, w: block.Widths = .{}, o: block.Options = undefined, layers: [64]u32 = undefined };
++
++fn served(a: std.mem.Allocator, s: *Shape) !void {
++    try check.parseDense(a, &s.w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &s.w, @embedFile("fixtures/expert-k2.txt"));
++    for (0..s.cfg.layers) |L| try s.w.gm.put(a, @intCast(L), .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
++    try s.w.dense.put(a, "dspark.main_proj", try s.w.k2("L40.attn.wkv"));
++    const limit: i64 = 1048576;
++    const pages = @divExact(limit, block.Pool.page);
++    s.o = .{ .world = 2, .rank = 0, .r1 = true, .limit = limit, .rope_rows = limit + 2048, .taps = true, .gm_v2 = .one, .branches = true, .index_budget = 64 << 20 };
++    s.o.pool = .{ .comp_pages = pages + 1, .ik_pages = pages + 1, .pts = pages, .split = false, .early = false, .union_cap = 128 << 20 };
++    for (s.layers[0..s.cfg.layers], 0..) |*l, i| l.* = @intCast(i);
++}
++
++/// Every role a writing round or a drafter pass of 1 to 4 replies names.
++fn writing(a: std.mem.Allocator, s: *Shape) !std.StringArrayHashMapUnmanaged(void) {
++    var wr: Roles = .empty;
++    var ro = s.o;
++    ro.rows = true;
++    for ([_]i64{ 1, 4, 16, 64 }) |R| for ([_]i64{ 0, s.o.limit - 64 }) |start| {
++        const one = try block.emit(a, &s.cfg, &s.w, ro, s.layers[0..s.cfg.layers], R, start, true);
++        for (try rowmode.transform(a, one, @intCast(R), .{ .slots = 4, .rmax = 64, .pts = s.o.pool.?.pts })) |*c| for (c.args) |x| try note(a, &wr, 0, c, x.name, x.arg);
++    };
++    for ([_]i64{ 1, 2, 4 }) |k| for (try dspark_emit.emitPassSlots(a, &s.cfg, &s.w, s.o, 3, k, 4)) |*c| for (c.args) |x| try note(a, &wr, 0, c, x.name, x.arg);
++    for ([_]i64{ 1, 16 }) |k| for (try dspark_emit.emitIngest(a, &s.cfg, &s.w, s.o, k, 0)) |*c| for (c.args) |x| try note(a, &wr, 0, c, x.name, x.arg);
++    var out: std.StringArrayHashMapUnmanaged(void) = .empty;
++    for (wr.keys()) |k| try out.put(a, k, {});
++    return out;
++}
++
++/// The segments `rows` from `start`, each committed; `cut`: renamed as the switch does and with a writing round at every layer.
++fn read(m: *vals.Machine, s: *Shape, rows: []const i64, start: i64, cut: bool, renamed: bool) !void {
++    for (try vals.placed(m.a, rows, start, 0)) |at| {
++        const cs = try block_prefill.emitReplay(m.a, &s.cfg, &s.w, s.o, &vals.enc, at.n, at.start, .encoder);
++        for (if (renamed) try turns.rename(m.a, cs) else cs) |*c| {
++            if (cut and c.begin == .layer) try m.round();
++            try m.run(c, at, &.{at});
++        }
++        if (cut) try m.round();
++        try vals.commit(m, "w.", at);
++    }
++}
++
++test "layer turns: a single segment cut at every layer leaves what it leaves uncut, writing rounds over every role they use" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var s: Shape = .{};
++    try served(a, &s);
++    const pool = block.Pool{ .comp_pages = 4097, .ik_pages = 4097, .pts = 4096, .split = false, .early = false, .union_cap = 128 << 20 };
++    // whole mixing, then TF_DSV41_MHC_PF_SPLIT on either rank, with and without its one-pass kernel (which reads this
++    // rank's sum where the experts left it, across the cut) and TF_DSV41_PF_ATTN_OWN; TF_DSV41_INDEX_TP_SHARD
++    var forms: [6]block.Options = undefined;
++    forms[0] = vals.served;
++    forms[0].world = 2;
++    var k: usize = 1;
++    for ([_]u32{ 0, 1 }) |rank| for ([_]bool{ false, true }) |on| {
++        forms[k] = vals.halves(vals.served, rank, on, on);
++        k += 1;
++    };
++    forms[5] = vals.halves(vals.served, 1, true, true);
++    forms[5].index_tp_shard = true;
++    for (&forms) |*o| {
++        o.pool = pool;
++        o.r1 = true;
++        s.o = o.*;
++        const used = try writing(a, &s);
++        try testing.expect(used.contains("w.x0") and used.count() > 100);
++        for ([_]struct { rows: []const i64, start: i64 }{ .{ .rows = &.{ 2048, 2048 }, .start = 0 }, .{ .rows = &.{ 2048, 300 }, .start = 900000 }, .{ .rows = &.{ 1024, 1024, 777 }, .start = 40960 } }) |c| {
++            errdefer std.debug.print("split {}, rank {d}, fused {}, shard {}, {d} segments at {d}\n", .{ o.mhc_pf_split, o.rank, o.mhc_pf_fused, o.index_tp_shard, c.rows.len, c.start });
++            var one: vals.Machine = .{ .a = a, .rank = o.rank };
++            var all: vals.Machine = .{ .a = a, .rank = o.rank, .used = &used };
++            var bare: vals.Machine = .{ .a = a, .rank = o.rank, .used = &used };
++            try read(&one, &s, c.rows, c.start, false, false);
++            try read(&all, &s, c.rows, c.start, true, true);
++            try read(&bare, &s, c.rows, c.start, true, false);
++            try testing.expect(vals.sameReads(one.log.items, all.log.items, c.rows.len, true));
++            var end = c.start;
++            for (c.rows) |n| end += n;
++            try testing.expectEqual(try one.left(end), try all.left(end));
++            // under the forward's own names the same rounds spoil it: the test can tell
++            try testing.expect(!vals.sameReads(one.log.items, bare.log.items, c.rows.len, false));
++        }
++    }
++}
++
++test "layer turns: a renamed program is the program but for the names" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var s: Shape = .{};
++    try served(a, &s);
++    const enc = s.layers[0 .. try ced.decoderStart(&s.cfg) + 1];
++    const plain = try block_prefill.emitReplay(a, &s.cfg, &s.w, s.o, enc, 1024, 4096, .encoder);
++    var off: turns.State = .{};
++    try testing.expectEqual(plain.ptr, (try turns.own(&off, a, plain)).ptr);
++    off.slice_ns = 1;
++    const cs = try turns.own(&off, a, plain);
++    var p: buffers.Plan = .{ .a = a };
++    var q: buffers.Plan = .{ .a = a };
++    try p.add(plain);
++    try q.add(cs);
++    try testing.expectEqual(p.sizes.count(), q.sizes.count());
++    for (p.sizes.keys(), p.sizes.values()) |k, v| {
++        const name = if (turns.crosses(k)) try std.fmt.allocPrint(a, "w." ++ turns.tag ++ "{s}", .{k[2..]}) else k;
++        try testing.expectEqual(@as(?u64, v), if (q.sizes.get(name)) |x| @as(?u64, x) else null);
++    }
++    for (plain, cs) |x, y| try testing.expect(std.mem.eql(u8, x.name, y.name) and x.begin == y.begin and x.args.len == y.args.len and std.meta.eql(x.grid, y.grid));
++    var extra: u64 = 0;
++    for (q.sizes.keys(), q.sizes.values()) |k, v| if (!p.sizes.contains(k)) {
++        extra += v;
++    };
++    std.debug.print("layer turns: a 1,024-row segment's own names take {d} MiB\n", .{extra >> 20});
++    // a workspace's names stay
++    try testing.expect(!turns.crosses("w.k4~x0") and !turns.crosses("w.L2.proj") and turns.crosses("w.x0") and !turns.crosses("L.recv.moe"));
++}
++
++test "layer turns: slices by the time a piece will take, cuts spread over its layers" {
++    var p: turns.Price = .{ .row_ns = 350_000 };
++    const ms = std.time.ns_per_ms;
++    try testing.expectEqual(@as(usize, 1), p.slices(8192, 0, 21)); // off
++    try testing.expectEqual(@as(usize, 1), p.slices(512, 250 * ms, 21)); // 179 ms
++    try testing.expectEqual(@as(usize, 3), p.slices(2048, 250 * ms, 21)); // 717 ms
++    try testing.expectEqual(@as(usize, 11), p.slices(8192, 250 * ms, 21)); // 2,867 ms
++    try testing.expectEqual(@as(usize, 21), p.slices(8192, ms, 21)); // at most a layer a slice
++    var last: usize = 0;
++    for (1..11) |k| {
++        const at = turns.cutLayer(21, 11, k);
++        try testing.expect(at > last and at < 21 and at - last <= 2);
++        last = at;
++    }
++    // half the cost seen for long enough is the price
++    for (0..64) |_| p.saw(8192 * 175_000 / 21 * 2, 8192, 2, 21);
++    try testing.expect(p.row_ns > 174_000 and p.row_ns < 176_100);
++}
+diff --git a/zig/src/families/deepseek_v41/turns_sched_test.zig b/zig/src/families/deepseek_v41/turns_sched_test.zig
+new file mode 100644
+index 0000000000..31f55703b9
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/turns_sched_test.zig
+@@ -0,0 +1,664 @@
++//! TF_DSV41_LAYER_TURNS through the real lane host, lane core, round planner, plan link and cutting code, two ranks.
++//!
++//! What stands in for the Sparks: a rank is a thread with a machine that runs the real programs' calls on values
++//! (pfgroup_test.zig) or, for long replays, only counts them; a writing round is one message and spoils every role a
++//! writing program may use; time is a clock that the measured costs move (many/sim.py, round one's cells).
++const std = @import("std");
++const lanes = @import("lanes");
++const api = @import("engine_api");
++const cuda = @import("cuda");
++const tp = @import("tp");
++const fwd = @import("forward.zig");
++const run = @import("run.zig");
++const block = @import("block.zig");
++const calls = @import("block_calls.zig");
++const pf = @import("forward_prefill.zig");
++const pg = @import("block_prefill_group.zig");
++const fg = @import("forward_prefill_group.zig");
++const turns = @import("turns.zig");
++const block_prefill = @import("block_prefill.zig");
++const vals = @import("pfgroup_test.zig");
++const Config = @import("config.zig").Config;
++const be = lanes.backend;
++const t = std.testing;
++const gpa = t.allocator;
++const ms = std.time.ns_per_ms;
++
++// -- the clock ------------------------------------------------------------------------------------------------------
++
++/// Nanoseconds since the test began: rank 0's thread alone reads and moves it.
++var clock_ns: i96 = 0;
++var clocked: std.Io.VTable = undefined;
++
++fn clockNow(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
++    return .{ .nanoseconds = clock_ns };
++}
++
++fn clockIo() std.Io {
++    clocked = t.io.vtable.*;
++    clocked.now = clockNow;
++    return .{ .userdata = t.io.userdata, .vtable = &clocked };
++}
++
++fn nowS() f64 {
++    return @as(f64, @floatFromInt(clock_ns)) / 1e9;
++}
++
++fn pass(seconds: f64) void {
++    clock_ns += @intFromFloat(@ceil(seconds * 1e9)); // up: a wait until a time ends at or after it
++}
++
++/// A writing round's seconds at 1 to 4 replies; a read piece's, `gr` of today's cost a row in a group (sim.py).
++fn roundS(n: usize) f64 {
++    return ([_]f64{ 0.03245, 0.04159, 0.0500, 0.05763 })[@min(n, 4) - 1];
++}
++fn pieceS(rows: f64) f64 {
++    return if (rows > 2048) rows / 2048 * 0.023 + 0.338e-3 * rows * 0.85 else 0.023 + 0.338e-3 * rows;
++}
++const finish_s = 0.25 + 0.03245;
++
++// -- one rank -------------------------------------------------------------------------------------------------------
++
++/// Messages of the test's own backend beside the forward's: rank 0 sends each before it does the same itself.
++const op_piece: i64 = 7;
++const op_save: i64 = 45;
++const op_restore: i64 = 9;
++const op_round: i64 = 17;
++const op_select: i64 = 16;
++const op_stop: i64 = 4;
++
++const layers = 21;
++/// A program with the layers of a real one and nothing else, for the replays.
++const bare: [layers]calls.Call = blk: {
++    var x: [layers]calls.Call = undefined;
++    for (&x, 0..) |*c, i| c.* = .{ .triton = false, .glue = true, .name = "glue.trace", .args = &.{}, .begin = if (i == 0) .window else .layer };
++    break :blk x;
++};
++
++const Device = struct {
++    link: *tp.planlink.PlanLink,
++    s: *turns.State,
++    /// what this rank did, in order: a running hash and its length
++    did: std.hash.Wyhash = .init(41),
++    count: u64 = 0,
++    /// messages answered inside a cut
++    inside: u64 = 0,
++    /// the reading chat's machine (null: calls are only counted), its members' places
++    m: ?*vals.Machine = null,
++    parts: []const vals.Where = &.{},
++    /// the reading chat's segments so far
++    read: std.ArrayList(vals.Where) = .empty,
++    /// rows of the piece that runs, seconds a layer of it takes (rank 0 moves the clock)
++    layer_s: f64 = 0,
++    buf: std.ArrayList(i64) = .empty,
++    /// the slot whose state is current, as the forward's f.slot
++    slot: i64 = -1,
++
++    fn note(d: *Device, msg: []const i64) void {
++        d.did.update(std.mem.sliceAsBytes(msg));
++        d.count += 1;
++    }
++
++    pub fn leads(d: *const Device) bool {
++        return d.link.rank == 0;
++    }
++    pub fn send(d: *Device, ints: []const i64) anyerror!void {
++        d.note(ints);
++        return d.link.send(ints);
++    }
++    pub fn next(d: *Device) anyerror![]const i64 {
++        const msg = try d.link.recvGrow(gpa, &d.buf);
++        d.note(msg);
++        return msg;
++    }
++    pub fn now(_: *const Device) u64 {
++        return @intCast(clock_ns);
++    }
++    pub fn drain(_: *Device) !void {}
++    pub fn ready(_: *Device, _: []const calls.Call) !void {}
++    pub fn say(_: *const Device, _: turns.Stats) void {}
++
++    pub fn issue(d: *Device, cs: []const calls.Call) anyerror!void {
++        if (d.slot < 0) return error.TurnLostSlot;
++        d.note(&.{ -1, d.slot, @intCast(cs.len) });
++        if (d.leads()) pass(d.layer_s * @as(f64, @floatFromInt(turns.layersOf(cs) - @intFromBool(cs[0].begin == .layer))));
++        if (d.m) |m| if (d.slot == scene.slot) for (cs) |*c| try m.run(c, d.parts[c.member], d.parts);
++    }
++
++    /// The writers' side of a cut: another slot becomes current.
++    pub fn leave(d: *Device) !i64 {
++        const held = d.slot;
++        return held;
++    }
++    pub fn lend(_: *Device) void {}
++    pub fn back(d: *Device, held: i64) anyerror!void {
++        if (d.slot != held) return error.TurnLostSlot;
++    }
++
++    /// What rank 0 did before this rank: inside a cut only a round, or the reading slot again.
++    pub fn op(d: *Device, msg: []const i64) anyerror!void {
++        d.inside += 1;
++        if (msg[0] != op_round and msg[0] != op_select) return error.NotInsideAPiece;
++        return d.apply(msg);
++    }
++
++    fn apply(d: *Device, msg: []const i64) anyerror!void {
++        switch (msg[0]) {
++            op_round => {
++                d.slot = -1; // row mode: no slot is current
++                if (d.m) |m| try m.round();
++            },
++            op_select => d.slot = msg[1],
++            op_save, op_restore => {},
++            op_piece => {
++                d.slot = msg[1];
++                try d.piece(msg[2], msg[3]);
++            },
++            else => return error.BadPlan,
++        }
++    }
++
++    /// A program in slices, or whole with the switch off (turns.window).
++    fn sliced(d: *Device, cs: []const calls.Call, rows: i64) anyerror!void {
++        return if (d.s.on()) turns.slices(d, d.s, cs, @intCast(rows)) else d.issue(cs);
++    }
++
++    /// Prompt rows [start, start + rows) as the forward cuts them: groups of 2,048-row segments, then single ones.
++    fn piece(d: *Device, start: i64, rows: i64) anyerror!void {
++        var at = start;
++        while (at < start + rows) {
++            const left: usize = @intCast(start + rows - at);
++            const g = fg.split(2048, 4, left);
++            const n: i64 = if (g) |x| @intCast(x.total()) else @intCast(@min(left, 2048));
++            d.layer_s = pieceS(@floatFromInt(n)) / layers;
++            if (d.m) |m| {
++                const a = m.a; // the machine keeps the programs' role names
++                const members: []const i64 = if (g) |*x| x.of() else &.{n};
++                d.parts = try vals.placed(a, members, at, 0);
++                m.log.clearRetainingCapacity();
++                if (d.slot == scene.slot) try d.read.appendSlice(a, d.parts);
++                if (d.slot != scene.slot) {
++                    try m.round(); // another chat's rows: what they leave under the forward's names is not this one's
++                    try d.sliced(&bare, n);
++                } else if (g != null) {
++                    try d.sliced(try pg.emitGroup(a, &scene.cfg, &scene.w, scene.o[d.link.rank], false, &vals.enc, members, at), n);
++                    try vals.commit(m, "w." ++ pg.shared_tag, d.parts[d.parts.len - 1]);
++                } else {
++                    const cs = try block_prefill.emitReplay(a, &scene.cfg, &scene.w, scene.o[d.link.rank], &vals.enc, n, at, .encoder);
++                    try d.sliced(try turns.own(d.s, a, cs), n);
++                    try vals.commit(m, "w.", d.parts[0]);
++                }
++            } else try d.sliced(&bare, n);
++            at += n;
++        }
++    }
++};
++
++const scene = struct {
++    /// the slot whose rows the machines run
++    var slot: i64 = 1;
++    var cfg: Config = .{};
++    var w: block.Widths = undefined;
++    /// the programs' options on each rank
++    var o: [2]block.Options = @splat(vals.served);
++};
++
++fn followerLoop(d: *Device, err: *?anyerror) void {
++    while (true) {
++        const msg = d.next() catch |e| {
++            err.* = e;
++            return;
++        };
++        if (msg[0] == op_stop) return;
++        var copy: [8]i64 = undefined;
++        @memcpy(copy[0..msg.len], msg);
++        d.apply(copy[0..msg.len]) catch |e| {
++            err.* = e;
++            return;
++        };
++    }
++}
++
++// -- rank 0's backend: the lane core's fake target, its pieces and rounds on the device ----------------------------------
++
++const Card = struct {
++    fake: lanes.fake.Fake,
++    inner: be.Backend = undefined,
++    vt: be.Backend.VTable = undefined,
++    d: Device,
++    slots: [4]?*lanes.Stream = @splat(null),
++    reading: i64 = -1,
++    /// true while a piece runs: a round then is inside a cut
++    in_piece: bool = false,
++    inside_rounds: u64 = 0,
++    pieces: u64 = 0,
++    /// rounds of 1 to 4 replies in the first 700 s
++    windows: [4]u64 = @splat(0),
++    /// called in the `at`-th round inside a cut
++    hook: ?struct { at: u64, ctx: *anyopaque, run: *const fn (ctx: *anyopaque) void } = null,
++    saves: u64 = 0,
++    /// whose requests come when the clock has reached their time, inside a piece too
++    clients: ?*Rig = null,
++    /// spoiled: the reading slot is not made current after a cut
++    forget: bool = false,
++
++    fn backend(c: *Card) be.Backend {
++        c.inner = c.fake.pieceBackend();
++        c.vt = c.inner.vtable.*;
++        c.vt.begin = begin;
++        c.vt.piece = piece;
++        c.vt.resume_piece = resumePiece;
++        c.vt.finish = finish;
++        c.vt.verify = verify;
++        c.vt.release = release;
++        return .{ .ptr = &c.fake, .vtable = &c.vt, .chunk_invariant = true };
++    }
++
++    fn self(ptr: *anyopaque) *Card {
++        const f: *lanes.fake.Fake = @ptrCast(@alignCast(ptr));
++        return @alignCast(@fieldParentPtr("fake", f));
++    }
++
++    fn slotOf(c: *Card, s: *lanes.Stream) i64 {
++        for (c.slots, 0..) |x, i| if (x == s) return @intCast(i);
++        return -1;
++    }
++
++    fn begin(ptr: *anyopaque, s: *lanes.Stream) anyerror!be.Backend.Begun {
++        const c = self(ptr);
++        if (c.in_piece) return error.NotInsideAPiece;
++        const free = for (&c.slots) |*x| {
++            if (x.* == null) break x;
++        } else return error.NoSlot;
++        free.* = s;
++        try c.d.send(&.{ op_restore, c.slotOf(s) });
++        return c.inner.vtable.begin.?(ptr, s);
++    }
++
++    fn piece(ptr: *anyopaque, s: *lanes.Stream, start: u64, end: u64, save: bool) anyerror!void {
++        const c = self(ptr);
++        const slot = c.slotOf(s);
++        c.reading = slot;
++        c.pieces += 1;
++        const msg = [_]i64{ op_piece, slot, @intCast(start), @intCast(end - start) };
++        try c.d.send(&msg);
++        c.in_piece = true;
++        defer c.in_piece = false;
++        try c.d.apply(&msg);
++        try c.inner.vtable.piece.?(ptr, s, start, end, save);
++        if (save) {
++            c.saves += 1;
++            try c.d.send(&.{ op_save, slot });
++        }
++    }
++
++    fn resumePiece(ptr: *anyopaque) anyerror!void {
++        const c = self(ptr);
++        if (c.forget) return;
++        const msg = [_]i64{ op_select, c.reading };
++        try c.d.send(&msg);
++        return c.d.apply(&msg);
++    }
++
++    fn finish(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
++        const c = self(ptr);
++        if (c.in_piece) return error.NotInsideAPiece;
++        pass(finish_s);
++        return c.inner.vtable.finish.?(ptr, s);
++    }
++
++    fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
++        const c = self(ptr);
++        var msg: [2 + 4]i64 = undefined;
++        msg[0] = op_round;
++        msg[1] = @intCast(windows.len);
++        for (windows, msg[2..][0..windows.len]) |w, *x| x.* = c.slotOf(w.stream);
++        try c.d.send(msg[0 .. 2 + windows.len]);
++        try c.d.apply(msg[0 .. 2 + windows.len]);
++        pass(roundS(windows.len));
++        if (nowS() < 700) c.windows[windows.len - 1] += 1;
++        if (c.in_piece) {
++            c.inside_rounds += 1;
++            if (c.clients) |x| try x.arrivals();
++            if (c.hook) |h| if (h.at == c.inside_rounds) h.run(h.ctx);
++        }
++        return c.inner.vtable.verify(ptr, windows, out);
++    }
++
++    fn release(ptr: *anyopaque, s: *lanes.Stream) void {
++        const c = self(ptr);
++        for (&c.slots) |*x| if (x.* == s) {
++            x.* = null;
++        };
++        c.inner.vtable.release(ptr, s);
++    }
++};
++
++// -- the rig --------------------------------------------------------------------------------------------------------
++
++const Chat = struct {
++    at_s: f64 = 0,
++    prompt: usize,
++    out: u32,
++    request: api.Request = undefined,
++    submitted: bool = false,
++    tokens: usize = 0,
++    first_s: f64 = 0,
++    last_s: f64 = 0,
++    gap_s: f64 = 0,
++    end_s: f64 = 0,
++    done: ?api.Reason = null,
++
++    fn event(ctx: *anyopaque, _: api.Id, e: *const api.Event) void {
++        const c: *Chat = @ptrCast(@alignCast(ctx));
++        const now = nowS();
++        switch (e.*) {
++            .tokens => |x| {
++                if (c.tokens == 0) c.first_s = now else c.gap_s = @max(c.gap_s, now - c.last_s);
++                c.tokens += x.len;
++                c.last_s = now;
++            },
++            .finished => |f| {
++                c.done = f.reason;
++                c.end_s = now;
++            },
++            else => {},
++        }
++    }
++};
++
++const Rig = struct {
++    cfg: lanes.Config,
++    ticks: lanes.fake.FixedClock = .{},
++    core: lanes.Engine,
++    host: api.LaneHost,
++    card: Card,
++    driver: cuda.Driver,
++    runner: run.Runner,
++    fcfg: Config = .{},
++    widths: block.Widths = .{},
++    f: fwd.Forward,
++    state: pf.State = .{},
++    target: @import("target.zig").GpuTarget,
++    sched: @import("sched_host.zig").SchedHost,
++    links: [2]tp.planlink.PlanLink,
++    other: Device,
++    other_turns: turns.State,
++    other_err: ?anyerror = null,
++    thread: std.Thread,
++    words: []u32,
++    due: []Chat = &.{},
++
++    const Options = struct { turned: bool = true, group: u64 = 8192, lanes: u32 = 4, machines: ?*[2]vals.Machine = null, forget: bool = false, short: u64 = 512 };
++
++    fn init(r: *Rig, o: Options) !void {
++        clock_ns = 0;
++        r.other_err = null;
++        r.due = &.{};
++        r.ticks = .{};
++        r.fcfg = .{};
++        r.widths = .{};
++        r.state = .{};
++        r.words = try gpa.alloc(u32, 200_001);
++        for (r.words, 0..) |*x, i| x.* = @intCast(i % 90);
++// a guess costs next to nothing, so every round of every reply holds one (the rounds' seconds are the clock's, roundS)
++        var costs: [16]lanes.config.Cost = undefined;
++        for (&costs, 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 32 + 0.01 * @as(f64, @floatFromInt(w)) };
++        r.cfg = try lanes.Config.init(gpa, .{ .exact_width = 16, .copy_drafts = false, .gpu_tokens = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 1, .window_costs = &costs, .shared_costs = &costs, .mtp_step_ms = 0.01, .hidden_rows = true, .batch_rows = 32, .max_streams = 4, .draft_streams = true, .join_tail = false }, 16, 15);
++        r.links = try linked();
++        r.driver = @import("load_mock.zig").init();
++        r.runner = .{ .gpa = gpa, .d = &r.driver, .stream = .{ .d = &r.driver, .handle = null }, .kernels = undefined, .triton = undefined, .weights = undefined };
++        r.f = fwd.Forward.init(gpa, &r.fcfg, &r.widths, .{}, &r.runner, undefined);
++        r.f.prefill_state = &r.state;
++        r.target = .{ .f = &r.f, .defer_release = true };
++        r.state.turns.slice_ns = if (o.turned) 250 * ms else 0;
++        r.other_turns = .{ .slice_ns = r.state.turns.slice_ns };
++        // replies whose tokens hang on their place alone, one guess a round and always right: two tokens a round (the served build: 2.1)
++        r.card = .{ .fake = .{ .gpa = gpa, .cycle_after = 0, .head_accepts = 9 }, .d = .{ .link = &r.links[0], .s = &r.state.turns } };
++        r.card.forget = o.forget;
++        r.other = .{ .link = &r.links[1], .s = &r.other_turns };
++        if (o.machines) |m| {
++            r.card.d.m = &m[0];
++            r.other.m = &m[1];
++        }
++        r.core = lanes.Engine.init(gpa, &r.cfg, r.card.backend(), r.ticks.clock());
++        r.host = api.LaneHost.init(gpa, clockIo(), &r.core, .{ .lanes = o.lanes });
++        r.sched = .init(gpa, clockIo(), &r.target, .{ .sessions = true, .share = 0.5, .rows = 2048, .alone_rows = o.group, .decode_rows = 1024, .short = o.short, .turns = o.turned, .debt_bound = true });
++        r.host.rounds = r.sched.rounds();
++        r.thread = try std.Thread.spawn(.{}, followerLoop, .{ &r.other, &r.other_err });
++    }
++
++    fn linked() ![2]tp.planlink.PlanLink {
++        const listener = try tp.bootstrap.testListener();
++        defer tp.sock.close(listener.fd);
++        const deadline = tp.sock.nowNs() + 5 * std.time.ns_per_s;
++        const there = try tp.sock.connect("localhost", listener.port, deadline);
++        var a: [tp.planlink.max_ranks]tp.sock.Fd = @splat(-1);
++        var b = a;
++        a[1] = try tp.sock.accept(listener.fd, deadline);
++        b[0] = there;
++        return .{ .init(0, 2, a), .init(1, 2, b) };
++    }
++
++    /// Both ranks stopped; what each did is the same, in the same order.
++    fn deinit(r: *Rig) !void {
++        api.Rounds.Test.close(&r.host);
++        r.card.d.send(&.{op_stop}) catch {};
++        r.thread.join();
++        r.host.stop();
++        r.core.deinit();
++        r.sched.deinit();
++        r.card.fake.deinit();
++        r.cfg.deinit(gpa);
++        r.f.arena.deinit();
++        r.card.d.buf.deinit(gpa);
++        r.other.buf.deinit(gpa);
++        for (&r.links) |*l| l.close();
++        gpa.free(r.words);
++        try t.expectEqual(@as(?anyerror, null), r.other_err);
++        try t.expectEqual(r.card.d.count, r.other.count);
++        try t.expectEqual(r.card.d.did.final(), r.other.did.final());
++        try t.expectEqual(r.state.turns.stats.cuts, r.other_turns.stats.cuts);
++    }
++
++    fn submit(r: *Rig, id: api.Id, c: *Chat) !void {
++        c.request = .{ .prompt = r.words[0..c.prompt], .max_tokens = c.out };
++        c.submitted = true;
++        try r.host.engine().submit(id, &c.request, .{ .ctx = c, .event = Chat.event });
++    }
++
++    /// Rounds until every chat has ended; each is submitted when the clock reaches its time.
++    fn serve(r: *Rig, chats: []Chat) !void {
++        r.due = chats;
++        r.card.clients = r;
++        while (true) {
++            try r.arrivals();
++            var left = false;
++            var next: f64 = std.math.inf(f64);
++            for (chats) |*c| {
++                if (!c.submitted) next = @min(next, c.at_s);
++                left = left or c.done == null;
++            }
++            if (!left) return;
++            if (r.other_err) |e| return e;
++            if (!try r.step()) {
++                if (next == std.math.inf(f64)) return error.Stuck;
++                pass(next - nowS());
++            }
++        }
++    }
++
++    fn arrivals(r: *Rig) anyerror!void {
++        for (r.due, 1..) |*c, id| if (!c.submitted and c.at_s <= nowS()) try r.submit(id, c);
++    }
++
++    fn step(r: *Rig) !bool {
++        api.Rounds.Test.cancels(&r.host);
++        return api.Rounds.Test.step(&r.host);
++    }
++};
++
++test "layer turns: a short prompt that arrives beside a long one cuts the writers' turns short and gets a round of today's size" {
++    // TF_DSV41_BATCH_SHORT=2048, as the arm sets it; sim_replay.py: 2.8 and 1.94 s (4.99 and 3.82 when the writers are paid in full first)
++    var chats = [_]Chat{ .{ .prompt = 3000, .out = 4000 }, .{ .at_s = 1, .prompt = 120000, .out = 50 }, .{ .at_s = 12, .prompt = 600, .out = 50 }, .{ .at_s = 24, .prompt = 600, .out = 50 } };
++    var r: Rig = undefined;
++    try r.init(.{ .short = 2048 });
++    r.serve(&chats) catch |e| {
++        r.deinit() catch {};
++        return e;
++    };
++    try r.deinit();
++    for (chats) |c| try t.expectEqual(@as(?api.Reason, .length), c.done);
++    for (chats[2..], [_]f64{ 2.8, 1.94 }) |c, sim| {
++        std.debug.print("short prompt: first token after {d:.2} s (sim {d:.2})\n", .{ c.first_s - c.at_s, sim });
++        try t.expectApproxEqAbs(sim, c.first_s - c.at_s, 0.6); // two slices: the arrival's place in the piece
++    }
++}
++
++const What = enum { nothing, cancel_writer, cancel_reader, fail_round, arrive };
++const Scene = struct { r: *Rig, what: What, chat: *Chat };
++
++fn sceneHook(ctx: *anyopaque) void {
++    const s: *Scene = @ptrCast(@alignCast(ctx));
++    switch (s.what) {
++        .nothing => {},
++        .cancel_writer => s.r.host.engine().cancel(1),
++        .cancel_reader => s.r.host.engine().cancel(2),
++        .fail_round => s.r.card.fake.fail_round = s.r.card.fake.rounds + 1,
++        .arrive => s.r.submit(3, s.chat) catch unreachable,
++    }
++}
++
++/// What a scene left: the read prompt's state on both ranks (equal, or the scene fails) and how the chats ended.
++const Played = struct { state: u64, alone: u64, segments: usize, chats: [3]Chat, inside: u64, cuts: u64, saves: u64 };
++
++/// A chat writes `out` tokens; another's 16,385 are read on machines that run the real programs, in groups cut between
++/// layers; `what` happens in the third writing round inside the first group. `rows`: how far the prompt is read.
++fn play(a: std.mem.Allocator, what: What, out: u32, slots: u32, rows: i64) !Played {
++    scene.w = try vals.widths(a);
++    var other = std.heap.ArenaAllocator.init(gpa); // the ranks are two threads
++    defer other.deinit();
++    var m = [_]vals.Machine{ .{ .a = a }, .{ .a = other.allocator(), .rank = 1 } };
++    var chats = [_]Chat{ .{ .prompt = 17, .out = out }, .{ .prompt = 16385, .out = 4 }, .{ .prompt = 40, .out = 4 } };
++    var r: Rig = undefined;
++    try r.init(.{ .machines = &m, .lanes = slots });
++    var s: Scene = .{ .r = &r, .what = what, .chat = &chats[2] };
++    r.card.hook = .{ .at = 3, .ctx = &s, .run = sceneHook };
++    playOut(&r, &chats, what) catch |e| {
++        r.deinit() catch {};
++        return e;
++    };
++    const p: Played = .{ .state = 0, .alone = 0, .segments = r.card.d.read.items.len, .chats = chats, .inside = r.card.inside_rounds, .cuts = r.state.turns.stats.cuts, .saves = r.card.saves };
++    try r.deinit();
++    var x = p;
++    // the same segments one after another, nobody writing: from the prompt's first row to `rows` without a gap
++    var at: i64 = 0;
++    for (r.card.d.read.items) |part| {
++        try t.expectEqual(at, part.start);
++        at += part.n;
++    }
++    try t.expectEqual(rows, at);
++    // (with the split mixing the ranks hold different halves, so each is compared with itself)
++    for ([_]u32{ 1, 0 }) |rank| {
++        var whole: vals.Machine = .{ .a = a, .rank = rank };
++        var o = scene.o[rank];
++        o.pf_group_side = false;
++        try vals.runSingly(&whole, &scene.cfg, &scene.w, o, r.card.d.read.items, false);
++        x.alone = try whole.left(rows);
++        x.state = try m[rank].left(rows);
++        if (rank == 1) try t.expectEqual(x.alone, x.state);
++    }
++    return x;
++}
++
++fn playOut(r: *Rig, chats: *[3]Chat, what: What) !void {
++    try r.submit(1, &chats[0]);
++    for (0..3) |_| _ = try r.step();
++    try t.expect(chats[0].tokens > 0); // it writes
++    try r.submit(2, &chats[1]);
++    for (0..5000) |_| {
++        if (r.other_err) |e| return e;
++        if (chats[0].done != null and chats[1].done != null and (what != .arrive or chats[2].done != null)) return;
++        _ = try r.step();
++    }
++    return error.Stuck;
++}
++
++test "layer turns: a prompt read in turns leaves on both ranks the state it leaves alone, whatever happens in a turn" {
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const plain = try play(a, .nothing, 4000, 4, 16384);
++    try t.expectEqual(plain.alone, plain.state);
++    try t.expectEqual(@as(usize, 8), plain.segments); // two groups of four
++    try t.expect(plain.cuts >= 10 and plain.inside >= plain.cuts and plain.saves == 1);
++    // a writing chat's client leaves in a turn: it ends there, long before its reply would, and the prompt is read on
++    const left = try play(a, .cancel_writer, 4000, 4, 16384);
++    try t.expectEqual(left.alone, left.state);
++    try t.expectEqual(@as(?api.Reason, .cancelled), left.chats[0].done);
++    try t.expectEqual(@as(?api.Reason, .length), left.chats[1].done);
++    try t.expectEqual(@as(u64, 3), left.inside);
++    // the writer's reply ends in a turn: its slot is free, and the one lane it held takes the chat that came meanwhile, after the piece
++    const freed = try play(a, .arrive, 24, 2, 16384);
++    try t.expectEqual(freed.alone, freed.state);
++    for (freed.chats) |c| try t.expectEqual(@as(?api.Reason, .length), c.done);
++    try t.expectEqual(@as(usize, 24), freed.chats[0].tokens);
++    // a chat that comes in a turn while lanes are free: admitted (its session restored) between the two groups, never in one
++    const came = try play(a, .arrive, 4000, 4, 16384);
++    try t.expectEqual(came.alone, came.state);
++    try t.expectEqual(@as(?api.Reason, .length), came.chats[2].done);
++    // a writing round that fails in a turn takes the writer with it, not the prompt
++    const failed = try play(a, .fail_round, 4000, 4, 16384);
++    try t.expectEqual(failed.alone, failed.state);
++    try t.expectEqual(@as(?api.Reason, .failed), failed.chats[0].done);
++    try t.expectEqual(@as(?api.Reason, .length), failed.chats[1].done);
++}
++
++test "layer turns with TF_DSV41_PF_GROUP_SIDE, MHC_PF_SPLIT, _FUSED, PF_ATTN_OWN and INDEX_TP_SHARD: each rank keeps the state it leaves alone" {
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    defer scene.o = @splat(vals.served);
++    for ([_]bool{ false, true }) |on| {
++        for (&scene.o, 0..) |*o, rank| {
++            o.* = vals.halves(vals.beside, @intCast(rank), on, on);
++            o.index_tp_shard = on;
++        }
++        // whole groups, then a short prompt that comes in a turn: groups and single segments
++        for ([_]What{ .nothing, .arrive }) |what| {
++            const p = try play(a, what, 4000, 4, 16384);
++            try t.expectEqual(p.alone, p.state);
++            try t.expect(p.cuts > 0 and p.inside >= p.cuts);
++        }
++    }
++}
++
++test "layer turns: a prompt whose client leaves in a turn is read to the piece's end, then dropped; the writer goes on" {
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const p = try play(a, .cancel_reader, 400, 4, 8192);
++    try t.expectEqual(p.alone, p.state);
++    try t.expectEqual(@as(?api.Reason, .cancelled), p.chats[1].done);
++    try t.expectEqual(@as(?api.Reason, .length), p.chats[0].done);
++    try t.expectEqual(@as(usize, 400), p.chats[0].tokens);
++}
++
++test "layer turns: a cut that leaves another slot current stops the piece on both ranks" {
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    scene.w = try vals.widths(arena.allocator());
++    var twin = std.heap.ArenaAllocator.init(gpa);
++    defer twin.deinit();
++    var m = [_]vals.Machine{ .{ .a = arena.allocator() }, .{ .a = twin.allocator(), .rank = 1 } };
++    var chats = [_]Chat{ .{ .prompt = 17, .out = 400 }, .{ .prompt = 16385, .out = 4 }, .{ .prompt = 40, .out = 4 } };
++    var r: Rig = undefined;
++    try r.init(.{ .machines = &m, .forget = true });
++    playOut(&r, &chats, .nothing) catch {};
++    const other = blk: {
++        r.deinit() catch {};
++        break :blk r.other_err;
++    };
++    try t.expectEqual(@as(?anyerror, error.TurnLostSlot), other);
++    try t.expectEqual(@as(?api.Reason, .failed), chats[1].done);
++}
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index a63b56e7d9..a67fefbb13 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -98,6 +98,8 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_PF_TBO", "1" },
+         .{ "TF_DSV41_PF_GROUP", "4" },
+         .{ "TF_DSV41_PF_GROUP_SIDE", "1" },
++        .{ "TF_DSV41_LAYER_TURNS", "250" },
++        .{ "TF_DSV41_DEBT_BOUND", "1" },
+         .{ "TF_DSV41_INDEX_BOUND", "1" },
+         .{ "TF_DSV41_INDEX_TP_SHARD", "1" },
+         .{ "TF_DSV41_X3LD_EPI", "1" },
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index f37d159de5..a8238652eb 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -108,6 +108,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_R1", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFETCH_AHEAD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFETCH_LATE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1 needs TF_DSV41_PREFETCH_AHEAD=1: the next piece's Engram rows are asked for behind this piece's launches)" },
++    .{ .name = "TF_DSV41_LAYER_TURNS", .scope = .dsv41, .kind = .u32, .trim = " ", .max = 5000, .forms = "milliseconds from 0 (off) to 5000 (a prompt piece beside a writing stream is cut between layers every so many ms and the writers get their rounds; needs TF_DSV41_PREFILL=replay and TF_DSV41_PREFILL_PIECES=1, not TF_DSV41_PF_TBO, TF_DSV41_PF_OVERLAP_SITE or TF_DSV41_KV_SPLIT)" },
++    .{ .name = "TF_DSV41_DEBT_BOUND", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1: a stream that starts to write is owed only the last prompt piece's time, not all that was read before it)" },
+     .{ .name = "TF_DSV41_KV_NORM_STORE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SKIP_CLEAN_SYNC", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FLOAT_LINEAR", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },

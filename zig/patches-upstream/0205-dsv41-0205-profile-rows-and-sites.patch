@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:36:51 +0000
+Subject: [PATCH] dsv41 0205: TF_DSV41_PROFILE keeps rows and weight sites
+ apart
+
+One dense kernel serves six projections; its line now names the rows and the weights, so each can be
+set against its bytes. The profiler is off unless its path is set.
+---
+ zig/src/families/deepseek_v41/profile.zig | 73 +++++++++++++++++++++--
+ 1 file changed, 67 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/profile.zig b/zig/src/families/deepseek_v41/profile.zig
+index 7ae7db41de..ccb133383d 100644
+--- a/zig/src/families/deepseek_v41/profile.zig
++++ b/zig/src/families/deepseek_v41/profile.zig
+@@ -11,8 +11,8 @@ pub const Profile = struct {
+     d: *const cuda.Driver,
+     path: []const u8,
+     events: std.ArrayList(cuda.Event) = .empty,
+-    /// this window's calls: name and the index of its start event
+-    open: std.ArrayList(struct { name: []const u8, at: usize }) = .empty,
++    /// this window's calls (they outlive it: `end` reads their names and sites) and the index of each one's start event
++    open: std.ArrayList(struct { call: *const calls.Call, at: usize }) = .empty,
+     used: usize = 0,
+     totals: std.StringArrayHashMapUnmanaged(Total) = .empty,
+     windows: u64 = 0,
+@@ -121,7 +121,7 @@ pub const Profile = struct {
+     pub fn before(p: *Profile, s: cuda.Stream, c: *const calls.Call) !void {
+         const at = p.used;
+         try (try p.event()).record(s);
+-        try p.open.append(p.gpa, .{ .name = c.name, .at = at });
++        try p.open.append(p.gpa, .{ .call = c, .at = at });
+     }
+ 
+     /// After a call: its end event.
+@@ -144,13 +144,16 @@ pub const Profile = struct {
+             p.wall_ns += wall;
+             p.windows += 1;
+         }
++        const rows = rowsOf(p.open.items);
++        var kb: [256]u8 = undefined;
+         for (p.open.items) |o| {
++            const key = try keyOf(&kb, o.call, if (p.prefill) null else rows);
+             const ms = try p.events.items[o.at].elapsedMs(p.events.items[o.at + 1]);
+             const ns: u64 = @intFromFloat(@max(0.0, ms) * 1e6);
+-            const g = try map.getOrPut(p.gpa, o.name);
++            const g = try map.getOrPut(p.gpa, key);
+             if (!g.found_existing) {
+-                errdefer map.swapRemoveAt(g.index); // the key still borrows the window's name until dupe succeeds
+-                g.key_ptr.* = try p.gpa.dupe(u8, o.name);
++                errdefer map.swapRemoveAt(g.index); // the key still borrows the stack text until dupe succeeds
++                g.key_ptr.* = try p.gpa.dupe(u8, key);
+                 g.value_ptr.* = .{};
+             }
+             g.value_ptr.calls += 1;
+@@ -193,6 +196,64 @@ pub const Profile = struct {
+     }
+ };
+ 
++/// The window's rows: the first dimension of the residual streams ("w.x0" / "w.x1"); null when no call names them.
++fn rowsOf(open: anytype) ?i64 {
++    for (open) |o| for (o.call.args) |n| switch (n.arg) {
++        .t => |t| switch (t.role) {
++            .buf => |b| if (b.len == 4 and std.mem.startsWith(u8, b, "w.x") and t.shape.len == 2) return t.shape[0],
++            else => {},
++        },
++        else => {},
++    };
++    return null;
++}
++
++/// The first weight an argument names, without its layer: "s.L12.attn.wq_b.lanes" -> "attn.wq_b.lanes".
++fn siteOf(args: []const calls.Arg) ?[]const u8 {
++    for (args) |a| switch (a) {
++        .t => |t| {
++            const role = switch (t.role) {
++                .weight => |w| w,
++                .buf => |b| if (std.mem.startsWith(u8, b, "s.")) b[2..] else continue,
++                else => continue,
++            };
++            if (role.len < 2 or role[0] != 'L' or !std.ascii.isDigit(role[1])) return role;
++            const dot = std.mem.indexOfScalar(u8, role, '.') orelse return role;
++            return role[dot + 1 ..];
++        },
++        .list => |l| if (siteOf(l)) |s| return s,
++        else => {},
++    };
++    return null;
++}
++
++/// A call's line in the report: "<rows>r <kernel> <weight site>", so one kernel's sites and row counts stay apart.
++fn keyOf(buf: []u8, c: *const calls.Call, rows: ?i64) ![]const u8 {
++    var w: std.Io.Writer = .fixed(buf);
++    if (rows) |r| try w.print("{d:0>2}r ", .{@as(u64, @intCast(r))});
++    try w.writeAll(c.name);
++    if (c.side) try w.writeAll(" (side)");
++    for (c.args) |n| if (siteOf(&.{n.arg})) |s| {
++        try w.print(" {s}", .{s});
++        break;
++    };
++    return w.buffered();
++}
++
++test "profile: a call's line names its rows, kernel and weight site, the layer left out" {
++    const t = std.testing;
++    const x: calls.Arg = .{ .t = .{ .role = .{ .buf = "w.x0" }, .dt = .bf16, .shape = &.{ 6, 20480 }, .stride = &.{ 20480, 1 } } };
++    const w: calls.Arg = .{ .t = .{ .role = .{ .buf = "s.L12.attn.wq_b.lanes" }, .dt = .i32, .shape = &.{4}, .stride = &.{1} } };
++    const g: calls.Arg = .{ .t = .{ .role = .{ .weight = "L3.moe.gate" }, .dt = .bf16, .shape = &.{4}, .stride = &.{1} } };
++    const a: calls.Call = .{ .triton = false, .name = "tf_dsv41_dense3_v1.linear", .args = &.{ .{ .arg = .{ .i = 2 } }, .{ .arg = .{ .list = &.{ x, w } } } } };
++    const b: calls.Call = .{ .triton = false, .name = "tf_dsv41_router_gemv_v2.route", .args = &.{ .{ .arg = x }, .{ .arg = g } } };
++    const open = [_]struct { call: *const calls.Call, at: usize }{ .{ .call = &a, .at = 0 }, .{ .call = &b, .at = 2 } };
++    var buf: [256]u8 = undefined;
++    try t.expectEqual(@as(?i64, 6), rowsOf(&open));
++    try t.expectEqualStrings("06r tf_dsv41_router_gemv_v2.route moe.gate", try keyOf(&buf, &b, 6));
++    try t.expectEqualStrings("tf_dsv41_dense3_v1.linear attn.wq_b.lanes", try keyOf(&buf, &a, null));
++}
++
+ fn nowNs() u64 {
+     var ts: std.c.timespec = undefined;
+     _ = std.c.clock_gettime(.MONOTONIC, &ts);

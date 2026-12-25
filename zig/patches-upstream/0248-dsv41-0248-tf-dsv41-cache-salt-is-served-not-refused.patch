@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:45:28 -0500
+Subject: [PATCH 248/248] dsv41 0248: TF_DSV41_CACHE_SALT is served, not
+ refused
+
+With 0246 alone a request that carries cache_salt is refused with 400: the lane host asked its own stores whether they key by salt and lost the
+engine's yes. The switch is off by default. The new test goes through the host and the server.
+---
+ zig/src/core/lane_host.zig           |  4 ++--
+ zig/src/server/share_served_test.zig | 18 ++++++++++++++++++
+ 2 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index e297e6e86c..4cfed0760a 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -216,8 +216,8 @@ pub const LaneHost = struct {
+         const h = self(ctx);
+         var i = h.info_;
+         i.prompt_cache = i.prompt_cache or h.share_store != null;
+-        // Its store uses the cache key; Recall skips salted requests.
+-        i.cache_salt = h.cache != null or (if (h.share_store) |x| x.salted else false);
++        // Its store uses the cache key; Recall skips salted requests. A family that keys its own store by salt has said so itself.
++        i.cache_salt = i.cache_salt or h.cache != null or (if (h.share_store) |x| x.salted else false);
+         return i;
+     }
+ 
+diff --git a/zig/src/server/share_served_test.zig b/zig/src/server/share_served_test.zig
+index c1ec926aa0..baf1bfaafe 100644
+--- a/zig/src/server/share_served_test.zig
++++ b/zig/src/server/share_served_test.zig
+@@ -68,3 +68,21 @@ test "share served: a share store's host offers a prompt cache, so chats render
+     try t.expect(starts.len >= 3); // the user's, the reply's and the next user's
+     try t.expect(std.sort.isSorted(u32, starts, {}, std.sort.asc(u32)) and starts[0] > 0);
+ }
++
++test "cache_salt served: a family that keys its own store by salt (no host cache, no share store) keeps its yes, and a salted chat is taken" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const alloc = arena.allocator();
++    var cfg = try lanes.Config.init(t.allocator, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(t.allocator);
++    var target: lanes.fake.Fake = .{ .gpa = t.allocator };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(t.allocator, &cfg, target.backend(), clock.clock());
++    defer core.deinit();
++    var host = api.LaneHost.init(t.allocator, t.io, &core, .{ .lanes = 1, .context_window = 4096, .prompt_cache = true, .cache_salt = true });
++    try host.start();
++    defer host.stop();
++    try t.expect(host.engine().info().cache_salt); // DeepSeek V4.1 with TF_DSV41_CACHE_SALT=1
++    _ = try render(alloc, host.engine(), true);
++}

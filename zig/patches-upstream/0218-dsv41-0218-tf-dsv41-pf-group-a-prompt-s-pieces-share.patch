@@ -1,0 +1,1865 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:07:44 -0500
+Subject: [PATCH 218/247] dsv41 0218: TF_DSV41_PF_GROUP, a prompt's pieces
+ share one expert pass a layer
+
+Up to that many 2,048-row pieces of one prompt that is read alone go through a layer together: attention and mixing piece by piece, the experts once
+over all their rows. A well-filled expert is decoded once instead of four times. After BeastLlama's group order (random-llama, Apache-2.0).
+In 16 bits the bytes are those of the pieces read one after another; with PF_MOE_FP8 the rounding is that of 8-bit reading and no other.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/build/dsv41_state.zig                     |   2 +
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ zig/src/families/deepseek_v41/block_calls.zig |   1 +
+ .../deepseek_v41/block_prefill_emit.zig       |  15 +-
+ .../deepseek_v41/block_prefill_group.zig      | 210 ++++++
+ .../deepseek_v41/block_prefill_moe.zig        |  76 ++-
+ .../deepseek_v41/engram_rows_darwin.zig       |   5 +-
+ .../deepseek_v41/engram_rows_linux.zig        |   5 +-
+ .../deepseek_v41/engram_rows_test.zig         |  47 ++
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../families/deepseek_v41/forward_prefill.zig |  49 +-
+ .../deepseek_v41/forward_prefill_glue.zig     |  11 +-
+ .../deepseek_v41/forward_prefill_group.zig    | 136 ++++
+ .../deepseek_v41/forward_prefill_k4.zig       |   5 +-
+ zig/src/families/deepseek_v41/gm2pf.zig       |  31 +-
+ .../deepseek_v41/kernels_replay_experts.zig   |  15 +-
+ zig/src/families/deepseek_v41/kv/sched.zig    |   4 +
+ .../deepseek_v41/kv/sched_crash_test.zig      |  29 +
+ .../families/deepseek_v41/pfgroup_test.zig    | 611 ++++++++++++++++++
+ zig/src/families/deepseek_v41/sched_host.zig  |   1 +
+ zig/src/families/deepseek_v41/serve_knobs.zig |   5 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   9 +
+ zig/src/families/deepseek_v41/state_test.zig  |   1 +
+ zig/src/families/deepseek_v41/target.zig      |   2 +-
+ .../families/deepseek_v41/whole_prefill.zig   |   9 +-
+ zig/src/platform/environment_deepseek.zig     |   1 +
+ .../platform/environment_deepseek_test.zig    |   3 +
+ 29 files changed, 1236 insertions(+), 53 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/block_prefill_group.zig
+ create mode 100644 zig/src/families/deepseek_v41/forward_prefill_group.zig
+ create mode 100644 zig/src/families/deepseek_v41/pfgroup_test.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index f04e973139..e8a9234224 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -511,6 +511,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_PF_DENSE` | tool, test | other |
+ | `TF_DSV41_PF_DENSE_CFG` | tool, test | other |
+ | `TF_DSV41_PF_DENSE_TABLE` | tool, test | loads |
++| `TF_DSV41_PF_GROUP` | tool, test | other |
+ | `TF_DSV41_PF_OVERLAP` | tool, test | other |
+ | `TF_DSV41_PF_OVERLAP_SITE` | tool, test | other |
+ | `TF_DSV41_PF_TBO` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index ba76cc71ad..974361c504 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -666,6 +666,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_DENSE_CFG` | configuration id 0-7, optionally followed by group 1-1024 (default 8) |
+ | `TF_DSV41_PF_OVERLAP` | a whole count 0..8 (default 0) |
+ | `TF_DSV41_MHC_SITE_ROWS` | a whole count 0 or 256..4096, a multiple of 16 (default 0) |
++| `TF_DSV41_PF_GROUP` | a whole count 0 or 2..4 (default 0): while one prompt is read and nothing else runs, this many pieces of 2,048 rows go through a layer together: attention, KV store, index and mHC a piece at a time as before, the routed experts once for all, so their weights leave memory once. The same bits with the same expert kernels. Takes about 1.3 GiB while such a prompt is read (4 pieces; 1.0 with `TF_DSV41_PF_MOE_FP8=1`); if that would leave less than `TF_DSV41_PF_WS_FLOOR_GIB` on a rank, the pieces run one at a time. Needs `TF_DSV41_PREFILL=replay` and `TF_DSV41_GM_V2=1`; not with `TF_DSV41_PF_4K`, `TF_DSV41_PF_TBO` or `TF_DSV41_PF_OVERLAP` |
+ | `TF_DSV41_PF_TBO_GM_SMS` | a whole count 0 or 8..48 (default 0) |
+ | `TF_DSV41_STREAM_RB` | a whole count 0 / 1 / 2 / 4 (default 0) |
+ | `TF_DSV41_MHC_PFDEC` | a whole count 0..64 (default 0) |
+diff --git a/zig/build/dsv41_state.zig b/zig/build/dsv41_state.zig
+index 780b63b551..f6c9975527 100644
+--- a/zig/build/dsv41_state.zig
++++ b/zig/build/dsv41_state.zig
+@@ -22,6 +22,8 @@ pub fn steps(b: *std.Build) void {
+         } else {
+             const fwd_step = b.step("test-dsv41-forward", "Host forward and prompt plan checks");
+             _ = @import("shard_helper.zig").attach(b, fwd_step, check, 4);
++            const groups = b.addTest(.{ .root_module = root, .filters = &.{"TF_DSV41_PF_GROUP"} });
++            b.step("test-dsv41-group", "Grouped prefill segments (part of test-dsv41-forward)").dependOn(&b.addRunArtifact(groups).step);
+         }
+     }
+     const linux = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index d18d16c83b..b8bb0b8a48 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -220,6 +220,8 @@ pub const Emitter = struct {
+     row0: i64 = 0,
+     /// TF_DSV41_PF_TBO (block_prefill.emitTbo): the call indexes where each layer's attention part and MoE part start
+     marks: ?*std.ArrayList(usize) = null,
++    /// TF_DSV41_PF_GROUP: this program is one member of a group (block_prefill_group.zig)
++    member: ?*@import("block_prefill_group.zig").Member = null,
+     /// its first row in the run's narrow per-row roles, a multiple of 4 (16-byte aligned slices); 0 elsewhere
+     cnt0: i64 = 0,
+     /// DSpark selective MoE pruning context (set by dspark_emit.zig around moe.moe): final layer flag & per-slot width
+diff --git a/zig/src/families/deepseek_v41/block_calls.zig b/zig/src/families/deepseek_v41/block_calls.zig
+index 99765cf940..491caf1d43 100644
+--- a/zig/src/families/deepseek_v41/block_calls.zig
++++ b/zig/src/families/deepseek_v41/block_calls.zig
+@@ -53,6 +53,7 @@ pub const Call = struct {
+     wait: u8 = 0, // on a main call, wait for mark m only (a `join` still waits for all)
+     defer_side: bool = false, // TF_DSV41_MHC_DEFER: an mHC coefficient launch on the deferred stream
+     defer_join: bool = false, // the main stream waits for it first (the coefficients' reader)
++    member: u8 = 0, // TF_DSV41_PF_GROUP: the segment of the group a glue step reads its ids and position from
+ };
+ 
+ /// TF_DSV41_MHC_DEFER_AT=exchange: move each deferred launch to just before the next exchange or its join, in-region.
+diff --git a/zig/src/families/deepseek_v41/block_prefill_emit.zig b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+index b8d29d2299..e9fc9a8b5f 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_emit.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+@@ -81,7 +81,12 @@ pub fn emitPrefill(a: std.mem.Allocator, cfg: *const Config, w: *const block.Wid
+ }
+ 
+ fn emitPart(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, head: bool, part: Part) ![]calls.Call {
+-    return emitMarked(a, cfg, w, o, layers, n, start, head, part, null);
++    return emitMarked(a, cfg, w, o, layers, n, start, head, part, null, null);
++}
++
++/// A CED encoder segment as member `m` of a group (block_prefill_group.zig): its routed experts left out, the cuts noted.
++pub fn emitMember(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, m: *@import("block_prefill_group.zig").Member) ![]calls.Call {
++    return emitMarked(a, cfg, w, o, layers, n, start, false, .encoder, null, m);
+ }
+ 
+ pub const tbo_min: i64 = 512; // TF_DSV41_PF_TBO: micro-batches of at least this many rows (smaller run alone)
+@@ -160,8 +165,8 @@ pub fn emitTbo(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths,
+     if (o.pool) |pl| if (pl.split) return error.Unsupported;
+     var ma: std.ArrayList(usize) = .empty;
+     var mb: std.ArrayList(usize) = .empty;
+-    const pa = try emitMarked(a, cfg, w, o, layers, na, start, false, .encoder, &ma);
+-    const pb = try emitMarked(a, cfg, w, o, layers, nb, start + na, false, .encoder, &mb);
++    const pa = try emitMarked(a, cfg, w, o, layers, na, start, false, .encoder, &ma, null);
++    const pb = try emitMarked(a, cfg, w, o, layers, nb, start + na, false, .encoder, &mb, null);
+     if (ma.items.len != mb.items.len) return error.Unsupported;
+     // the phases: alternating attention / MoE parts, the last the encoder's end (D's site + compressor)
+     const nph = ma.items.len + 1;
+@@ -218,9 +223,9 @@ pub fn emitTbo(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths,
+     return out.items;
+ }
+ 
+-fn emitMarked(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, head: bool, part: Part, marks: ?*std.ArrayList(usize)) ![]calls.Call {
++fn emitMarked(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, head: bool, part: Part, marks: ?*std.ArrayList(usize), member: ?*@import("block_prefill_group.zig").Member) ![]calls.Call {
+     if (n < 1 or n > o.prefill_rows or n > rowsCap(o)) return error.Unsupported;
+-    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = start, .marks = marks };
++    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = start, .marks = marks, .member = member };
+     const W: i64 = cfg.window;
+     // forward.staging: the slot's ring holds 2 x window rows; a longer segment goes through the staging ring
+     const staged = n + W - 1 > 2 * W;
+diff --git a/zig/src/families/deepseek_v41/block_prefill_group.zig b/zig/src/families/deepseek_v41/block_prefill_group.zig
+new file mode 100644
+index 0000000000..2687b7199c
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/block_prefill_group.zig
+@@ -0,0 +1,210 @@
++//! TF_DSV41_PF_GROUP: consecutive prefill segments as one program whose routed experts run once a layer for all of them.
++//!
++//! A segment's experts read every expert's weights whatever its rows are, so G segments read them G times. Here each
++//! member keeps its own 2,048-row attention, KV store, index and mHC (the calls it has alone, in the same order a layer),
++//! and a layer's routed rows of all members go through one plan, one gate/up and one down. After BeastLlama's
++//! TF_DS_MOE_GROUP (random-llama, Apache-2.0); the 8-bit experts it needs there are not needed here.
++//!
++//! A layer of the program: every member's attention part, site, router and rotation; the experts, once; every member's
++//! combine. What a member leaves for its next part is private to it: its "w." roles. "L." and scratch roles are used
++//! up inside a part, so the members share the forward's.
++//!
++//! A layer begins (`begin == .layer`) after every member's combine and before the first exchange. At that point nothing
++//! that the rest of the program reads lies under a name of the forward's own, only in the workspace and the slot's state:
++//! a program of other slots may run there.
++const std = @import("std");
++const calls = @import("block_calls.zig");
++const block = @import("block.zig");
++const config = @import("config.zig");
++const gm2pf = @import("gm2pf.zig");
++const prefill = @import("block_prefill.zig");
++const emit = @import("block_prefill_emit.zig");
++const moe = @import("block_prefill_moe.zig");
++const Config = config.Config;
++const E = block.Emitter;
++const Arg = calls.Arg;
++
++pub const max_members = 4;
++/// The rows a group's last member has at least; a shorter rest of a prompt runs alone.
++pub const min_rows: i64 = 256;
++
++/// The workspace the group's own roles live in (forward_prefill_k4.zig: allocated for a long prompt, then released).
++const space = "k4~";
++pub const shared_tag = space ++ "gp~";
++/// Rotated inputs, then the outputs over them; the activations between gate/up and down.
++const panel_z = "s." ++ shared_tag ++ "ex.z";
++const panel_xd = "s." ++ shared_tag ++ "ex.xg";
++const panel_pick = "L." ++ shared_tag ++ "gm.pick";
++const panel_wts = "L." ++ shared_tag ++ "gm.wts";
++
++/// Where one member's routed rows lie among the group's.
++pub const Rows = struct {
++    /// rows of the whole group, and the member's first
++    total: i64,
++    first: i64,
++    /// TF_DSV41_PF_MOE_FP8: rotated inputs of one byte with a scale a row (else FP16)
++    fp8: bool,
++
++    /// The routed experts' buffers for `n` of the group's rows from this member's first.
++    pub fn io(r: Rows, e: *E, n: i64, topk: i64, D: i64, I: i64, y_dt: calls.Dt) !gm2pf.Io {
++        const P = n * topk;
++        const all = r.total * topk;
++        const at = r.first * topk;
++        const x_dt: calls.Dt = if (r.fp8) .i8 else .f16;
++        const x_size: i64 = if (r.fp8) 1 else 2;
++        const y_size: i64 = if (y_dt == .bf16) 2 else 4;
++        const scales = std.mem.alignForward(i64, 2 * all * D, 256);
++        return .{
++            .pk = try e.view(.{ .buf = panel_pick }, .i32, &.{ n, topk }, &.{ topk, 1 }, at * 4),
++            .w6 = try e.view(.{ .buf = panel_wts }, .f32, &.{ n, topk }, &.{ topk, 1 }, at * 4),
++            .xg = try e.view(.{ .buf = panel_z }, x_dt, &.{ P, D }, &.{ D, 1 }, at * D * x_size),
++            .xu = try e.view(.{ .buf = panel_z }, x_dt, &.{ P, D }, &.{ D, 1 }, (all + at) * D * x_size),
++            .xd = try e.view(.{ .buf = panel_xd }, .f16, &.{ P, I }, &.{ I, 1 }, at * I * 2),
++            .y = try e.view(.{ .buf = panel_z }, y_dt, &.{ P, D }, &.{ D, 1 }, at * D * y_size),
++            .scales = if (r.fp8) .{
++                try e.view(.{ .buf = panel_z }, .f32, &.{P}, &.{1}, scales + at * 4),
++                try e.view(.{ .buf = panel_z }, .f32, &.{P}, &.{1}, scales + (all + at) * 4),
++            } else null,
++        };
++    }
++};
++
++/// A MoE block's calls in a member's program: [0, experts) before the routed experts, [experts, end) its combine.
++pub const Cut = struct { layer: u32, experts: usize, end: usize };
++
++/// A segment emitted as a group's member (Emitter.member): block_prefill_moe leaves its routed experts out.
++pub const Member = struct { rows: Rows, cuts: std.ArrayList(Cut) = .empty };
++
++/// The private name of member `m`'s role `r`.
++pub fn memberRole(a: std.mem.Allocator, r: []const u8, m: usize) ![]const u8 {
++    if (std.mem.indexOfScalar(u8, r, '~') != null) return r;
++    // the combine writes over the normed input it has just used up: nothing reads that again before the next site
++    if (std.mem.eql(u8, r, "L.moe16")) return std.fmt.allocPrint(a, "w." ++ space ++ "g{d}~out", .{m});
++    if (!std.mem.startsWith(u8, r, "w.")) return r;
++    if (std.mem.eql(u8, r, "w.recv.moe")) return r; // the embedding's exchange, used up at once
++    // a KV source's projection: `carry` copies a member's last row to the next, the commit the last member's
++    if (isProjection(r)) return sharedRole(a, r);
++    return std.fmt.allocPrint(a, "w." ++ space ++ "g{d}~{s}", .{ m, r[2..] });
++}
++
++fn isProjection(r: []const u8) bool {
++    return std.mem.startsWith(u8, r, "w.L") and std.mem.endsWith(u8, r, ".proj");
++}
++
++fn sharedRole(a: std.mem.Allocator, r: []const u8) ![]const u8 {
++    return if (std.mem.indexOfScalar(u8, r, '~') != null) r else emit.ownRole(a, r, shared_tag);
++}
++
++const Who = union(enum) { member: usize, all };
++
++fn renamed(a: std.mem.Allocator, x: Arg, who: Who) !Arg {
++    switch (x) {
++        .t, .opaque_table => |t| {
++            if (t.role != .buf) return x;
++            var u = t;
++            u.role = .{ .buf = switch (who) {
++                .member => |m| try memberRole(a, t.role.buf, m),
++                .all => try sharedRole(a, t.role.buf),
++            } };
++            return if (x == .t) .{ .t = u } else .{ .opaque_table = u };
++        },
++        .list => |l| {
++            const out = try a.alloc(Arg, l.len);
++            for (l, out) |y, *z| z.* = try renamed(a, y, who);
++            return .{ .list = out };
++        },
++        else => return x,
++    }
++}
++
++const Program = struct {
++    a: std.mem.Allocator,
++    out: std.ArrayList(calls.Call) = .empty,
++
++    /// `begin`: the mark of the first call; the others have none.
++    fn add(p: *Program, cs: []const calls.Call, who: Who, begin: calls.Begin) !void {
++        for (cs, 0..) |c, i| {
++            var x = c;
++            x.begin = if (i == 0) begin else .none;
++            const args = try p.a.alloc(calls.Named, c.args.len);
++            for (c.args, args) |y, *z| z.* = .{ .name = y.name, .arg = try renamed(p.a, y.arg, who) };
++            x.args = args;
++            switch (who) {
++                .member => |m| x.member = @intCast(m),
++                .all => {},
++            }
++            try p.out.append(p.a, x);
++        }
++    }
++
++    /// Layer `L`'s ratio-2 carry from member `m` of `n` rows to the next, as the member's commit would leave it.
++    fn carry(p: *Program, cfg: *const Config, L: u32, m: usize, n: i64) !void {
++        if (!cfg.isKvSource(L) or cfg.compressRatio(L) != 2) return;
++        const row: i64 = 2 * @as(i64, cfg.head_dim);
++        const shape = try p.a.dupe(i64, &.{ 1, row });
++        const stride = try p.a.dupe(i64, &.{ row, 1 });
++        const args = try p.a.alloc(calls.Named, 2);
++        args[0] = .{ .arg = .{ .t = .{ .role = .{ .buf = try std.fmt.allocPrint(p.a, "w." ++ shared_tag ++ "L{d}.proj", .{L}) }, .dt = .f32, .shape = shape, .stride = stride, .offset = (n - 1) * row * 4 } } };
++        args[1] = .{ .arg = .{ .t = .{ .role = .{ .buf = try std.fmt.allocPrint(p.a, "s.L{d}.carry", .{L}) }, .dt = .f32, .shape = shape, .stride = stride } } };
++        try p.out.append(p.a, .{ .triton = false, .glue = true, .name = "glue.copy_rows", .args = args, .member = @intCast(m) });
++    }
++};
++
++/// Whether options `o` can group at all: one stream, text, whole rows of the KV pool, x3gm v2's one plan a block.
++pub fn supported(o: block.Options) bool {
++    if (o.gm_v2 != .one or o.format == .release_fp8 or o.pf4k or o.pf_tbo or o.pf_overlap > 1 or o.trace) return false;
++    if (o.image_rows != 0 or o.image_keep) return false;
++    return if (o.pool) |p| !p.split else true;
++}
++
++/// Consecutive CED encoder segments of `rows` each from `start` as one program, a layer's routed experts once.
++pub fn emitGroup(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, fp8: bool, layers: []const u32, rows: []const i64, start: i64) ![]calls.Call {
++    if (rows.len < 2 or rows.len > max_members or !supported(o)) return error.Unsupported;
++    var total: i64 = 0;
++    for (rows, 0..) |n, m| {
++        // a member's first row starts a ratio-2 pair: its compressed rows begin after the last member's
++        if (n < min_rows or @mod(start + total, 2) != 0 or (m + 1 < rows.len and n != rows[0])) return error.Unsupported;
++        total += n;
++    }
++    var programs: [max_members][]calls.Call = undefined;
++    var members: [max_members]Member = undefined;
++    var first: i64 = 0;
++    for (rows, programs[0..rows.len], members[0..rows.len]) |n, *cs, *m| {
++        m.* = .{ .rows = .{ .total = total, .first = first, .fp8 = fp8 } };
++        cs.* = try emit.emitMember(a, cfg, w, o, layers, n, start + first, m);
++        // one stream only: a call that leaves it would run beside another member's
++        for (cs.*) |c| if (c.side or c.fork or c.join or c.mark != 0 or c.wait != 0 or c.defer_side or c.defer_join) return error.Unsupported;
++        first += n;
++    }
++    // the encoder's last layer has its site and compressor alone: a cut for every layer before it
++    const moes = layers.len - 1;
++    for (members[0..rows.len]) |m| if (m.cuts.items.len != moes) return error.Unsupported;
++    var p: Program = .{ .a = a };
++    for (0..moes + 1) |k| {
++        for (rows, programs[0..rows.len], members[0..rows.len], 0..) |n, cs, m, i| {
++            const from = if (k == 0) 0 else m.cuts.items[k - 1].end;
++            const to = if (k == moes) cs.len else m.cuts.items[k].experts;
++            try p.add(cs[from..to], .{ .member = i }, if (i > 0) .none else if (k == 0) .window else .layer);
++            // the last member's is the commit's
++            if (i + 1 < rows.len) try p.carry(cfg, layers[k], i, n);
++        }
++        if (k == moes) break;
++        try p.add(try experts(a, cfg, w, o, layers[k], members[0].rows, start), .all, .none);
++        for (programs[0..rows.len], members[0..rows.len], 0..) |cs, m, i| {
++            const c = m.cuts.items[k];
++            if (c.layer != layers[k]) return error.Unsupported;
++            try p.add(cs[c.experts..c.end], .{ .member = i }, .none);
++        }
++    }
++    return p.out.items;
++}
++
++/// Layer `L`'s routed experts over every member's rows (`first`: member 0's rows, the group's first).
++fn experts(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, L: u32, first: Rows, start: i64) ![]calls.Call {
++    std.debug.assert(first.first == 0);
++    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = first.total, .start = start };
++    const r = try moe.Routed.of(&e, L, first.total);
++    const io = try first.io(&e, first.total, r.topk, r.D, r.I, r.y);
++    try r.v2(&e, L, first.total * r.topk, io, try moe.ticketOf(&e, false));
++    return e.out.items;
++}
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index 0f649cff84..b26d81d3b3 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -43,6 +43,36 @@ pub fn moeSplit(s: *Seg, L: u32) !void {
+     try e.glue("image_merge", &.{ pi, pt, try e.buf("L.moe16", .{}, .bf16, &.{ n, D }) });
+ }
+ 
++/// Layer L's routed experts as this rank holds them, and the type their outputs are written in.
++pub const Routed = struct {
++    topk: i64,
++    Et: i64,
++    D: i64,
++    I: i64,
++    y: calls.Dt,
++
++    pub fn of(e: *const E, L: u32, n: i64) !Routed {
++        const D: i64 = e.cfg.hidden;
++        const ex = e.cfg.expertsOf(L);
++        const topk: i64 = ex.topk;
++        const I: i64 = (try @import("partition.zig").expertShare(e.cfg, e.o.rank, e.o.world)).len;
++        const bf16_y = e.o.pf_moe_bf16_y and e.o.gm_v2 != .off and e.cfg.shared_experts > 0 and @rem(D, 4) == 0 and n * topk >= 64 and (I & 63) == 0 and (D & 127) == 0;
++        return .{ .topk = topk, .Et = ex.count, .D = D, .I = I, .y = if (bf16_y) .bf16 else .f32 };
++    }
++
++    /// The experts over `P` pairs in `io`: x3gm._run_v2's gm2_kernel launches (TF_DSV41_GM_V2, gm2pf.zig), after the ticket.
++    pub fn v2(r: Routed, e: *E, L: u32, P: i64, io: gm2pf.Io, ticket: Arg) !void {
++        try gm2pf.emit(e, e.o.gm_v2, .{ .L = L, .pre = try e.fmt("L{d}.moe", .{L}), .P = P, .Et = r.Et, .D = r.D, .I = r.I, .io = io, .ticket = ticket, .limit = E.dec(e.cfg.swiglu_limit), .widths = e.w.gm.get(L) });
++    }
++};
++
++/// The words the expert kernels take their passes by, zeroed; the step starts a layer's MoE for the glue.
++pub fn ticketOf(e: *E, again: bool) !Arg {
++    const ticket = try e.buf("L.gm.ticket", .{}, .i32, &.{2 * gm_widths});
++    try e.glue(if (again) "gm_ticket_again" else "gm_ticket", &.{ticket});
++    return ticket;
++}
++
+ /// The MoE over `n` rows at `x` into `part`; `again`: the layer's second call (its own MoE ticket).
+ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part: Arg, again: bool) !void {
+     const e = s.e;
+@@ -51,12 +81,12 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+     e.n = n;
+     defer e.n = seg_rows;
+     if (e.o.format == .release_fp8) return @import("release_moe.zig").body(e, L, n, x, bias, part);
+-    const D: i64 = e.cfg.hidden;
+-    const ex = e.cfg.expertsOf(L);
+-    const topk: i64 = ex.topk;
++    const routed_x = try Routed.of(e, L, n);
++    const D = routed_x.D;
++    const topk = routed_x.topk;
+     const slots: i64 = topk + 1;
+-    const Et: i64 = ex.count;
+-    const I: i64 = (try @import("partition.zig").expertShare(e.cfg, e.o.rank, e.o.world)).len;
++    const Et = routed_x.Et;
++    const I = routed_x.I;
+     const P = n * topk;
+     const pick = try e.buf("L.pick", .{}, .i32, &.{ n, slots });
+     const wts = try e.buf("L.wts", .{}, .f32, &.{ n, slots });
+@@ -93,8 +123,18 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+     }
+     // the kit's fp16 weights, the shared slot masked, the routed slots' contiguous copies
+     const rs: i64 = if (n == 1) slots else topk;
+-    const pk = try e.view(.{ .buf = "L.gm.pick" }, .i32, &.{ n, topk }, &.{ rs, 1 }, 0);
+-    const w6 = try e.view(.{ .buf = "L.gm.wts" }, .f32, &.{ n, topk }, &.{ rs, 1 }, 0);
++    const y_dtype = routed_x.y;
++    // a group's member (block_prefill_group.zig) has its routed rows in the group's buffers
++    const io: gm2pf.Io = if (e.member) |m| try m.rows.io(e, n, topk, D, I, y_dtype) else .{
++        .pk = try e.view(.{ .buf = "L.gm.pick" }, .i32, &.{ n, topk }, &.{ rs, 1 }, 0),
++        .w6 = try e.view(.{ .buf = "L.gm.wts" }, .f32, &.{ n, topk }, &.{ rs, 1 }, 0),
++        .xg = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, 0),
++        .xu = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, P * D * 2),
++        .xd = try e.view(.{ .buf = "s.ex.xg" }, .f16, &.{ P, I }, &.{ I, 1 }, 0),
++        .y = try e.view(.{ .buf = "s.ex.z" }, y_dtype, &.{ P, D }, &.{ D, 1 }, 0),
++    };
++    const pk = io.pk;
++    const w6 = io.w6;
+     try e.glue("gm_picks", &.{ pick, wts, pk, w6 });
+     // one ragged row block: rot, a gate/up launch a gate width present, a down launch a down width, combine
+     const widths = e.w.gm.get(L);
+@@ -104,23 +144,24 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+     const whole_block = e.o.pf4k or e.o.world > 2;
+     if (!whole_block and (P * D > zb or P * I > rows * (topk + 1) * D)) return error.Unsupported;
+     const pre = try e.fmt("L{d}.moe", .{L});
+-    const xg = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, 0);
+-    const xu = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, P * D * 2);
+-    const xd = try e.view(.{ .buf = "s.ex.xg" }, .f16, &.{ P, I }, &.{ I, 1 }, 0);
+-    const use_bf16_y = e.o.pf_moe_bf16_y and e.o.gm_v2 != .off and e.cfg.shared_experts > 0 and @rem(D, 4) == 0 and P >= 64 and (I & 63) == 0 and (D & 127) == 0;
+-    const y_dtype: calls.Dt = if (use_bf16_y) .bf16 else .f32;
+-    const y = try e.view(.{ .buf = "s.ex.z" }, y_dtype, &.{ P, D }, &.{ D, 1 }, 0);
++    const xg = io.xg;
++    const xu = io.xu;
++    const xd = io.xd;
++    const y = io.y;
+     try e.ext("tf_dsv41_x3gm_v1.rot", &.{
+         x,           .{ .i = D }, pk,          try e.weight("{s}.w1.suh", .{pre}, .f16, &.{ Et, D }), try e.weight("{s}.w3.suh", .{pre}, .f16, &.{ Et, D }),
+         xg,          xu,          .{ .i = D }, .{ .i = topk },                                        .{ .i = P },
+         .{ .i = 2 },
+     });
+-    const ticket = try e.buf("L.gm.ticket", .{}, .i32, &.{2 * gm_widths});
+-    try e.glue(if (again) "gm_ticket_again" else "gm_ticket", &.{ticket});
++    if (io.scales) |s2| try e.appendLast(&.{ s2[0], s2[1] });
+     const tmax = @divFloor(P, gm_bm) + Et + 1;
+     const lim: f64 = E.dec(e.cfg.swiglu_limit);
+-    // TF_DSV41_GM_V2 (gm2pf.zig): x3gm._run_v2's gm2_kernel launches in place of the loop below
+-    if (e.o.gm_v2 != .off) try gm2pf.emit(e, e.o.gm_v2, .{ .L = L, .pre = pre, .P = P, .Et = Et, .D = D, .I = I, .pk = pk, .xg = xg, .xu = xu, .xd = xd, .y = y, .ticket = ticket, .limit = lim, .widths = widths }) else for (0..2) |down| {
++    // the group runs its members' routed experts once, here; then each member goes on
++    const ticket = if (e.member) |m| none: {
++        try m.cuts.append(e.a, .{ .layer = L, .experts = e.out.items.len, .end = 0 });
++        break :none Arg.none;
++    } else try ticketOf(e, again);
++    if (e.member != null) {} else if (e.o.gm_v2 != .off) try routed_x.v2(e, L, P, io, ticket) else for (0..2) |down| {
+         const wd = (widths orelse return error.NoWidth)[down];
+         var j: i64 = 0;
+         for (0..32) |kk| {
+@@ -218,6 +259,7 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+         try s.proj(try e.fmt("{s}.w2", .{sh}), .stored, act, I, D, sy);
+         try finishMoeOutput(e, routed, y, w6, sy, part, n, D, topk);
+     } else try e.glue("moe_sum", &.{ routed.?, part });
++    if (e.member) |m| m.cuts.items[m.cuts.items.len - 1].end = e.out.items.len;
+ }
+ 
+ /// Pre-combine routed experts when shared experts are disabled or `D % 4 != 0`.
+diff --git a/zig/src/families/deepseek_v41/engram_rows_darwin.zig b/zig/src/families/deepseek_v41/engram_rows_darwin.zig
+index 481da66ca8..05ebd6aa09 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_darwin.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_darwin.zig
+@@ -37,6 +37,9 @@ pub const Rows = struct {
+     batches: std.ArrayList(Batch) = .empty,
+     lut: *[65536]u16,
+     cap: u32,
++    /// `rows` calls that may pass over a bulk batch of their table before it is dropped unread (TF_DSV41_PF_GROUP: a group
++    /// reads a table once a member, in the order the batches were asked for)
++    patience: u8 = 1,
+     stats: Stats = .{},
+     /// scratch reused by `rows` (sorted unique ids, their records)
+     uniq: std.ArrayList(u64) = .empty,
+@@ -312,7 +315,7 @@ pub const Rows = struct {
+         const t = &r.tables[b.table];
+         const keep = !bad and b.rows.len <= r.cap / 4;
+         // a settle on another table never drops it: segments read layer 1 then 14, so the next 14 batch sees both
+-        if (!keep and !bad and !b.read and (b.unread < 1 or li != b.table)) {
++        if (!keep and !bad and !b.read and (b.unread < r.patience or li != b.table)) {
+             if (li == b.table) b.unread += 1;
+             return;
+         }
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index 1704e17d59..825dfed90e 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -39,6 +39,9 @@ pub const Rows = struct {
+     batches: std.ArrayList(Batch) = .empty,
+     lut: *[65536]u16,
+     cap: u32,
++    /// `rows` calls that may pass over a bulk batch of their table before it is dropped unread (TF_DSV41_PF_GROUP: a group
++    /// reads a table once a member, in the order the batches were asked for)
++    patience: u8 = 1,
+     stats: Stats = .{},
+     /// scratch reused by `rows` (sorted unique ids, their records)
+     uniq: std.ArrayList(u64) = .empty,
+@@ -256,7 +259,7 @@ pub const Rows = struct {
+             const bulk_limit = @min(r.cap / 4, 16384);
+             const keep = !b.failed and b.rows.len <= bulk_limit;
+             // a settle on another table never drops it: segments read layer 1 then 14, so the next 14 batch sees both
+-            if (!keep and !b.failed and !b.read and (b.unread < 1 or li != b.table)) {
++            if (!keep and !b.failed and !b.read and (b.unread < r.patience or li != b.table)) {
+                 if (li == b.table) b.unread += 1;
+                 continue;
+             }
+diff --git a/zig/src/families/deepseek_v41/engram_rows_test.zig b/zig/src/families/deepseek_v41/engram_rows_test.zig
+index 334778f768..e143c9fa87 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_test.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_test.zig
+@@ -266,6 +266,53 @@ test "engram rows: a prompt segment ahead on two tables survives the segment's l
+     }
+ }
+ 
++test "engram rows: a group's batches, one a member and table, are all served in the group's order of reading" {
++    // TF_DSV41_PF_GROUP: layer 1 of every member, then layer 14 of every member, from batches past the row cache's size
++    const a = testing.allocator;
++    const io = testing.io;
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    var lut_sha: [32]u8 = undefined;
++    const fx = try parseFx(arena.allocator(), &lut_sha);
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    try writeShardAs(a, io, tmp.dir, fx, 1);
++    try writeShardAs(a, io, tmp.dir, fx, 14);
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    const cap: u32 = 1024;
++    const n: usize = cap / 4 + 50; // more than the row cache keeps of a batch
++    try testing.expect(fx.rows >= 4 * n);
++    const ids = try a.alloc(i64, 4 * n);
++    defer a.free(ids);
++    for (ids, 0..) |*x, i| x.* = @intCast(fx.lo + i);
++    const out = try a.alloc(u16, n * 256);
++    defer a.free(out);
++    for (modes) |mode| for ([_]u8{ 1, 4 }) |patience| {
++        const r = try er.Rows.open(a, root, 0, 2, &.{ 1, 14 }, cap);
++        defer r.close();
++        if (mode != .uring) if (r.ring) |*g| {
++            g.deinit();
++            r.ring = null;
++        };
++        if (mode == .pool and r.pool == null) try r.startPool(8);
++        if (mode == .sync) r.stopPool();
++        r.patience = patience;
++        for (0..4) |m| for (0..2) |li| try r.issue(li, ids[m * n ..][0..n]);
++        const reads = r.stats.reads;
++        for (0..2) |li| for (0..4) |m| {
++            const mine = ids[m * n ..][0..n];
++            try r.rows(li, mine, 256, out);
++            for (mine, 0..) |x, i| for (0..256) |j| {
++                const row: u64 = @intCast(x);
++                try testing.expectEqual(r.lut[@as(usize, recordByte(row, 256 + j / 32)) << 8 | recordByte(row, j)], out[i * 256 + j]);
++            };
++        };
++        // with the patience of a segment alone the later members' batches are thrown away and read a second time
++        if (mode != .sync) try testing.expectEqual(patience == 1, r.stats.misses > 0 or r.stats.reads > reads);
++    };
++}
++
+ test "engram rows: a piece asked for behind the running one waits through a writer's rounds, then serves the next piece" {
+     // TF_DSV41_PREFETCH_LATE: k reads both tables, k + 1 is asked for, a writer's rounds read theirs, k + 1 reads: nothing twice
+     const a = testing.allocator;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index aaac15e2d6..87b1897835 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 138, 81, 45, 60 }, counts);
++    try t.expectEqual([4]usize{ 138, 82, 45, 60 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 394d2d4e6d..437153063d 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -19,6 +19,7 @@ const serve_knobs = @import("serve_knobs.zig");
+ const pf_k4 = @import("forward_prefill_k4.zig");
+ const pf_finish = @import("forward_prefill_finish.zig");
+ const pf_glue = @import("forward_prefill_glue.zig");
++const pf_group = @import("forward_prefill_group.zig");
+ const Forward = fwd.Forward;
+ 
+ pub const log = std.log.scoped(.dsv41);
+@@ -46,6 +47,11 @@ pub const State = struct {
+     /// TF_DSV41_PF_TBO: micro-batch B's own long-prompt buffers, and the pair in flight
+     long_b: longpf.State = .{},
+     tbo: ?*Pair = null,
++    /// TF_DSV41_PF_GROUP: a layer's routed experts run once for up to this many segments (0: a segment at a time)
++    group: u32 = 0,
++    /// its rotated inputs in one byte with their scales apart (TF_DSV41_PF_MOE_FP8's kernels are loaded)
++    group_fp8: bool = false,
++    flight: ?*pf_group.Flight = null,
+     /// TF_DSV41_PF_4K: 4,096-row segments in the prefill's own workspace (`K4`); the forward's plan stays 2,048 rows
+     k4: bool = false,
+     k4ws: K4 = .{},
+@@ -136,7 +142,7 @@ pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
+     defer la.deinit();
+     const layers = try f.backbone(la.allocator());
+     try planPrograms(f, p, rows, layers);
+-    if (state(f).k4 or (state(f).mode == .replay and f.opts.pf_tbo)) {
++    if (state(f).k4 or (state(f).mode == .replay and (f.opts.pf_tbo or state(f).group > 1))) {
+         const ws = &state(f).k4ws;
+         if (ws.plan == null) {
+             ws.plan = .{ .a = f.gpa };
+@@ -285,6 +291,8 @@ pub const Micro = struct {
+ 
+ pub const Pair = struct { a: Micro, b: Micro };
+ 
++pub const aloneRows = pf_group.aloneRows;
++
+ /// The prompt `ids` from the slot's position (forward.prefill: the leader has sent it to the followers).
+ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
+     const st = state(f);
+@@ -300,7 +308,7 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
+     try ready(f);
+     // TF_DSV41_PF_4K / _PF_TBO: the workspace for this call, decided on every rank alike (else 2,048-row segments)
+     st.ws_ok = true;
+-    if (st.k4 or (st.mode == .replay and f.opts.pf_tbo)) st.ws_ok = try wsAgreed(f);
++    if (st.k4 or (st.mode == .replay and f.opts.pf_tbo) or pf_group.wants(f, ids.len)) st.ws_ok = try wsAgreed(f);
+     const seg: usize = segmentRows(f);
+     defer st.next.clearRetainingCapacity();
+     var at: usize = 0;
+@@ -316,6 +324,16 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
+                 continue;
+             }
+         }
++        // TF_DSV41_PF_GROUP: the segments ahead whose experts run together, else one
++        if (pf_group.next(f, ids.len - at)) |g| {
++            const n = g.total();
++            const next = nextOf(f, ids, at, n, st.group * seg);
++            if (try pf_group.segments(f, ids[at .. at + n], g)) {
++                readAhead(f, &next);
++                at += n;
++                continue;
++            }
++        }
+         const n = @min(seg, ids.len - at);
+         const next = nextOf(f, ids, at, n, seg);
+         if (!st.late) readAhead(f, &next);
+@@ -421,6 +439,29 @@ pub const Next = struct {
+         x.len = old + new;
+         return x;
+     }
++
++    /// `whole` cut every `rows` tokens, each part with the tokens before it.
++    pub const Parts = struct {
++        whole: *const Next,
++        rows: usize,
++        keep: usize,
++        at: usize = 0,
++
++        pub fn next(p: *Parts) ?Next {
++            const w = p.whole;
++            if (p.at >= w.ids.len) return null;
++            var x: Next = .{ .ids = w.ids[p.at..][0..@min(p.rows, w.ids.len - p.at)], .before = w.before, .len = w.len };
++            if (p.at > 0) {
++                const new = @min(p.at, p.keep);
++                const old = @min(w.len, p.keep - new);
++                @memcpy(x.before[0..old], w.before[w.len - old .. w.len]);
++                @memcpy(x.before[old..][0..new], w.ids[p.at - new .. p.at]);
++                x.len = old + new;
++            }
++            p.at += x.ids.len;
++            return x;
++        }
++    };
+ };
+ 
+ fn nextOf(f: *Forward, ids: []const u32, at: usize, n: usize, seg: usize) Next {
+@@ -435,7 +476,9 @@ fn readAhead(f: *Forward, x: *const Next) void {
+     if (x.ids.len == 0) return;
+     const h = f.engram orelse return;
+     const src = (f.engramSource(h) catch return) orelse return;
+-    h.prefetch(f.gpa, src, x.ids, x.before[0..x.len], f.comm.rank(), f.comm.world());
++    // a group's members read their rows one after another: a batch each, as each will ask for them
++    var parts: Next.Parts = .{ .whole = x, .rows = if (state(f).group > 1) @intCast(f.opts.prefill_rows) else x.ids.len, .keep = h.max_ngram - 1 };
++    while (parts.next()) |p| h.prefetch(f.gpa, src, p.ids, p.before[0..p.len], f.comm.rank(), f.comm.world());
+ }
+ 
+ /// The rows before a resume point through the encoder once more, for the state a snapshot there would hold: the window
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index 6fa30b62c2..e6e91e33b1 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -147,9 +147,10 @@ pub fn ld(t: calls.Tensor) usize {
+ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!void {
+     const f: *Forward = @ptrCast(@alignCast(ctx));
+     const st = pf.state(f);
+-    const pr = st.tbo orelse return glueOne(ctx, r, c);
+-    // TF_DSV41_PF_TBO: the step's micro-batch (B's are the side stream's) on the forward while it runs
+-    const m = if (c.side) &pr.b else &pr.a;
++    // the step's segment on the forward while it runs: TF_DSV41_PF_TBO's micro-batch (B's are the side stream's) or
++    // TF_DSV41_PF_GROUP's member
++    const b_side = st.tbo != null and c.side;
++    const m = if (st.tbo) |pr| (if (c.side) &pr.b else &pr.a) else if (st.flight) |g| &g.members[c.member] else return glueOne(ctx, r, c);
+     const keep_ids = f.ids;
+     const keep_pending = f.slot.pending;
+     var keep_tail: Tail = .{ .len = f.slot.tail_len };
+@@ -160,9 +161,9 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+     @memcpy(f.slot.tail[0..m.tail.len], m.tail.items());
+     st.moe = m.moe;
+     st.layer = m.layer;
+-    if (c.side) std.mem.swap(longpf.State, &st.long, &st.long_b);
++    if (b_side) std.mem.swap(longpf.State, &st.long, &st.long_b);
+     defer {
+-        if (c.side) std.mem.swap(longpf.State, &st.long, &st.long_b);
++        if (b_side) std.mem.swap(longpf.State, &st.long, &st.long_b);
+         m.moe = st.moe;
+         m.layer = st.layer;
+         f.ids = keep_ids;
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_group.zig b/zig/src/families/deepseek_v41/forward_prefill_group.zig
+new file mode 100644
+index 0000000000..14830b4da3
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/forward_prefill_group.zig
+@@ -0,0 +1,136 @@
++//! TF_DSV41_PF_GROUP on the forward: a prompt's next segments as one group program, run once and committed once.
++
++const std = @import("std");
++const buffers = @import("buffers.zig");
++const block = @import("block.zig");
++const block_prefill = @import("block_prefill.zig");
++const group = @import("block_prefill_group.zig");
++const image_opts = @import("image_opts.zig");
++const longpf = @import("longpf.zig");
++const fwd = @import("forward.zig");
++const Forward = fwd.Forward;
++const pf = @import("forward_prefill.zig");
++const pf_k4 = @import("forward_prefill_k4.zig");
++
++pub const max_members = group.max_members;
++
++/// The group in flight: each member's host side for the glue (Call.member).
++pub const Flight = struct { members: [max_members]pf.Micro };
++
++/// Consecutive segments of a prompt: all of `seg` rows but the last.
++pub const Split = struct {
++    rows: [max_members]i64,
++    n: usize,
++
++    pub fn of(self: *const Split) []const i64 {
++        return self.rows[0..self.n];
++    }
++
++    pub fn total(self: *const Split) usize {
++        var t: i64 = 0;
++        for (self.of()) |x| t += x;
++        return @intCast(t);
++    }
++};
++
++/// The group the next of `left` rows make at segments of `seg` rows and at most `most` members; null: fewer than two.
++pub fn split(seg: usize, most: u32, left: usize) ?Split {
++    var g: Split = .{ .rows = @splat(0), .n = @min(most, max_members, left / seg) };
++    for (g.rows[0..g.n]) |*x| x.* = @intCast(seg);
++    const rest = left - g.n * seg;
++    if (g.n < @min(most, max_members) and rest >= group.min_rows) {
++        g.rows[g.n] = @intCast(rest);
++        g.n += 1;
++    }
++    return if (g.n < 2) null else g;
++}
++
++/// `split` for this forward: null when the switch is off or the workspace was refused on a rank.
++pub fn next(f: *const Forward, left: usize) ?Split {
++    const st = pf.state(f);
++    if (st.group < 2 or st.mode != .replay or !st.ws_ok) return null;
++    return split(@intCast(f.opts.prefill_rows), st.group, left);
++}
++
++/// Whether a prompt call of `n` rows would run a group: the workspace is asked for only then.
++pub fn wants(f: *const Forward, n: usize) bool {
++    const st = pf.state(f);
++    return st.group >= 2 and st.mode == .replay and split(@intCast(f.opts.prefill_rows), st.group, n) != null;
++}
++
++/// The rows a prompt read alone takes in one piece (the round planner's): a whole group's; 0 with the switch off.
++pub fn aloneRows(f: *const Forward) u64 {
++    const st = pf.state(f);
++    return if (st.group < 2) 0 else @as(u64, st.group) * @as(u64, @intCast(f.opts.prefill_rows));
++}
++
++/// The workspace's part for groups: a full one at the first start and at the last it is emitted at.
++pub fn plan(f: *Forward, wp: *buffers.Plan, layers: []const u32) !void {
++    const st = pf.state(f);
++    if (st.group < 2 or st.mode != .replay) return;
++    const enc = try pf.encoderLayers(f, layers);
++    var o = image_opts.planOptions(f);
++    o.image_rows = 0;
++    o.image_keep = false;
++    const seg: usize = @intCast(f.opts.prefill_rows);
++    const full = split(seg, st.group, st.group * seg) orelse return error.BadWindow;
++    const last = try pf.lastStartWith(f, o, enc, @intCast(seg), .encoder) - @as(i64, @intCast((full.n - 1) * seg));
++    for ([_]i64{ 0, @divFloor(@max(0, last), 2) * 2 }) |start| {
++        var pa = std.heap.ArenaAllocator.init(f.gpa);
++        defer pa.deinit();
++        try wp.add(try group.emitGroup(pa.allocator(), f.cfg, f.widths, o, st.group_fp8, enc, full.of(), start));
++    }
++}
++
++/// The segments of `g` over `ids` as one program, committed once; false: not on the group's path, run them singly.
++pub fn segments(f: *Forward, ids: []const u32, g: Split) !bool {
++    const st = pf.state(f);
++    std.debug.assert(ids.len == g.total());
++    var sa = std.heap.ArenaAllocator.init(f.gpa);
++    defer sa.deinit();
++    const a = sa.allocator();
++    const layers = try pf.encoderLayers(f, try f.backbone(a));
++    const start = f.slot.pos;
++    const n: u32 = @intCast(ids.len);
++    const o = image_opts.segmentOptions(f, ids);
++    if (!image_opts.textOnly(o)) return false;
++    const cs = group.emitGroup(a, f.cfg, f.widths, o, st.group_fp8, layers, g.of(), @intCast(start)) catch |e| switch (e) {
++        error.Unsupported => return false,
++        else => return e,
++    };
++    if (f.engram_rows) |x| x.patience = @intCast(st.group);
++    try pf_k4.k4Acquire(f);
++    try pf.reserve(f, start + n);
++    var fl: Flight = .{ .members = undefined };
++    // a member's Engram tail is the slot's after the members before it, as their commits would leave it
++    var tail = f.slot;
++    var at: usize = 0;
++    for (g.of(), fl.members[0..g.n]) |r, *m| {
++        const rows: usize = @intCast(r);
++        m.* = .{ .ids = ids[at..][0..rows], .pending = .{ .start = start + at, .n = @intCast(rows) }, .tail = .{ .len = tail.tail_len } };
++        @memcpy(m.tail.ids[0..tail.tail_len], tail.tail[0..tail.tail_len]);
++        if (f.engram) |h| pf.tailOf(&tail, m.ids, h.max_ngram - 1);
++        at += rows;
++    }
++    f.ids = fl.members[0].ids;
++    f.slot.pending = fl.members[0].pending;
++    errdefer f.slot.pending = null;
++    st.flight = &fl;
++    st.layers = layers;
++    st.moe = 0;
++    f.runner.glue = .{ .ctx = f, .run = @import("forward_prefill_glue.zig").glueFn };
++    {
++        defer st.flight = null;
++        try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
++    }
++    if (f.runner.prof) |pr| try pr.prefillRows(n, start, false);
++    // the commit: every member's rows as one segment, the carries from the last member's last row
++    f.ids = ids;
++    f.slot.pending = .{ .start = start, .n = n };
++    try @import("forward_prefill_finish.zig").commitRoles(f, @intCast(g.rows[g.n - 1]), 0, group.shared_tag, n);
++    f.slot.ced.extend(start, ids);
++    f.last_rows = 0;
++    st.taps_at = start;
++    st.taps_rows = 0;
++    return true;
++}
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+index bc7e8a96c6..8d16a96246 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -56,6 +56,7 @@ pub fn planWorkspace(f: *Forward, wp: *buffers.Plan, rows: u32, layers: []const
+         }
+         try @import("index_scratch.zig").plan(wp, K4.rows, o4, f.cfg, K4.tag);
+     }
++    try @import("forward_prefill_group.zig").plan(f, wp, layers);
+     if (replay and f.opts.pf_tbo and rows >= 2 * block_prefill.tbo_min) {
+         const enc = try encoderLayers(f, layers);
+         const k4 = pf.state(f).k4;
+@@ -84,9 +85,9 @@ pub fn planWorkspace(f: *Forward, wp: *buffers.Plan, rows: u32, layers: []const
+     }
+ }
+ 
+-/// The bytes the workspace allocates at a long prompt; 0 when neither TF_DSV41_PF_4K nor TF_DSV41_PF_TBO is on.
++/// The bytes the workspace allocates at a long prompt; 0 when TF_DSV41_PF_4K, _PF_TBO and _PF_GROUP are all off.
+ pub fn workspaceBytes(f: *Forward, rows: u32) !u64 {
+-    if (!(pf.state(f).k4 or (pf.state(f).mode == .replay and f.opts.pf_tbo))) return 0;
++    if (!(pf.state(f).k4 or (pf.state(f).mode == .replay and (f.opts.pf_tbo or pf.state(f).group > 1)))) return 0;
+     var la = std.heap.ArenaAllocator.init(f.gpa);
+     defer la.deinit();
+     var wp: buffers.Plan = .{ .a = la.allocator() };
+diff --git a/zig/src/families/deepseek_v41/gm2pf.zig b/zig/src/families/deepseek_v41/gm2pf.zig
+index 442831fb99..0e54584df0 100644
+--- a/zig/src/families/deepseek_v41/gm2pf.zig
++++ b/zig/src/families/deepseek_v41/gm2pf.zig
+@@ -48,6 +48,18 @@ pub fn ofLaunches(names: anytype) Mode {
+     return if (gu2 > rot) .split else .one;
+ }
+ 
++/// The routed experts' buffers: picks and weights [rows, topk], the rotated inputs, Xd, Y.
++pub const Io = struct {
++    pk: Arg,
++    w6: Arg,
++    xg: Arg,
++    xu: Arg,
++    xd: Arg,
++    y: Arg,
++    /// inputs of one byte (`.i8`): their scales, one fp32 a pair. Null: FP16, or FP8 packed with its scales inside xg / xu
++    scales: ?[2]Arg = null,
++};
++
+ /// One MoE call's routed experts after the rotation and the ticket's zeroing (block_prefill.zig's moeRows).
+ pub const Routed = struct {
+     L: u32,
+@@ -58,12 +70,8 @@ pub const Routed = struct {
+     Et: i64,
+     D: i64,
+     I: i64,
+-    /// the routed picks [rows, topk] (gm_picks), the rotated inputs, Xd, Y, the ticket [2 x max_widths]
+-    pk: Arg,
+-    xg: Arg,
+-    xu: Arg,
+-    xd: Arg,
+-    y: Arg,
++    io: Io,
++    /// [2 x max_widths]
+     ticket: Arg,
+     limit: f64,
+     /// gate/up and down widths present (Widths.gm; bit k2): split's launches; `one` checks them when known
+@@ -113,7 +121,7 @@ fn planOf(e: *E, r: Routed, tag: []const u8, j: i64, k2: i64, dn: bool, tmax: i6
+         try e.buf("L.gm.{s}{d}.pcnt", .{ tag, j }, .i32, &.{tmax}),
+         try e.buf("L.gm.{s}{d}.npass", .{ tag, j }, .i32, &.{1}),
+     };
+-    try e.glue("gm_plan", &.{ r.pk, p[0], p[1], p[2], p[3], p[4], .{ .i = k2 }, .{ .b = dn }, .{ .i = pass }, .{ .i = r.Et } });
++    try e.glue("gm_plan", &.{ r.io.pk, p[0], p[1], p[2], p[3], p[4], .{ .i = k2 }, .{ .b = dn }, .{ .i = pass }, .{ .i = r.Et } });
+     return p;
+ }
+ 
+@@ -128,29 +136,30 @@ fn gateup(e: *E, r: Routed, tab: [3]Arg, k2g: Arg, p: [5]Arg, j: i64) !void {
+ 
+ fn gateupCfg(e: *E, r: Routed, tab: [3]Arg, k2g: Arg, p: [5]Arg, j: i64, cfg: i64) !void {
+     try e.ext("tf_dsv41_x3gm_v1.gateup2", &.{
+-        r.xg,                                                        r.xu,
++        r.io.xg,                                                     r.io.xu,
+         tab[0],                                                      tab[1],
+         k2g,                                                         p[0],
+         p[1],                                                        p[2],
+         p[3],                                                        p[4],
+         try ticketAt(e, r, j),                                       try e.weight("{s}.w1.svh", .{r.pre}, .f16, &.{ r.Et, r.I }),
+         try e.weight("{s}.w3.svh", .{r.pre}, .f16, &.{ r.Et, r.I }), try e.weight("{s}.w2.suh", .{r.pre}, .f16, &.{ r.Et, r.I }),
+-        r.xd,                                                        .{ .i = r.D },
++        r.io.xd,                                                     .{ .i = r.D },
+         .{ .i = r.I },                                               .{ .b = false },
+         .{ .i = cfg },                                               .{ .b = true },
+         .{ .f = r.limit },                                           .{ .b = true },
+     });
++    if (r.io.scales) |s| try e.appendLast(&.{ s[0], s[1] });
+ }
+ 
+ /// x3gm.cpp down2(xd, td, k2e, order, pe, poff, pcnt, npass, ticket, svh_d, y, K, N, cfg, use_ticket, tables)
+ fn down(e: *E, r: Routed, td: Arg, k2d: Arg, p: [5]Arg, j: i64) !void {
+     try e.ext("tf_dsv41_x3gm_v1.down2", &.{
+-        r.xd,                               td,
++        r.io.xd,                            td,
+         k2d,                                p[0],
+         p[1],                               p[2],
+         p[3],                               p[4],
+         try ticketAt(e, r, max_widths + j), try e.weight("{s}.w2.svh", .{r.pre}, .f16, &.{ r.Et, r.D }),
+-        r.y,                                .{ .i = r.I },
++        r.io.y,                             .{ .i = r.I },
+         .{ .i = r.D },                      .{ .i = cfg_dn },
+         .{ .b = true },                     .{ .b = true },
+     });
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_experts.zig b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+index 8bb204e8ed..1cf3663cf5 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -355,13 +355,18 @@ pub fn x3gmExt(o: exl3.Ops, scratch: ?*ops.PfdFp8Scratch, func: []const u8, args
+         return true;
+     }
+     if (is(func, "gateup2")) {
+-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xg", "xu", "tg", "tu", "k2e", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_g", "svh_u", "suh_d", "xd", "K", "N", "shx", "cfg", "use_ticket", "limit", "tables" } };
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xg", "xu", "tg", "tu", "k2e", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_g", "svh_u", "suh_d", "xd", "K", "N", "shx", "cfg", "use_ticket", "limit", "tables", "sg", "su" } };
+         const shx = try c.boolean(17, false);
+         const cfg = try c.usz(18);
+         const K = try c.usz(15);
+         const N = try c.usz(16);
+         const xg_t = try c.tensor(0);
+         const P = try dim(xg_t, 0);
++        // a group's inputs (TF_DSV41_PF_GROUP, block_prefill_group.zig): one byte a value, the scales their own tensors
++        if (xg_t.dtype == .i8) {
++            try o.gmFp8Gateup(xg_t.ptr, try c.ptr(22), try c.ptr(1), try c.ptr(23), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), K, N, shx, cfg == exl3.gu2_cfg and !shx, try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
++            return true;
++        }
+         if (o.f.gm_fp8 != null and pfMoeFp8RotEligible(P, K) and (N & 127) == 0) {
+             const sc_off = pfMoeFp8ScaleOff(P, K);
+             const xg_ptr = xg_t.ptr;
+@@ -410,11 +415,17 @@ pub fn x3gmExt(o: exl3.Ops, scratch: ?*ops.PfdFp8Scratch, func: []const u8, args
+         return true;
+     }
+     if (is(func, "rot")) {
+-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "x_stride", "pick", "suh0", "suh1", "out0", "out1", "K", "slots", "pairs", "mats" } };
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "x_stride", "pick", "suh0", "suh1", "out0", "out1", "K", "slots", "pairs", "mats", "sg", "su" } };
+         const x = try c.tensor(0);
+         const K = try c.usz(7);
+         const pairs = try c.usz(9);
+         const mats = try c.usz(10);
++        const out = try c.tensor(5);
++        if (out.dtype == .i8) {
++            if (!pfMoeFp8RotEligible(pairs, K)) return error.Shape;
++            try o.gmRotFp8(try input(x.dtype), x.ptr, try c.usz(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), out.ptr, try c.ptr(11), try c.ptr(6), try c.ptr(12), K, try c.usz(8), pairs, mats);
++            return true;
++        }
+         if (o.f.gm_fp8 != null and pfMoeFp8RotEligible(pairs, K)) {
+             const sc_off = pfMoeFp8ScaleOff(pairs, K);
+             const out0 = try c.ptr(5);
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index 712b92292d..affcde8064 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -169,6 +169,8 @@ pub const Floor = struct {
+ 
+ pub const Settings = struct {
+     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
++    /// TF_DSV41_PF_GROUP: a round's rows while one prompt is read and no other request is in (0: `rows`)
++    alone_rows: u64 = 0,
+     decode_rows: u64 = 512, // TF_DSV41_PREFILL_DECODE_ROWS: cap rows/round while decoders are active (0: uncapped)
+     oldest_pct: u64 = 0, // TF_DSV41_PREFILL_OLDEST_PCT: reserve for the oldest prefill, 0 disables it
+     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
+@@ -497,6 +499,8 @@ pub const Planner = struct {
+         for (p.seqs.items) |*x| if (!x.decoding and x.done < x.n - 1) try waiting.append(p.gpa, x);
+         var budget: u64 = if (waiting.items.len > 0) try p.roundRows(waiting.items, mem) else p.s.rows;
+         if (decoding and p.s.decode_rows > 0) budget = @min(budget, p.s.decode_rows);
++        // the whole group only for the one request there is, and not when memory has cut the rows
++        if (p.seqs.items.len == 1 and waiting.items.len == 1 and budget == p.s.rows) budget = @max(budget, p.s.alone_rows);
+         std.mem.sort(*Seq, waiting.items, {}, struct {
+             fn less(_: void, a: *Seq, b: *Seq) bool {
+                 const la = a.n - 1 - a.done;
+diff --git a/zig/src/families/deepseek_v41/kv/sched_crash_test.zig b/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
+index 16aa494c12..981e6deb36 100644
+--- a/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
++++ b/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
+@@ -42,6 +42,35 @@ test "the smallest repro: 2040 of 2048 rows to one prompt, a second prompt's min
+     try std.testing.expectEqual(@as(u64, 16), r.pieces[1].end); // budget 8 -> -8, then skips
+ }
+ 
++test "TF_DSV41_PF_GROUP: a whole group's rows only for the one request there is" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const s: sched.Settings = .{ .rows = 2048, .alone_rows = 8192, .decode_rows = 1024, .sessions = false };
++    // alone: 8,192 rows at once, and what is left at the end
++    var p = sched.Planner.init(arena.allocator(), s);
++    try p.seqs.append(p.gpa, seqOf(1, 97_000, 0, 0));
++    try std.testing.expectEqual(@as(u64, 8192), (try planOnce(&p)).pieces[0].end);
++    // a second prompt: 2,048 rows a round for both together
++    try p.seqs.append(p.gpa, seqOf(2, 50_000, 0, 1));
++    var rows: u64 = 0;
++    for ((try planOnce(&p)).pieces) |x| rows += x.end - x.start;
++    try std.testing.expect(rows > 0 and rows <= 2048 + sched.grid - 1);
++    // it leaves, a chat writes: the pieces beside a writer
++    p.ended(2);
++    var chat = seqOf(3, 100, 99, 2);
++    chat.decoding = true;
++    try p.seqs.append(p.gpa, chat);
++    const beside = (try planOnce(&p)).pieces;
++    try std.testing.expectEqual(@as(usize, 1), beside.len);
++    try std.testing.expect(beside[0].end - beside[0].start <= 1024);
++    // the switch off: the rows of today
++    var off = s;
++    off.alone_rows = 0;
++    var q = sched.Planner.init(arena.allocator(), off);
++    try q.seqs.append(q.gpa, seqOf(1, 97_000, 0, 0));
++    try std.testing.expectEqual(@as(u64, 2048), (try planOnce(&q)).pieces[0].end);
++}
++
+ test "edge cases: n 1 and cached n - 1 are finals at once; nothing is planned for them" {
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+     defer arena.deinit();
+diff --git a/zig/src/families/deepseek_v41/pfgroup_test.zig b/zig/src/families/deepseek_v41/pfgroup_test.zig
+new file mode 100644
+index 0000000000..20347e36f1
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/pfgroup_test.zig
+@@ -0,0 +1,611 @@
++//! Host tests of TF_DSV41_PF_GROUP: the group's program leaves what its segments leave one after another.
++const std = @import("std");
++const testing = std.testing;
++const block = @import("block.zig");
++const buffers = @import("buffers.zig");
++const calls = @import("block_calls.zig");
++const bp = @import("block_prefill.zig");
++const group = @import("block_prefill_group.zig");
++const check = @import("calls_check.zig");
++const ced = @import("ced.zig");
++const fp = @import("forward_prefill.zig");
++const fg = @import("forward_prefill_group.zig");
++const pk = @import("serve_knobs.zig");
++const Config = @import("config.zig").Config;
++
++fn widths(a: std.mem.Allocator) !block.Widths {
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    return w;
++}
++
++/// CED's encoder: layers 0 .. 20 (20's site and compressor).
++const enc = blk: {
++    var x: [21]u32 = undefined;
++    for (&x, 0..) |*l, i| l.* = i;
++    break :blk x;
++};
++
++/// The served prompt settings, at a context where the index selection streams.
++const served: block.Options = .{ .gm_v2 = .one, .branches = true, .limit = 1 << 20, .rope_rows = (1 << 20) + 2048, .index_budget = 64 << 20, .taps = true, .mhc_site_rows = 512, .stream_rb = 2, .cuda_fuse_dec = true };
++
++// -- a machine that runs a program on values, not numbers -----------------------------------------------------------
++
++/// What each call writes: argument places (`w`) and places it both reads and writes (`rw`); every other tensor is read.
++/// `idle`: places that name the call's own output when they are switched off. Written down from the kernels' own headers.
++const Effect = struct { name: []const u8, w: []const usize = &.{}, rw: []const usize = &.{}, idle: []const usize = &.{} };
++const effects = [_]Effect{
++    .{ .name = "glue.positions", .w = &.{ 0, 1, 2 } },
++    .{ .name = "glue.embed", .w = &.{ 0, 1 } },
++    .{ .name = "tf_dsv41_mhc_pf_v1.run", .w = &.{ 7, 8, 9 }, .rw = &.{1} },
++    .{ .name = "_finish_k", .w = &.{ 3, 4, 5, 8 } },
++    .{ .name = "_site", .rw = &.{2} },
++    .{ .name = "tensorfold_exl3_linear_v4.rot_in", .w = &.{2} },
++    .{ .name = "tensorfold_exl3_linear_v4.unpack", .w = &.{1} },
++    .{ .name = "tf_dsv41_dense3_v1.unpack", .w = &.{1} },
++    .{ .name = "_gemm", .w = &.{5} },
++    .{ .name = "_rms2", .w = &.{ 3, 10 } },
++    .{ .name = "_rope", .w = &.{3} },
++    // the ring's rows outside [start - W + 1, end) are read by nobody: the window before the rows comes in here, the rows by _kv_store
++    .{ .name = "glue.stage_in", .w = &.{ 0, 1 } },
++    .{ .name = "glue.stage_out", .rw = &.{ 0, 1 } },
++    .{ .name = "_kv_store", .rw = &.{ 4, 5 } },
++    .{ .name = "_fused", .w = &.{17} },
++    .{ .name = "glue.exchange", .w = &.{1} },
++    .{ .name = "tf_dsv41_router_gemv_v2.route", .w = &.{ 3, 4, 5, 6 } },
++    .{ .name = "glue.gm_picks", .w = &.{ 2, 3 } },
++    .{ .name = "tf_dsv41_x3gm_v1.rot", .w = &.{ 5, 6, 11, 12 } },
++    .{ .name = "glue.swiglu", .w = &.{2} },
++    .{ .name = "tensorfold_exl3_experts_v1.combine_add", .w = &.{3} },
++    .{ .name = "glue.engram_rows", .w = &.{0} },
++    .{ .name = "tf_dsv41_glue_v1.engram_fuse_dec", .rw = &.{0} },
++    .{ .name = "glue.proj", .w = &.{2} },
++    .{ .name = "tf_dsv41_plain_bf16.gemm_f32", .w = &.{2} },
++    .{ .name = "glue.proj_carry", .w = &.{2} },
++    .{ .name = "glue.zeros", .w = &.{0} },
++    .{ .name = "_pool_norm", .rw = &.{3} },
++    .{ .name = "_index_k", .rw = &.{5} },
++    // KEYS without GATHER is the scores' own buffer
++    .{ .name = "_scores", .w = &.{4}, .idle = &.{6} },
++    .{ .name = "_keys", .w = &.{2} },
++    .{ .name = "glue.topk", .w = &.{1} },
++    .{ .name = "glue.counts", .w = &.{1} },
++    .{ .name = "glue.block_pos", .w = &.{0} },
++    .{ .name = "_stream_rb2", .w = &.{6} },
++    .{ .name = "glue.stream_merge", .w = &.{ 1, 3 } },
++    .{ .name = "glue.copy_rows", .w = &.{1} },
++    .{ .name = "glue.ced_stash", .rw = &.{ 5, 6, 7, 8, 9 } },
++};
++
++const Span = struct { a: i64, b: i64, v: u64 };
++
++/// One argument a call read: which call, which argument, under what name, and the value.
++const Seen = struct { member: usize, name: []const u8, arg: usize, role: []const u8, v: u64 };
++
++/// One segment as the machine sees it: where it starts and what a host step reads for it.
++const Where = struct { start: i64, n: i64, member: usize = 0 };
++
++const Machine = struct {
++    a: std.mem.Allocator,
++    /// a role's bytes as spans of values; bytes never written are the role's name itself
++    mem: std.StringHashMapUnmanaged(std.ArrayList(Span)) = .empty,
++    /// a KV source's rows and keys: (first position, value) of each store; a reader sees the stores before its own end
++    stores: std.StringHashMapUnmanaged(std.ArrayList(Span)) = .empty,
++    /// the picks a plan was made of
++    planned: ?u64 = null,
++    /// each member's last rotation: what its two scale tensors must hold when the experts read them (the 8-bit form)
++    scales: [group.max_members]u64 = @splat(0),
++    rounds: u64 = 0,
++    /// what every call but the routed experts' read, a member's in its order
++    log: std.ArrayList(Seen) = .empty,
++
++    fn source(r: []const u8) bool {
++        if (!std.mem.startsWith(u8, r, "s.L")) return false;
++        for ([_][]const u8{ ".comp.v", ".comp.s", ".ik" }) |s| if (std.mem.endsWith(u8, r, s)) return true;
++        return false;
++    }
++
++    /// The value of bytes [a, b) of role `r`, as the segment at `at` reads them.
++    fn read(m: *Machine, r: []const u8, a: i64, b: i64, at: Where) u64 {
++        return m.readIn(r, a, b, at, 1);
++    }
++
++    /// `grain`: what a place counts (2 for one-byte values that stand for two-byte ones)
++    fn readIn(m: *Machine, r: []const u8, a: i64, b: i64, at: Where, grain: i64) u64 {
++        var h = std.hash.Wyhash.init(1);
++        if (source(r)) {
++            if (m.stores.get(r)) |l| for (l.items) |s| if (s.a < at.start + at.n) h.update(std.mem.asBytes(&s.v));
++            return h.final();
++        }
++        var from = a;
++        if (m.mem.get(r)) |l| for (l.items) |s| {
++            if (s.b <= from or s.a >= b) continue;
++            if (s.a > from) hole(&h, (from - a) * grain, (s.a - a) * grain);
++            h.update(std.mem.asBytes(&[_]i64{ (@max(s.a, a) - a) * grain, (@min(s.b, b) - a) * grain, (from - s.a) * grain }));
++            h.update(std.mem.asBytes(&s.v));
++            from = @min(s.b, b);
++        };
++        if (from < b) hole(&h, (from - a) * grain, (b - a) * grain);
++        return h.final();
++    }
++
++    fn hole(h: *std.hash.Wyhash, a: i64, b: i64) void {
++        h.update("never written");
++        h.update(std.mem.asBytes(&[_]i64{ a, b }));
++    }
++
++    fn write(m: *Machine, r: []const u8, a: i64, b: i64, v: u64, at: Where) !void {
++        if (source(r)) {
++            const g = try m.stores.getOrPutValue(m.a, r, .empty);
++            for (g.value_ptr.items) |*s| if (s.a == at.start) {
++                s.v = v;
++                return;
++            };
++            return g.value_ptr.append(m.a, .{ .a = at.start, .b = at.start + at.n, .v = v });
++        }
++        const g = try m.mem.getOrPutValue(m.a, r, .empty);
++        var out: std.ArrayList(Span) = .empty;
++        for (g.value_ptr.items) |s| {
++            // what is left of an overwritten span keeps a value of its own place
++            if (s.a < a) try out.append(m.a, .{ .a = s.a, .b = @min(s.b, a), .v = s.v });
++            if (s.b > b) try out.append(m.a, .{ .a = @max(s.a, b), .b = s.b, .v = s.v });
++        }
++        try out.append(m.a, .{ .a = a, .b = b, .v = v });
++        std.mem.sort(Span, out.items, {}, struct {
++            fn less(_: void, x: Span, y: Span) bool {
++                return x.a < y.a;
++            }
++        }.less);
++        g.value_ptr.* = out;
++    }
++
++    fn effect(name: []const u8) !Effect {
++        for (effects) |e| if (std.mem.eql(u8, e.name, name)) return e;
++        std.debug.print("no effect written down for {s}\n", .{name});
++        return error.UnknownCall;
++    }
++
++    fn carries(c: *const calls.Call) bool {
++        return std.mem.eql(u8, c.name, "glue.copy_rows") and std.mem.endsWith(u8, c.args[1].arg.t.role.buf, ".carry");
++    }
++
++    fn same(x: calls.Tensor, y: calls.Tensor) bool {
++        return x.offset == y.offset and std.mem.eql(u8, x.role.buf, y.role.buf);
++    }
++
++    fn has(l: []const usize, i: usize) bool {
++        return std.mem.indexOfScalar(usize, l, i) != null;
++    }
++
++    /// Runs `c` for the segment at `at`; `parts`: the segments whose rows an expert call holds, in order.
++    fn run(m: *Machine, c: *const calls.Call, at: Where, parts: []const Where) !void {
++        if (std.mem.eql(u8, c.name, "glue.gm_ticket")) return;
++        if (std.mem.eql(u8, c.name, "glue.gm_plan")) {
++            const p = c.args[0].arg.t;
++            m.planned = m.read(p.role.buf, p.offset, @intCast(buffers.extent(p)), at);
++            return;
++        }
++        if (std.mem.eql(u8, c.name, "tf_dsv41_x3gm_v1.gateup2")) return m.experts(c, &.{ 0, 1 }, &.{ 22, 23 }, 14, parts);
++        if (std.mem.eql(u8, c.name, "tf_dsv41_x3gm_v1.down2")) return m.experts(c, &.{0}, &.{}, 10, parts);
++        const e = try effect(c.name);
++        var h = std.hash.Wyhash.init(0);
++        h.update(c.name);
++        // what the host gives a step beside its arguments: the segment's ids and place
++        if (c.glue) h.update(std.mem.asBytes(&[_]i64{ at.start, at.n }));
++        for (c.args, 0..) |x, i| switch (x.arg) {
++            .i => |v| h.update(std.mem.asBytes(&v)),
++            .f => |v| h.update(std.mem.asBytes(&v)),
++            .b => |v| h.update(std.mem.asBytes(&v)),
++            .t => |t| if (!has(e.w, i) and !(has(e.idle, i) and same(t, c.args[e.w[0]].arg.t))) switch (t.role) {
++                .weight => |w| h.update(w),
++                .buf => |r| if (buffers.extent(t) > 0) {
++                    const v = m.read(r, t.offset, @intCast(buffers.extent(t)), at);
++                    h.update(std.mem.asBytes(&v));
++                    // a carry's copy stands at the commit in the one and in the layer in the other: the next member's read of it is compared
++                    if (!carries(c)) try m.log.append(m.a, .{ .member = at.member, .name = c.name, .arg = i, .role = r, .v = v });
++                },
++                .empty => {},
++            },
++            else => {},
++        };
++        const v = h.final();
++        if (std.mem.eql(u8, c.name, "tf_dsv41_x3gm_v1.rot") and c.member < group.max_members) m.scales[c.member] = v;
++        for (c.args, 0..) |x, i| if (x.arg == .t and x.arg.t.role == .buf and (has(e.w, i) or has(e.rw, i)) and buffers.extent(x.arg.t) > 0) {
++            const t = x.arg.t;
++            try m.write(t.role.buf, t.offset, @intCast(buffers.extent(t)), std.hash.Wyhash.hash(i, std.mem.asBytes(&v)), at);
++        };
++    }
++
++    /// An expert kernel: a pair's output is of its own inputs and its own pick, whatever pairs lie beside it. `scales`: the
++    /// 8-bit inputs' scales (a segment alone has them in the inputs' buffer): each member's as its own rotation left them.
++    fn experts(m: *Machine, c: *const calls.Call, in: []const usize, scales: []const usize, out: usize, parts: []const Where) !void {
++        const pick = c.args[if (out == 14) 5 else 3].arg.t; // the plan's order: every pair of the call, once
++        var rows: i64 = 0;
++        for (parts) |p| rows += p.n;
++        const topk = @divExact(pick.shape[0], rows);
++        try testing.expectEqual(pick.shape[0], c.args[out].arg.t.shape[0]);
++        var first: i64 = 0;
++        for (parts, 0..) |p, k| {
++            for (scales, 0..) |i, j| if (i < c.args.len) {
++                const s = pairs(c.args[i].arg.t, first * topk, p.n * topk);
++                var one: Machine = .{ .a = m.a };
++                try one.write(s.role.buf, s.offset, @intCast(buffers.extent(s)), std.hash.Wyhash.hash(11 + j, std.mem.asBytes(&m.scales[k])), p);
++                if (one.read(s.role.buf, s.offset, @intCast(buffers.extent(s)), p) != m.read(s.role.buf, s.offset, @intCast(buffers.extent(s)), p)) return error.WrongScales;
++            };
++            var h = std.hash.Wyhash.init(out);
++            for (c.args) |x| if (x.arg == .t and x.arg.t.role == .weight) h.update(x.arg.t.role.weight);
++            for (in) |i| if (i < c.args.len) {
++                const s = pairs(c.args[i].arg.t, first * topk, p.n * topk);
++                h.update(std.mem.asBytes(&m.readIn(s.role.buf, s.offset, @intCast(buffers.extent(s)), p, if (s.dt == .i8) 2 else 1)));
++            };
++            const o = pairs(c.args[out].arg.t, first * topk, p.n * topk);
++            try m.write(o.role.buf, o.offset, @intCast(buffers.extent(o)), h.final(), p);
++            first += p.n;
++        }
++    }
++
++    fn pairs(t: calls.Tensor, first: i64, n: i64) calls.Tensor {
++        var x = t;
++        x.offset += first * t.stride[0] * @as(i64, @intCast(buffers.dtSize(t.dt)));
++        x.shape = if (t.shape.len == 1) &.{0} else t.shape;
++        return .{ .role = t.role, .dt = t.dt, .shape = shape2(t, n), .stride = t.stride, .offset = x.offset };
++    }
++
++    var shapes: [2]i64 = undefined;
++    fn shape2(t: calls.Tensor, n: i64) []const i64 {
++        shapes[0] = n;
++        if (t.shape.len > 1) shapes[1] = t.shape[1];
++        return shapes[0..t.shape.len];
++    }
++
++    fn scratch(r: []const u8) bool {
++        for (bp.own_scratch) |p| if (std.mem.startsWith(u8, r, p)) return true;
++        return false;
++    }
++
++    /// Other slots' writing rounds: they write over every role that is not this slot's state or the group's workspace.
++    fn round(m: *Machine) !void {
++        m.rounds += 1;
++        var it = m.mem.iterator();
++        while (it.next()) |x| {
++            const r = x.key_ptr.*;
++            if (std.mem.indexOfScalar(u8, r, '~') != null) continue;
++            if (std.mem.startsWith(u8, r, "s.") and !scratch(r)) continue;
++            x.value_ptr.clearRetainingCapacity();
++            try x.value_ptr.append(m.a, .{ .a = 0, .b = 1 << 40, .v = std.hash.Wyhash.hash(m.rounds, "another slot's") });
++        }
++    }
++
++    /// The slot's state after `n` rows: every "s." role but scratch, KV and index rows with it.
++    fn left(m: *Machine, end: i64) !u64 {
++        var names: std.ArrayList([]const u8) = .empty;
++        var it = m.mem.keyIterator();
++        while (it.next()) |k| if (std.mem.startsWith(u8, k.*, "s.") and !scratch(k.*) and std.mem.indexOfScalar(u8, k.*, '~') == null) try names.append(m.a, k.*);
++        var is = m.stores.keyIterator();
++        while (is.next()) |k| try names.append(m.a, k.*);
++        std.mem.sort([]const u8, names.items, {}, struct {
++            fn less(_: void, x: []const u8, y: []const u8) bool {
++                return std.mem.lessThan(u8, x, y);
++            }
++        }.less);
++        var h = std.hash.Wyhash.init(7);
++        for (names.items) |r| {
++            h.update(r);
++            h.update(std.mem.asBytes(&m.read(r, 0, 1 << 40, .{ .start = 0, .n = end })));
++        }
++        return h.final();
++    }
++};
++
++/// The commit's part a next segment reads: the ratio-2 carries (forward_prefill_finish.commitRoles).
++fn commit(m: *Machine, comptime pre: []const u8, at: Where) !void {
++    const cfg: Config = .{};
++    const row: i64 = 2 * 4 * @as(i64, cfg.head_dim);
++    for (enc) |L| if (cfg.isKvSource(L) and cfg.compressRatio(L) == 2) {
++        const shape = try m.a.dupe(i64, &.{ 1, @divExact(row, 4) });
++        const args = try m.a.alloc(calls.Named, 2);
++        args[0] = .{ .arg = .{ .t = .{ .role = .{ .buf = try std.fmt.allocPrint(m.a, pre ++ "L{d}.proj", .{L}) }, .dt = .f32, .shape = shape, .stride = &.{ @divExact(row, 4), 1 }, .offset = (at.n - 1) * row } } };
++        args[1] = .{ .arg = .{ .t = .{ .role = .{ .buf = try std.fmt.allocPrint(m.a, "s.L{d}.carry", .{L}) }, .dt = .f32, .shape = shape, .stride = &.{ @divExact(row, 4), 1 } } } };
++        try m.run(&.{ .triton = false, .glue = true, .name = "glue.copy_rows", .args = args }, at, &.{at});
++    };
++}
++
++/// The group's program over `parts` and its commit; `writers`: other slots' writing rounds run wherever a layer begins.
++fn runGroup(m: *Machine, cs: []const calls.Call, parts: []const Where, writers: bool) !void {
++    var cuts: usize = 0;
++    for (cs, 0..) |*c, i| {
++        try testing.expectEqual(i == 0, c.begin == .window);
++        if (c.begin == .layer) {
++            cuts += 1;
++            if (writers) try m.round();
++        }
++        try m.run(c, parts[c.member], parts);
++    }
++    try testing.expectEqual(enc.len - 1, cuts);
++    if (writers) try m.round();
++    try commit(m, "w." ++ group.shared_tag, parts[parts.len - 1]);
++}
++
++/// The segments one after another, each committed, as the forward runs them today.
++fn runSingly(m: *Machine, cfg: *const Config, w: *const block.Widths, o: block.Options, parts: []const Where, writers: bool) !void {
++    for (parts) |at| {
++        for (try bp.emitReplay(m.a, cfg, w, o, &enc, at.n, at.start, .encoder)) |*c| try m.run(c, at, &.{at});
++        try commit(m, "w.", at);
++        if (writers) try m.round();
++    }
++}
++
++fn placed(a: std.mem.Allocator, rows: []const i64, start: i64, member: usize) ![]Where {
++    const out = try a.alloc(Where, rows.len);
++    var at = start;
++    for (rows, out, 0..) |n, *p, i| {
++        p.* = .{ .start = at, .n = n, .member = member + i };
++        at += n;
++    }
++    return out;
++}
++
++/// Every call of every member reads the values it reads when its segment runs alone; prints the first that does not.
++fn sameReads(alone: []const Seen, grouped: []const Seen, members: usize, loud: bool) bool {
++    for (0..members) |k| {
++        var i: usize = 0;
++        for (alone) |s| if (s.member == k) {
++            while (i < grouped.len and grouped[i].member != k) i += 1;
++            if (i == grouped.len) return loud and miss(k, s, null);
++            const g = grouped[i];
++            if (g.v != s.v or g.arg != s.arg or !std.mem.eql(u8, g.name, s.name)) return loud and miss(k, s, g);
++            i += 1;
++        };
++        while (i < grouped.len) : (i += 1) if (grouped[i].member == k) return loud and miss(k, grouped[i], null);
++    }
++    return true;
++}
++
++fn miss(member: usize, s: Seen, g: ?Seen) bool {
++    std.debug.print("member {d}: alone {s} argument {d} ({s})", .{ member, s.name, s.arg, s.role });
++    if (g) |x| std.debug.print(", in the group {s} argument {d} ({s})\n", .{ x.name, x.arg, x.role }) else std.debug.print(": no such read in the other\n", .{});
++    return false;
++}
++
++const Case = struct { rows: []const i64, start: i64, then: []const i64 = &.{} };
++const cases = [_]Case{
++    .{ .rows = &.{ 2048, 2048, 2048, 2048 }, .start = 0 },
++    .{ .rows = &.{ 2048, 2048, 2048, 2048 }, .start = 900000 },
++    .{ .rows = &.{ 2048, 2048, 2048, 300 }, .start = 40960 },
++    .{ .rows = &.{ 2048, 256 }, .start = 128 },
++    .{ .rows = &.{ 2048, 2048, 1337 }, .start = 6144 },
++    // a chat that starts to write while the group runs: the rest of the prompt comes in 1,024-row pieces between its rounds
++    .{ .rows = &.{ 2048, 2048, 2048, 2048 }, .start = 8192, .then = &.{ 1024, 1024, 1024, 777 } },
++};
++
++/// Programs with one thing wrong: each must be told from the segments.
++const Spoil = enum {
++    /// a member's index selection under the first member's name
++    shared_selection,
++    /// members 0 and 1 share their mHC coefficients
++    shared_coefficients,
++    /// no carry from one member to the next
++    no_carry,
++    /// the last member's combine after the first member's next exchange and rotation
++    late_combine,
++    /// the experts' picks of member 1 left as the first member's
++    wrong_picks,
++    /// the layer begins after the first member's exchange (its received half lies under a forward's name)
++    late_layer,
++    /// the first member's streams under the forward's name
++    bare_streams,
++
++    /// Only a writer's rounds show it: the program alone is right.
++    fn needsWriter(s: Spoil) bool {
++        return s == .late_layer or s == .bare_streams;
++    }
++};
++
++fn spoil(a: std.mem.Allocator, how: Spoil, cs: []calls.Call) ![]calls.Call {
++    var out: std.ArrayList(calls.Call) = .empty;
++    var changed: usize = 0;
++    var held: ?calls.Call = null;
++    for (cs, 0..) |c, i| {
++        var x = c;
++        switch (how) {
++            .shared_selection => changed += try rename(a, &x, "w.k4~g1~sel", "w.k4~g0~sel"),
++            .shared_coefficients => changed += try rename(a, &x, "w.k4~g1~c", "w.k4~g0~c"),
++            .bare_streams => changed += try rename(a, &x, "w.k4~g0~x", "w.x"),
++            .no_carry => if (Machine.carries(&c)) {
++                changed += 1;
++                continue;
++            },
++            .wrong_picks => if (std.mem.eql(u8, c.name, "glue.gm_picks") and c.member == 1) {
++                changed += 1;
++                continue;
++            },
++            .late_combine => {
++                if (std.mem.eql(u8, c.name, "tensorfold_exl3_experts_v1.combine_add") and changed == 0 and nextLayer(cs[i + 1 ..])) {
++                    held = c;
++                    changed += 1;
++                    continue;
++                }
++                if (held != null and std.mem.eql(u8, c.name, "glue.gm_ticket")) {
++                    try out.append(a, held.?);
++                    held = null;
++                }
++            },
++            .late_layer => {
++                if (c.begin == .layer) {
++                    try testing.expectEqualStrings("glue.exchange", c.name);
++                    x.begin = .none;
++                    changed += 1;
++                } else if (i > 0 and cs[i - 1].begin == .layer) x.begin = .layer;
++            },
++        }
++        try out.append(a, x);
++    }
++    try testing.expect(changed > 0);
++    return out.items;
++}
++
++fn nextLayer(cs: []const calls.Call) bool {
++    return cs.len > 0 and cs[0].begin == .layer;
++}
++
++fn rename(a: std.mem.Allocator, c: *calls.Call, from: []const u8, to: []const u8) !usize {
++    var n: usize = 0;
++    const args = try a.dupe(calls.Named, c.args);
++    for (args) |*x| if (x.arg == .t and x.arg.t.role == .buf and std.mem.startsWith(u8, x.arg.t.role.buf, from)) {
++        x.arg.t.role = .{ .buf = try std.fmt.allocPrint(a, "{s}{s}", .{ to, x.arg.t.role.buf[from.len..] }) };
++        n += 1;
++    };
++    c.args = args;
++    return n;
++}
++
++fn sameAsSingly(o: block.Options, cse: Case, writers: bool, fp8: bool, how: ?Spoil) !bool {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    var one: Machine = .{ .a = a };
++    var all: Machine = .{ .a = a };
++    const parts = try placed(a, cse.rows, cse.start, 0);
++    const end = parts[parts.len - 1].start + parts[parts.len - 1].n;
++    const rest = try placed(a, cse.then, end, parts.len);
++    try runSingly(&one, &cfg, &w, o, parts, false);
++    try runSingly(&one, &cfg, &w, o, rest, false);
++    const cs = try group.emitGroup(a, &cfg, &w, o, fp8, &enc, cse.rows, cse.start);
++    try runGroup(&all, if (how) |x| try spoil(a, x, cs) else cs, parts, writers);
++    try runSingly(&all, &cfg, &w, o, rest, writers);
++    const stop = if (rest.len > 0) rest[rest.len - 1].start + rest[rest.len - 1].n else end;
++    return sameReads(one.log.items, all.log.items, parts.len + rest.len, how == null) and try one.left(stop) == try all.left(stop);
++}
++
++test "TF_DSV41_PF_GROUP leaves every byte its segments leave one after another: exchanges, KV, index, carries, stash" {
++    for (cases) |cse| for ([_]bool{ false, true }) |bf16_y| for ([_]bool{ false, true }) |fp8| {
++        var o = served;
++        o.pf_moe_bf16_y = bf16_y;
++        try testing.expect(try sameAsSingly(o, cse, false, fp8, null));
++    };
++}
++
++test "TF_DSV41_PF_GROUP beside a chat that starts to write: its rounds run at every layer, then between 1,024-row pieces" {
++    for (cases) |cse| try testing.expect(try sameAsSingly(served, cse, true, false, null));
++}
++
++test "TF_DSV41_PF_GROUP: programs with one thing wrong are told from the segments" {
++    const cse: Case = .{ .rows = &.{ 2048, 2048, 2048 }, .start = 8192 };
++    for (std.enums.values(Spoil)) |how| {
++        errdefer std.debug.print("spoiled: {t}\n", .{how});
++        try testing.expect(!try sameAsSingly(served, cse, true, false, how));
++        try testing.expectEqual(how.needsWriter(), try sameAsSingly(served, cse, false, false, how));
++    }
++}
++
++test "TF_DSV41_PF_GROUP: a member with another's scales is told (8-bit inputs)" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    const parts = try placed(a, &.{ 2048, 2048 }, 0, 0);
++    const cs = try group.emitGroup(a, &cfg, &w, served, true, &enc, &.{ 2048, 2048 }, 0);
++    var turned: usize = 0;
++    for (cs) |*c| if (std.mem.eql(u8, c.name, "tf_dsv41_x3gm_v1.rot") and c.member == 1) {
++        const args = try a.dupe(calls.Named, c.args);
++        try testing.expect(args[11].arg.t.dt == .f32 and args[11].arg.t.offset == args[12].arg.t.offset - 2 * 2048 * 6 * 4);
++        args[11].arg.t.offset -= 2048 * 6 * 4; // over the first member's
++        c.args = args;
++        turned += 1;
++    };
++    try testing.expectEqual(enc.len - 1, turned);
++    var m: Machine = .{ .a = a };
++    try testing.expectError(error.WrongScales, runGroup(&m, cs, parts, false));
++}
++
++test "TF_DSV41_PF_GROUP: how a prompt's rows are cut into members" {
++    const Cut = struct { left: usize, most: u32, rows: []const i64 };
++    for ([_]Cut{
++        .{ .left = 97000, .most = 4, .rows = &.{ 2048, 2048, 2048, 2048 } },
++        .{ .left = 97000, .most = 2, .rows = &.{ 2048, 2048 } },
++        .{ .left = 8192, .most = 4, .rows = &.{ 2048, 2048, 2048, 2048 } },
++        .{ .left = 8191, .most = 4, .rows = &.{ 2048, 2048, 2048, 2047 } },
++        .{ .left = 6144 + 256, .most = 4, .rows = &.{ 2048, 2048, 2048, 256 } },
++        .{ .left = 6144 + 255, .most = 4, .rows = &.{ 2048, 2048, 2048 } },
++        .{ .left = 6144 + 256, .most = 3, .rows = &.{ 2048, 2048, 2048 } },
++        .{ .left = 2048 + 256, .most = 4, .rows = &.{ 2048, 256 } },
++        .{ .left = 2048 + 255, .most = 4, .rows = &.{} },
++        .{ .left = 2048, .most = 4, .rows = &.{} },
++        .{ .left = 300, .most = 4, .rows = &.{} },
++    }) |c| {
++        const g = fg.split(2048, c.most, c.left);
++        try testing.expectEqualSlices(i64, c.rows, if (g) |*x| x.of() else &.{});
++        if (g) |x| try testing.expect(x.total() <= c.left);
++    }
++}
++
++test "TF_DSV41_PF_GROUP: every group stays in the workspace planned for the full one, its other roles in the forward's plan" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const cfg: Config = .{};
++    var wa = std.heap.ArenaAllocator.init(testing.allocator);
++    defer wa.deinit();
++    const w = try widths(wa.allocator());
++    const last = (1 << 20) - 4 * 2048 - 2; // the last even start a full group fits at
++    for ([_]bool{ false, true }) |fp8| {
++        _ = arena.reset(.retain_capacity);
++        const a = arena.allocator();
++        var o = served;
++        o.pf_moe_bf16_y = fp8;
++        var own: buffers.Plan = .{ .a = a };
++        var forward: buffers.Plan = .{ .a = a };
++        for ([_]i64{ 0, last }) |start| {
++            try own.add(try group.emitGroup(a, &cfg, &w, o, fp8, &enc, &.{ 2048, 2048, 2048, 2048 }, start));
++        }
++        // the forward's own plan for its segments (forward_prefill.planPrograms, planReplay)
++        for ([_]i64{ 0, (1 << 20) - 2048 }) |start| try forward.add(try bp.emitReplay(a, &cfg, &w, o, &enc, 2048, start, .encoder));
++        try @import("index_scratch.zig").plan(&forward, 2048, o, &cfg, "");
++        var bytes: u64 = 0;
++        for (own.sizes.keys(), own.sizes.values()) |r, v| {
++            if (std.mem.indexOf(u8, r, fp.K4.tag) != null) bytes += std.mem.alignForward(u64, v, 256) else if (v > forward.sizes.get(r) orelse 0) {
++                std.debug.print("{s}: {d} bytes, the forward plans {d}\n", .{ r, v, forward.sizes.get(r) orelse 0 });
++                return error.TestUnexpectedResult;
++            }
++        }
++        // what the card gives while a long prompt is read: 1.5 GiB for 16-bit inputs, 1.0 for 8-bit ones
++        try testing.expect(bytes >> 20 < @as(u64, if (fp8) 1100 else 1600));
++        var tail: i64 = group.min_rows;
++        while (tail <= 2048) : (tail += 73) for (1..4) |whole| for ([_]i64{ 0, 65536, last }) |start| {
++            var ta = std.heap.ArenaAllocator.init(testing.allocator);
++            defer ta.deinit();
++            var rows: [4]i64 = @splat(2048);
++            rows[whole] = tail;
++            var p: buffers.Plan = .{ .a = ta.allocator() };
++            try p.add(try group.emitGroup(ta.allocator(), &cfg, &w, o, fp8, &enc, rows[0 .. whole + 1], start));
++            for (p.sizes.keys(), p.sizes.values()) |r, v| {
++                const room = (if (std.mem.indexOf(u8, r, fp.K4.tag) != null) own else forward).sizes.get(r) orelse 0;
++                if (v > room) std.debug.print("{s}: {d} bytes at a last member of {d} rows, {d} planned\n", .{ r, v, tail, room });
++                try testing.expect(v <= room);
++            }
++        };
++    }
++}
++
++test "TF_DSV41_PF_GROUP: the read-ahead's batches are the members' own rows, each with the tokens before it" {
++    var ids: [5000]u32 = undefined;
++    for (&ids, 0..) |*x, i| x.* = @intCast(i);
++    const first = 700; // the prompt's token the batch starts at; three tokens are kept before it
++    for ([_]usize{ 2048, 1024, 2, 4300 }) |rows| for ([_]usize{ 0, 2, 3 }) |known| {
++        var whole: fp.Next = .{ .ids = ids[first..], .before = undefined, .len = known };
++        @memcpy(whole.before[0..known], ids[first - known .. first]);
++        var parts: fp.Next.Parts = .{ .whole = &whole, .rows = rows, .keep = 3 };
++        var at: usize = first;
++        while (parts.next()) |p| {
++            const n = @min(rows, ids.len - at);
++            const before = @min(3, known + (at - first));
++            try testing.expectEqualSlices(u32, ids[at..][0..n], p.ids);
++            try testing.expectEqualSlices(u32, ids[at - before .. at], p.before[0..p.len]);
++            at += n;
++        }
++        try testing.expectEqual(ids.len, at);
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index 8cdd5d76dd..f9dc3f1462 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -52,6 +52,7 @@ pub const SchedHost = struct {
+         s.rows = @intCast(@import("forward_prefill.zig").segmentRows(gt.f));
+         // TF_DSV41_PF_TBO: a round's piece holds a pair of segments (forward_prefill.prompt runs them on two streams)
+         if (gt.f.opts.pf_tbo) s.rows *= 2;
++        s.alone_rows = @import("forward_prefill.zig").aloneRows(gt.f);
+         s.sessions = gt.sessions != null;
+         if (try flag("TF_DSV41_PIECES_FLOOR")) try s.withFloorFromEnv();
+         return s;
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index f40152f0a3..7f4964e1c7 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -90,6 +90,11 @@ pub fn pfTboGmSms(get: Get) !u32 {
+     return @import("sys").environment.value(u32, "TF_DSV41_PF_TBO_GM_SMS", get("TF_DSV41_PF_TBO_GM_SMS"), tbo_gm_sms);
+ }
+ 
++/// TF_DSV41_PF_GROUP (unset / 0 off, 2 to 4): prefill segments whose routed experts run once a layer for all of them.
++pub fn pfGroup(get: Get) !u32 {
++    return @import("sys").environment.value(u32, "TF_DSV41_PF_GROUP", get("TF_DSV41_PF_GROUP"), 0);
++}
++
+ /// TF_DSV41_STREAM_RB (unset / 0 off, 1, 2 or 4): the stream top-k's twin: 1 `_stream_pf`, 2 / 4 `_stream_rb<N>`.
+ pub fn streamRb(get: Get) !i64 {
+     return @import("sys").environment.value(i64, "TF_DSV41_STREAM_RB", get("TF_DSV41_STREAM_RB"), 0);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 86651d0018..6b342498c2 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -111,6 +111,14 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+         return error.BadKnob;
+     }
+     f.opts.pf_tbo = try pfTbo(&env);
++    const st = pf.state(f);
++    st.group = try pk.pfGroup(&env);
++    st.group_fp8 = f.runner.kernels.exl3.gm_fp8 != null;
++    // a group is CED encoder segments of the forward's own rows on one stream, x3gm v2's one plan a layer
++    if (st.group > 0 and (st.mode != .replay or f.opts.gm_v2 != .one or big or f.opts.pf_tbo or try pfOverlap(&env) > 0 or f.opts.world > 2)) {
++        std.log.scoped(.dsv41).err("TF_DSV41_PF_GROUP={d} needs TF_DSV41_PREFILL=replay and TF_DSV41_GM_V2=1, at most two ranks, and TF_DSV41_PF_4K, _PF_TBO and _PF_OVERLAP off", .{st.group});
++        return error.BadKnob;
++    }
+     f.opts.stream_rb = try streamRb(&env);
+     f.opts.index_bound = try indexBound(&env);
+     f.opts.short_idx_skip = try shortIdxSkip(&env);
+@@ -165,6 +173,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     if (f.opts.stream_rb == 1) log.info("stream top-k: _stream_pf (the next tile's key loads issued ahead)", .{});
+     if (f.opts.stream_rb > 1) log.info("stream top-k: {d} rows a program (_stream_rb{d})", .{ f.opts.stream_rb, f.opts.stream_rb });
+     if (f.opts.pf_tbo) log.info("prefill tbo: encoder segments two at a time on two streams, x3gm on at most {d} SMs (0: all){s}", .{ dk.exl3.gm_sms_cap, if (f.opts.pf_overlap > 0) "; TF_DSV41_PF_OVERLAP is off under it" else "" });
++    if (pf.state(f).group > 0) log.info("prefill groups: a prompt read alone runs up to {d} segments of {d} rows together, the routed experts once a layer for all ({s} inputs)", .{ pf.state(f).group, f.opts.prefill_rows, if (pf.state(f).group_fp8) "8-bit" else "16-bit" });
+     if (f.opts.pf_overlap > 0) log.info("prefill overlap: a segment's exchanges in {d} row pieces on the side stream{s}", .{ f.opts.pf_overlap, if (f.opts.pf_overlap_site) ", every piece; the next mixing site in the same pieces, each after its own" else "" });
+     log.info("serve knobs: pf_dense {s}, prefill rows {d}{s}, index budget {d} MiB, R1 {s}, prefetch ahead {s}, x3gm v2 {t}, prefill {t}, mhc pfdec {d}", .{ if (f.opts.pfd != null) "fused" else "off", if (big) pf4k_rows else @as(u32, @intCast(f.opts.prefill_rows)), if (big) " (4K: one x3gm block a segment, in the prefill's own workspace)" else "", f.opts.index_budget >> 20, if (f.opts.r1) "on" else "off", if (pf.state(f).late) "on, behind the launches" else if (pf.state(f).ahead) "on" else "off", f.opts.gm_v2, pf.state(f).mode, f.opts.mhc_pf_rows });
+ }
+diff --git a/zig/src/families/deepseek_v41/state_test.zig b/zig/src/families/deepseek_v41/state_test.zig
+index c8e05b6615..e473d5049c 100644
+--- a/zig/src/families/deepseek_v41/state_test.zig
++++ b/zig/src/families/deepseek_v41/state_test.zig
+@@ -24,6 +24,7 @@ test {
+     _ = @import("profile_rows.zig");
+     _ = @import("profile.zig");
+     _ = @import("pftbo_test.zig");
++    _ = @import("pfgroup_test.zig");
+     _ = @import("pfovl_test.zig");
+     _ = @import("streamrb_test.zig");
+ }
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index ae4583873b..3be5fd3d4f 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -234,7 +234,7 @@ pub const GpuTarget = struct {
+         const st = pf.state(t.f);
+         if (cancel == null or st.mode != .replay) return t.f.prefill(ids);
+         const rows: usize = if (st.k4) pf.K4.rows else @intCast(t.f.opts.prefill_rows);
+-        var pass = @import("whole_prefill.zig").Pass.init(ids, rows, t.f.opts.pf_tbo, cancel.?);
++        var pass = @import("whole_prefill.zig").Pass.init(ids, rows, if (t.f.opts.pf_tbo) 2 else @max(1, st.group), cancel.?);
+         while (try pass.next()) |part| {
+             if (part.ahead.len > 0) try t.f.prefillAhead(part.ahead);
+             try t.f.prefill(part.ids);
+diff --git a/zig/src/families/deepseek_v41/whole_prefill.zig b/zig/src/families/deepseek_v41/whole_prefill.zig
+index 7f0a7805e3..4789d73907 100644
+--- a/zig/src/families/deepseek_v41/whole_prefill.zig
++++ b/zig/src/families/deepseek_v41/whole_prefill.zig
+@@ -9,8 +9,9 @@ pub const Pass = struct {
+     group: usize,
+     cancel: CancelCheck,
+ 
+-    pub fn init(ids: []const u32, rows: usize, tbo: bool, cancel: CancelCheck) Pass {
+-        return .{ .rest = ids, .rows = rows, .group = if (tbo) 2 * rows else rows, .cancel = cancel };
++    /// `segments`: what the forward runs at once (TF_DSV41_PF_TBO: 2, TF_DSV41_PF_GROUP: its count).
++    pub fn init(ids: []const u32, rows: usize, segments: usize, cancel: CancelCheck) Pass {
++        return .{ .rest = ids, .rows = rows, .group = segments * rows, .cancel = cancel };
+     }
+ 
+     const Part = struct { ids: []const u32, ahead: []const u32 };
+@@ -45,7 +46,7 @@ test "whole prefill: cancel before dispatch, between groups and before a snapsho
+         const width: usize = if (tbo) 8192 else 4096;
+         for ([_]usize{ 0, width, ids.len }) |stop_at| {
+             var stop: Stop = .{};
+-            var pass = Pass.init(&ids, 4096, tbo, stop.hook());
++            var pass = Pass.init(&ids, 4096, if (tbo) 2 else 1, stop.hook());
+             var done: usize = 0;
+             while (done < stop_at) done += (try pass.next()).?.ids.len;
+             try t.expectEqual(stop_at, done);
+@@ -66,7 +67,7 @@ test "whole prefill: a resumed range across image rows retains absolute vision i
+     for ([_]bool{ false, true }) |tbo| {
+         var stop: Stop = .{};
+         var at: usize = 1024;
+-        var pass = Pass.init(ids[at..cut], 2048, tbo, stop.hook());
++        var pass = Pass.init(ids[at..cut], 2048, if (tbo) 2 else 1, stop.hook());
+         while (try pass.next()) |part| {
+             try t.expectEqualSlices(u32, ids[at..][0..part.ids.len], part.ids);
+             at += part.ids.len;
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 068897c975..f39928b23d 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -91,6 +91,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_PF_DENSE_CFG", .scope = .dsv41, .kind = .pair, .max = 7, .trim = " ", .pair_default = 8, .forms = "configuration id 0-7, optionally followed by group 1-1024 (default 8)" },
+             .{ .name = "TF_DSV41_PF_OVERLAP", .scope = .dsv41, .kind = .u64, .max = 8, .trim = " ", .forms = "a whole count 0..8 (default 0)" },
+             .{ .name = "TF_DSV41_MHC_SITE_ROWS", .scope = .dsv41, .kind = .u64, .min = 256, .max = 4096, .step = 16, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 256..4096, a multiple of 16 (default 0)" },
++            .{ .name = "TF_DSV41_PF_GROUP", .scope = .dsv41, .kind = .u32, .min = 2, .max = 4, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 2..4 (default 0)" },
+             .{ .name = "TF_DSV41_PF_TBO_GM_SMS", .scope = .dsv41, .kind = .u32, .min = 8, .max = 48, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 8..48 (default 0)" },
+             .{ .name = "TF_DSV41_STREAM_RB", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 4 }, .trim = " ", .forms = "a whole count 0 / 1 / 2 / 4 (default 0)" },
+             .{ .name = "TF_DSV41_MHC_PFDEC", .scope = .dsv41, .kind = .u64, .max = 64, .trim = " \t", .forms = "a whole count 0..64 (default 0)" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index 1ef884017b..2b015cffb7 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -95,6 +95,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_PF_4K_MEMORY_OK", "1" },
+         .{ "TF_DSV41_PF_OVERLAP_SITE", "1" },
+         .{ "TF_DSV41_PF_TBO", "1" },
++        .{ "TF_DSV41_PF_GROUP", "4" },
+         .{ "TF_DSV41_INDEX_BOUND", "1" },
+         .{ "TF_DSV41_X3LD_EPI", "1" },
+         .{ "TF_DSV41_PF_DENSE", "off" },
+@@ -205,12 +206,14 @@ test "DeepSeek runtime: bounds and tool controls never leak into common startup"
+         .{ "TF_DSV41_GRAPH_BUCKET_GROW", "0.5" }, .{ "TF_DSV41_GRAPH_BUCKET_GROW", "17" },
+         .{ "TF_DSV41_MAX_ROWS", "17" },           .{ "TF_DSV41_TREE", "1" },
+         .{ "TF_DSV41_DRAFT_DEPTH", "16" },        .{ "TF_DSV41_STALL_EXIT_S", "18446744074" },
++        .{ "TF_DSV41_PF_GROUP", "1" },            .{ "TF_DSV41_PF_GROUP", "5" },
+         .{ "TF_DSV41_DRAFT_TEMP_SCALE", "-0.1" }, .{ "TF_DSV41_DRAFT_TEMP_SCALE", "nan" },
+     }) |c| try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
+     for ([_][]const u8{ "COUNT", "FN_LAYERS", "TF_TP_WORLD", "TF_TP_RANK", "HOME", "TF_DSV41_SESSION_SLOTS_TURNS" }) |name|
+         for (e.rules) |r| try t.expect(!std.mem.eql(u8, name, r.name));
+     try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_MHC_SITE_ROWS", "0"));
+     try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_PF_TBO_GM_SMS", "0"));
++    try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_PF_GROUP", "0"));
+     try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_L2PF_ROWS", "0"));
+     try t.expectEqual(@as(?u64, 18446744073709551615), try e.parse("TF_DSV41_GRAPH_ROWS_MAX", "18446744073709551615"));
+ }

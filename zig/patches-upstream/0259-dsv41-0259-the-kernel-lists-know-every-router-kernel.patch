@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:33:00 -0500
+Subject: [PATCH 259/263] dsv41 0259: the kernel lists know every router kernel
+
+Tests and records only.
+---
+ zig/src/core/contract/dsv41_1214_records.zig         | 5 +++++
+ zig/src/families/deepseek_v41/catalog_geometry.zig   | 1 +
+ zig/src/families/deepseek_v41/launch_bounds_test.zig | 2 +-
+ 3 files changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index e186220d7e..a19ffcb1ce 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -73,6 +73,11 @@ const entries = [_]Entry{
+     entry("dsv41_pfdense_k8", "tf_dsv41_pfd_fp8_256_lanes_k8", 512, 77824, 1, true, 122, 0, 512),
+     entry("dsv41_pfdense_k12", "tf_exl3_pfd_fp8_k12", 256, 45056, 1, true, 128, 0, 256),
+     entry("dsv41_pfdense_k12", "tf_exl3_pfd_fp8_lanes_k12", 256, 45056, 1, true, 126, 0, 256),
++    // the router's kernels between the first widths, and the cut behind TF_DSV41_PF_ROUTER_TC's own multiply: read from this tree's image
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi3ELi4EEEvNS_4ArgsE", 128, 0, 1, false, 80, 5376, 128),
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi5ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 80, 10368, 256),
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi6ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 80, 12416, 256),
++    entry("dsv41_router_gemv", "tf_dsv41_router_select_logits", 256, 0, 1, false, 76, 0, 256),
+     entry("dsv41_topk_b", "_ZN10dsv41_topk16topk_wide_kernelENS_4ArgsE", 512, 0, 8, false, 64, 3232, 512),
+     entry("dsv41_sampling", "dsv41_sampling_max_fin", 32, 0, 1, false, 40, 0, 32),
+     entry("dsv41_sampling", "dsv41_sampling_max_merge", 32, 0, 1, false, 48, 0, 32),
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 89b17a2929..94b974f8de 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -29,6 +29,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     for (f.gemv) |row| for (row, 0..) |fun, i| note(fun, o.rg.wide[i][0] * 32, 0, 1);
+     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
+     for (f.narrow_extra, 0..) |fun, i| note(fun, o.rg.narrow_extra[i][1] * 32, 0, 1);
++    if (f.router_select_logits) |fun| note(fun, 256, 0, 1);
+     for (f.pfd, 0..) |width, ki| for (width) |row| for (row, 0..) |fun, i| if (fun) |value| {
+         note(value, o.pfd.threads(i), o.pfd.smem(i, o.pfd.k2s[ki]), 1);
+     };
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index e2185d7b89..bf5c700e8d 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,7 +112,7 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 93), checked); // 80, the five kernels of TF_DSV41_DS_HEAD2, the four of TF_DSV41_PF_DENSE_JOIN, the four at 4 bits
++    try t.expectEqual(@as(usize, 97), checked); // 80, the five kernels of TF_DSV41_DS_HEAD2, the four of TF_DSV41_PF_DENSE_JOIN, the four at 4 bits, four of the router's
+ }
+ 
+ test "DeepSeek bounds: a dense selection past 45 entries a thread launches topk_wide, its candidate blocks topk_b" {

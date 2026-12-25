@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:00:11 +0000
+Subject: [PATCH] dsv41 0213: TF_DSV41_ADMIT_READERS, a start's check of every
+ group's codebook mark by several threads
+
+Before the first weight is read, a start looks at the four-byte codebook mark of every quantized group: 47,887 reads in the
+2.9 bit checkpoint, one after another. On two Sparks 10.0 s of a start pass there. The same reads on a third machine
+(an x86 host, a real copy of the checkpoint, page cache dropped, MEASURED): one thread 8.1 s, 8 threads 1.5, 16 threads 1.0.
+
+With TF_DSV41_ADMIT_READERS=2, 4, 8 or 16 the marks are listed in the plan's order and checked by that many threads. Every
+mark is still checked, and a start with a bad one is refused with the error one thread would have met first. Default 1: the
+same checks in the same order as before. No file that names the prepared folder is touched.
+
+Tests: every mark once from 1 to 16 readers; of two bad marks the first in order decides, though the later is found first;
+marks in a real checkpoint folder of three shards, all good and with one wrong. Two wrong versions were refused.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/src/families/deepseek_v41/admit_marks.zig | 158 ++++++++++++++++++
+ .../families/deepseek_v41/cuda_weights.zig    |  41 +++--
+ .../deepseek_v41/env_validate_test.zig        |   4 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 6 files changed, 187 insertions(+), 19 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/admit_marks.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index e26514249b..93ac07998a 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -344,6 +344,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_ACCEPT_LOG` | tool, test | writes |
+ | `TF_DSV41_ADMIT_CACHE_KEEP_GB` | tool, test | other |
+ | `TF_DSV41_ADMIT_FREE_FLOOR_GIB` | tool, test | other |
++| `TF_DSV41_ADMIT_READERS` | tool, test | other |
+ | `TF_DSV41_AOT_GUARD` | tool, test | other |
+ | `TF_DSV41_AOT_TRACE` | tool, test | writes |
+ | `TF_DSV41_ARENA` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 4fea6cb7c4..07ebf8b829 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -628,6 +628,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PROMPT_PROF` | 0 or 1 |
+ | `TF_DSV41_PHASES` | 0 (off), 1 (wall phases), or sync (synchronized phases); unset or blank: off |
+ | `TF_DSV41_PREPARED_WRITE` | 0 or 1 |
++| `TF_DSV41_ADMIT_READERS` | 1, 2, 4, 8 or 16 (default 1): threads that check every quantized group's codebook mark at a start |
+ | `TF_DSV41_PREPARED_READERS` | 1, 2, 4, 8 or 16 (default 1): threads that read one prepared file; above 1 straight from the drive, past the page cache |
+ | `TF_DSV41_PREPARED_VERIFY` | 0 or 1 |
+ | `TF_DSV41_ROUND_GRAPH` | 0, 1 or split and gate separated by comma or space |
+diff --git a/zig/src/families/deepseek_v41/admit_marks.zig b/zig/src/families/deepseek_v41/admit_marks.zig
+new file mode 100644
+index 0000000000..84da182a22
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/admit_marks.zig
+@@ -0,0 +1,158 @@
++//! TF_DSV41_ADMIT_READERS: the threads of a start's check of every quantized group's codebook mark.
++//!
++//! Each mark is four bytes at its own place in the checkpoint, 47,887 of them in the 2.9 bit one. One read after another
++//! they take a start 8 to 10 s before the first weight is read; the drives answer dozens of such reads at once.
++
++const std = @import("std");
++
++const readers_max = 16;
++
++/// The quantized group at `prefix`, planned at `k2` halves of a bit.
++pub const Mark = struct { prefix: []const u8, k2: u32, expert: bool };
++
++/// Hands every quantized group of `plan` to `sink.mark`, in the plan's order; the release's own forms carry no mark.
++pub fn each(plan: anytype, sink: anytype) !void {
++    for (plan.layers) |layer| {
++        for (layer.groups) |g| try group(g, sink);
++        for (layer.experts) |projection| switch (projection.form) {
++            .exl3 => |x| for (x.prefixes, x.parts) |prefix, part| {
++                try sink.mark(.{ .prefix = prefix, .k2 = part.group.k2(), .expert = true });
++            },
++            .mxfp4 => {},
++        };
++    }
++    if (plan.head) |g| try group(g, sink);
++    if (plan.dspark) |draft| try group(draft.main_proj, sink);
++}
++
++fn group(g: anytype, sink: anytype) !void {
++    if (g.form != .exl3) return; // release forms: dtypes, shapes and 32-blocks checked when planned (plan_release.zig)
++    try sink.mark(.{ .prefix = g.prefix, .k2 = g.form.exl3.part.group.k2(), .expert = false });
++}
++
++/// A sink that keeps the marks for `checkAll`; the prefixes stay the plan's.
++pub const List = struct {
++    gpa: std.mem.Allocator,
++    items: std.ArrayList(Mark) = .empty,
++
++    pub fn mark(l: *List, m: Mark) !void {
++        try l.items.append(l.gpa, m);
++    }
++    pub fn deinit(l: *List) void {
++        l.items.deinit(l.gpa);
++    }
++};
++
++/// `sink.mark` on every mark, from `readers` threads. Refused with the error one thread would have met first.
++pub fn checkAll(marks: []const Mark, readers: u32, sink: anytype) !void {
++    const Work = struct {
++        const Self = @This();
++        const Fault = struct { at: usize, err: anyerror };
++        marks: []const Mark,
++        sink: @TypeOf(sink),
++        next: std.atomic.Value(usize) = .init(0),
++        /// no mark from here on is needed: an earlier one has failed
++        end: std.atomic.Value(usize),
++        faults: [readers_max]?Fault = @splat(null),
++
++        fn run(w: *Self, me: usize) void {
++            while (true) {
++                const i = w.next.fetchAdd(1, .monotonic);
++                if (i >= w.end.load(.monotonic)) return;
++                w.sink.mark(w.marks[i]) catch |err| {
++                    w.faults[me] = .{ .at = i, .err = err };
++                    _ = w.end.fetchMin(i, .monotonic);
++                    return;
++                };
++            }
++        }
++    };
++    var w: Work = .{ .marks = marks, .sink = sink, .end = .init(marks.len) };
++    var threads: [readers_max]?std.Thread = @splat(null);
++    const n = @max(1, @min(readers, readers_max));
++    for (threads[1..n], 1..) |*th, me| th.* = std.Thread.spawn(.{}, Work.run, .{ &w, me }) catch null; // the others check its share
++    w.run(0);
++    for (threads) |started| if (started) |th| th.join();
++    // marks are handed out in order, so every one before a failed one was checked too: the lowest is the first
++    var first: ?Work.Fault = null;
++    for (w.faults) |f| if (f) |x| {
++        if (first == null or x.at < first.?.at) first = x;
++    };
++    if (first) |f| return f.err;
++}
++
++const t = std.testing;
++
++test "every mark is checked once from any count of readers, and the first bad one in the plan's order decides" {
++    const Sink = struct {
++        seen: []std.atomic.Value(u32),
++        bad: [2]usize,
++        fn mark(s: @This(), m: Mark) !void {
++            _ = s.seen[m.k2].fetchAdd(1, .monotonic);
++            if (m.k2 == s.bad[0]) {
++                for (0..2000) |_| std.atomic.spinLoopHint(); // the later fault is found first
++                return error.First;
++            }
++            if (m.k2 == s.bad[1]) return error.Later;
++        }
++    };
++    const n = 3000;
++    const marks = try t.allocator.alloc(Mark, n);
++    defer t.allocator.free(marks);
++    for (marks, 0..) |*m, i| m.* = .{ .prefix = "", .k2 = @intCast(i), .expert = false };
++    const seen = try t.allocator.alloc(std.atomic.Value(u32), n);
++    defer t.allocator.free(seen);
++    for ([_]u32{ 1, 2, 8, 16 }) |readers| {
++        @memset(seen, .init(0));
++        try checkAll(marks, readers, Sink{ .seen = seen, .bad = .{ n, n } });
++        for (seen) |s| try t.expectEqual(@as(u32, 1), s.raw);
++        for (0..20) |_| try t.expectError(error.First, checkAll(marks, readers, Sink{ .seen = seen, .bad = .{ 1500, 1503 } }));
++        try t.expectError(error.Later, checkAll(marks, readers, Sink{ .seen = seen, .bad = .{ n, n - 1 } }));
++        try checkAll(marks[0..0], readers, Sink{ .seen = seen, .bad = .{ n, n } });
++    }
++}
++
++test "marks read from a checkpoint folder by many threads are the ones in the files, and one wrong mark is found" {
++    const pack_mod = @import("pack.zig");
++    const exl3 = @import("core").exl3_layout;
++    const a = t.allocator;
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    var arena: std.heap.ArenaAllocator = .init(a);
++    defer arena.deinit();
++    const aa = arena.allocator();
++    var marks: std.ArrayList(Mark) = .empty;
++    const Sink = struct {
++        pack: *const pack_mod.Pack,
++        fn mark(s: @This(), m: Mark) !void {
++            if (try s.pack.codebook(t.io, m.prefix) != .mul1) return error.UnsupportedCudaCodebook;
++        }
++    };
++    for (0..3) |file| {
++        var specs: std.ArrayList(pack_mod.Spec) = .empty;
++        for (0..200) |i| {
++            const prefix = try std.fmt.allocPrint(aa, "layers.{d}.ffn.experts.{d}.w1", .{ file, i });
++            try marks.append(aa, .{ .prefix = prefix, .k2 = 5, .expert = true });
++            try specs.append(aa, .{ .name = try std.fmt.allocPrint(aa, "{s}.mul1", .{prefix}), .dtype = "I32", .shape = &.{} });
++        }
++        const image = try pack_mod.image(aa, specs.items);
++        const data = image[8 + std.mem.readInt(u64, image[0..8], .little) ..];
++        for (0..200) |i| std.mem.writeInt(u32, data[4 * i ..][0..4], exl3.marker_mul1, .little);
++        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(aa, "{d}.safetensors", .{file}), .data = image });
++        if (file == 2) {
++            std.mem.writeInt(u32, data[4 * 137 ..][0..4], exl3.marker_mcg, .little);
++            try tmp.dir.writeFile(t.io, .{ .sub_path = "wrong", .data = image });
++        }
++    }
++    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
++    defer a.free(dir);
++    for ([_]bool{ true, false }) |good| {
++        if (!good) try tmp.dir.rename("wrong", tmp.dir, "2.safetensors", t.io);
++        var p = try pack_mod.Pack.open(a, t.io, dir);
++        defer p.deinit();
++        for ([_]u32{ 1, 8, 16 }) |readers| {
++            const r = checkAll(marks.items, readers, Sink{ .pack = &p });
++            if (good) try r else try t.expectError(error.UnsupportedCudaCodebook, r);
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/deepseek_v41/cuda_weights.zig
+index c1f191bea8..d0199cf126 100644
+--- a/zig/src/families/deepseek_v41/cuda_weights.zig
++++ b/zig/src/families/deepseek_v41/cuda_weights.zig
+@@ -1,5 +1,6 @@
+ //! CUDA device resources adapt the one shared named checkpoint representation.
+ const std = @import("std");
++const marks = @import("admit_marks.zig");
+ const cuda = @import("cuda");
+ const named = @import("named.zig");
+ const stacks = @import("ex_stacks.zig");
+@@ -252,26 +253,30 @@ pub fn load(w: *Weights, d: *const cuda.Driver, io: std.Io, cfg: *const @import(
+     try w.upload(d, &b);
+     @import("core").checkpoint.cache.files(io, pack.dir, pack.files.items);
+ }
+-fn admitGroup(pack: *const @import("pack.zig").Pack, io: std.Io, group: @import("plan.zig").GroupPlan) !void {
+-    if (group.form != .exl3) return; // release forms: dtypes, shapes and 32-blocks checked when planned (plan_release.zig)
+-    try admitWidth(try pack.codebook(io, group.prefix), group.form.exl3.part.group.k2());
+-    if (std.mem.indexOfScalar(u32, &cuda.qlinear.block.dense.linear_k2s, group.form.exl3.part.group.k2()) == null)
+-        return error.UnsupportedCudaWidth;
+-}
++/// One group's mark against the kernels this backend has.
++const MarkCheck = struct {
++    io: std.Io,
++    pack: *const @import("pack.zig").Pack,
++
++    pub fn mark(c: MarkCheck, m: marks.Mark) !void {
++        try admitWidth(try c.pack.codebook(c.io, m.prefix), m.k2);
++        if (m.expert) return admitExpertWidths(m.k2, m.k2);
++        if (std.mem.indexOfScalar(u32, &cuda.qlinear.block.dense.linear_k2s, m.k2) == null) return error.UnsupportedCudaWidth;
++    }
++};
+ 
+ pub fn admitPlan(io: std.Io, cfg: *const @import("config.zig").Config, pack: *const @import("pack.zig").Pack, plan: *const @import("plan.zig").Plan) !void {
+     try cfg.validateRelease();
+     if (plan.leftovers.len != 0 or pack.missing != 0) return error.UnclaimedTensor;
+-    for (plan.layers) |layer| {
+-        for (layer.groups) |group| try admitGroup(pack, io, group);
+-        for (layer.experts) |projection| switch (projection.form) {
+-            .exl3 => |x| for (x.prefixes, x.parts) |prefix, part| {
+-                try admitWidth(try pack.codebook(io, prefix), part.group.k2());
+-                try admitExpertWidths(part.group.k2(), part.group.k2());
+-            },
+-            .mxfp4 => {},
+-        };
+-    }
+-    if (plan.head) |group| try admitGroup(pack, io, group);
+-    if (plan.dspark) |draft| try admitGroup(pack, io, draft.main_proj);
++    const check: MarkCheck = .{ .io = io, .pack = pack };
++    const readers = try @import("sys").environment.read(u32, "TF_DSV41_ADMIT_READERS", 1);
++    if (readers <= 1) return marks.each(plan, check);
++    var list: marks.List = .{ .gpa = std.heap.page_allocator };
++    defer list.deinit();
++    try marks.each(plan, &list);
++    return marks.checkAll(list.items.items, readers, check);
++}
++
++test {
++    _ = marks;
+ }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 56095432bb..77c1071e74 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 135, 79, 45, 58 }, counts);
++    try t.expectEqual([4]usize{ 135, 79, 45, 59 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -228,6 +228,8 @@ test "DeepSeek strict env: prepared-only is opt-in and its selector accepts a co
+     try t.expect(!try e.value(bool, "TF_DSV41_PREPARED_ONLY", "0", false));
+     try check("TF_DSV41_PREPARED_ONLY", "1", true);
+     try check("TF_DSV41_PREPARED_ONLY", "2", false);
++    try check("TF_DSV41_ADMIT_READERS", "16", true);
++    try check("TF_DSV41_ADMIT_READERS", "3", false);
+     try check("TF_DSV41_PREPARED_READERS", "8", true);
+     try check("TF_DSV41_PREPARED_READERS", "0", false);
+     try check("TF_DSV41_PREPARED_READERS", "5", false);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index cf0cb96a8b..b2657945f0 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -5,6 +5,7 @@ const Rule = @import("environment.zig").Rule;
+ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREPARED_ONLY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0; 1 requires verified prepared images without a checkpoint)" },
+     .{ .name = "TF_DSV41_PREPARED_KEY", .scope = .dsv41, .kind = .path, .blank_default = false, .forms = "a 64-digit hexadecimal prepared folder key" },
++    .{ .name = "TF_DSV41_ADMIT_READERS", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 4, 8, 16 }, .forms = "1, 2, 4, 8 or 16 threads that check the groups' codebook marks at a start (default 1)" },
+     .{ .name = "TF_DSV41_PREPARED_READERS", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 4, 8, 16 }, .forms = "1, 2, 4, 8 or 16 threads that read a prepared file, above 1 straight from the drive (default 1)" },
+     .{ .name = "TF_DSV41_MHC_DEFER", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_COEF_LATE", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },

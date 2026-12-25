@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PLI Labs <294919726+ProprietaryLegal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:14:25 -0500
+Subject: [PATCH 223/247] dsv41 0223: TF_DSV41_TOKEN_CACHE, a request tokenizes
+ only the messages it adds or changes
+
+DeepSeek's role words are normalized added tokens, and text between them never reached the tokenizer's memo: every request tokenized the whole
+chat two to four times. The ids between two role words are kept now (32 MiB). The same ids. MEASURED: a second turn's host work 99 -> 2.6 ms.
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ zig/src/core/tokenizer/masked_test.zig        | 70 +++++++++++++++++++
+ zig/src/core/tokenizer/tokenizer.zig          | 17 +++++
+ .../deepseek_v41/env_validate_test.zig        |  2 +-
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ zig/src/server/hf_text.zig                    |  2 +
+ 7 files changed, 93 insertions(+), 1 deletion(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 19592bc8ff..2d819bba38 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -599,6 +599,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_STREAM_RB` | tool, test | other |
+ | `TF_DSV41_SYNC_EACH` | tool, test | other |
+ | `TF_DSV41_TAIL_JOIN` | tool, test | other |
++| `TF_DSV41_TOKEN_CACHE` | release, tool, test | other |
+ | `TF_DSV41_TOOL_GRAMMAR` | release, tool, test | other |
+ | `TF_DSV41_TRACE_TOKENS` | tool, test | writes-content |
+ | `TF_DSV41_TREE` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 2b1098c4aa..88f6d35d21 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -648,6 +648,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ENGRAM_WARM` | 0 or 1 |
+ | `TF_DSV41_SESSION_DISK_THREAD` | 0 or 1 (default 0). 1: kept conversations are written to and read from the drive on a thread of their own, and the ranks wait for each other in short votes; a drive slower than the link's timeout on one rank is a pause, not PeerFailed, and a drive only one rank finds full drops the conversation on every rank. Not with `TF_DSV41_SESSION_RESIDENT_GIB` |
+ | `TF_DSV41_SESSION_MARKS` | 0 or 1 (1 keeps up to two more prompt snapshots: the system block's cuts and a rewind point near the end; unset or blank: 0) |
++| `TF_DSV41_TOKEN_CACHE` | 0 or 1 (default 0). 1: the ids of the text between a chat's role tokens are kept between encodes (32 MiB, least recently used goes first), so a request tokenizes only the messages it adds or changes. DeepSeek's role words are normalized added tokens, and a gap that holds one never read the tokenizer's memo: every request tokenized the whole chat two to four times. The same ids |
+ | `TF_DSV41_STALL_EXIT_S` | whole watchdog seconds from 0 to 18446744073 (unset: no stall watchdog; blank refused) |
+ | `TF_DSV41_GM_AHEAD` | 0 or 1 (default 0). 1: the expert kernels that read a prompt ask for their weights 4 (gate/up) and 8 (down) stages ahead, into the GPU's L2 (`cp.async.bulk.prefetch.L2`, sm_90 and later); on a Spark's GB10 a layer's experts take 20 % less time. The same bits. Needs `TF_DSV41_GM_V3=1`; the 128-member gate/up of `TF_DSV41_GM_GU2` has no such kernel |
+ | `TF_DSV41_GM_GU2` | 0 or 1 |
+diff --git a/zig/src/core/tokenizer/masked_test.zig b/zig/src/core/tokenizer/masked_test.zig
+index c485d0088f..90fbeac7ab 100644
+--- a/zig/src/core/tokenizer/masked_test.zig
++++ b/zig/src/core/tokenizer/masked_test.zig
+@@ -273,3 +273,73 @@ test "request gaps keep the base commit's ids over random and adversarial texts"
+     }
+     try t.expectEqual(@as(usize, 96), cases);
+ }
++
++test "TF_DSV41_TOKEN_CACHE: a growing, edited or quoting chat has a fresh tokenizer's ids, and the messages it repeats are read back" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    // DeepSeek-V4.1's own shape: role words normalized, an empty normalizer sequence, three splits and byte-level BPE
++    const steps_json =
++        \\"normalizer": {"type": "Sequence", "normalizers": []}, "pre_tokenizer": {"type": "Sequence", "pretokenizers": [{"type": "Split", "pattern": {"Regex": "\\p{N}{1,3}"}, "behavior": "Isolated", "invert": false}, {"type": "Split", "pattern": {"Regex": "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"}, "behavior": "Isolated", "invert": false}, {"type": "Split", "pattern": {"Regex": "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"}, "behavior": "Isolated", "invert": false}, {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}]}
++    ;
++    const mini = try std.Io.Dir.cwd().readFileAlloc(t.io, "zig/src/families/deepseek_v41/fixtures/serve/mini_tokenizer.json", a, .limited(1 << 20));
++    const source = try std.mem.concat(a, u8, &.{ "{", steps_json, ",", mini[std.mem.indexOfScalar(u8, mini, '{').? + 1 ..] });
++    var kept = try tok.parse(a, source);
++    defer kept.deinit();
++    kept.memo = try tok.Memo.create(a, 1 << 20);
++    kept.between = try tok.Memo.create(a, 1 << 20);
++    var fresh = try tok.parse(a, source);
++    defer fresh.deinit();
++    const marks = [_][]const u8{ "<｜User｜>", "<｜Assistant｜>" };
++    const user = kept.specialTokenId(marks[0]).?;
++    var prng = std.Random.DefaultPrng.init(1224);
++    const r = prng.random();
++    const bits = [_][]const u8{ "the court ", "shall", " 1914", "\n\n", "  ", "'s", ", ", "§ 12(b)(6)", "你好", "é", "\xf0\x9f\x99\x82", "a", "<｜User｜>", "<｜User", "｜>", ".\r\n", "\xff" };
++    var said: [24][]const u8 = undefined;
++    for (&said) |*m| {
++        var s: std.ArrayList(u8) = .empty;
++        for (0..r.intRangeAtMost(usize, 0, 60)) |_| try s.appendSlice(a, bits[r.uintLessThan(usize, bits.len)]);
++        m.* = s.items;
++    }
++    var hits: u64 = 0;
++    for (0..200) |round| {
++        // a chat of some messages; now and then one of them is changed in the middle
++        if (round % 5 == 4) {
++            const k = r.uintLessThan(usize, said.len);
++            const at = r.uintAtMost(usize, said[k].len);
++            said[k] = try std.mem.concat(a, u8, &.{ said[k][0..at], bits[r.uintLessThan(usize, bits.len)], said[k][at..] });
++        }
++        var text: std.ArrayList(u8) = .empty;
++        var spans: std.ArrayList(tok.Span) = .empty;
++        const from = r.uintLessThan(usize, 3);
++        for (said[from..r.intRangeAtMost(usize, from + 1, said.len)], 0..) |m, i| {
++            try text.appendSlice(a, marks[i % 2]);
++            if (m.len > 0) try spans.append(a, .{ text.items.len, text.items.len + m.len });
++            try text.appendSlice(a, m);
++        }
++        const before = kept.between.?.hits;
++        const got = try kept.encodeMasked(a, text.items, spans.items);
++        try t.expectEqualSlices(u32, try fresh.encodeMasked(a, text.items, spans.items), got);
++        // only the template's own role words are role tokens, a quoted one stays text
++        var roles: usize = 0;
++        for (got) |id| roles += @intFromBool(id == user);
++        try t.expectEqual((std.mem.count(u8, text.items, marks[0]) - quoted(text.items, spans.items, marks[0])), roles);
++        // the same text with every byte the template's own: another mask, the ids of its own mask
++        try t.expectEqualSlices(u32, try fresh.encodeMasked(a, text.items, &.{}), try kept.encodeMasked(a, text.items, &.{}));
++        hits += kept.between.?.hits - before;
++    }
++    try t.expect(hits > 1000);
++}
++
++/// How many `word` in `text` lie in or across a request span.
++fn quoted(text: []const u8, spans: []const tok.Span, word: []const u8) usize {
++    var n: usize = 0;
++    var at: usize = 0;
++    while (std.mem.indexOfPos(u8, text, at, word)) |i| : (at = i + word.len) {
++        for (spans) |s| if (s[0] < i + word.len and s[1] > i) {
++            n += 1;
++            break;
++        };
++    }
++    return n;
++}
+diff --git a/zig/src/core/tokenizer/tokenizer.zig b/zig/src/core/tokenizer/tokenizer.zig
+index 2ad371a67b..c164ecd248 100644
+--- a/zig/src/core/tokenizer/tokenizer.zig
++++ b/zig/src/core/tokenizer/tokenizer.zig
+@@ -105,12 +105,15 @@ pub const Tokenizer = struct {
+     normalized_masked: Trie = .{},
+     specials: std.StringHashMapUnmanaged(void) = .empty,
+     memo: ?*Memo = null, // long segments' ids kept between encodes (null: each encode tokenizes everything)
++    /// TF_DSV41_TOKEN_CACHE: ids of the text between a gap's normalized added tokens (null: those gaps encode whole each time)
++    between: ?*Memo = null,
+     fast: ?fast_bpe.FastPath = null,
+ 
+     pub fn deinit(t: *Tokenizer) void {
+         t.vocab.deinit();
+         t.id_to_token.deinit();
+         if (t.memo) |m| m.destroy();
++        if (t.between) |m| m.destroy();
+         if (t.arena) |arena| {
+             arena.deinit();
+             t.allocator.destroy(arena);
+@@ -131,6 +134,12 @@ pub const Tokenizer = struct {
+             m.destroy();
+             t.memo = Memo.create(gpa, cap) catch null; // without a memo every encode tokenizes, which is only slower
+         }
++        if (t.between) |m| {
++            const gpa = m.gpa;
++            const cap = m.cap;
++            m.destroy();
++            t.between = Memo.create(gpa, cap) catch null;
++        }
+     }
+ 
+     /// Id of a token written out whole, such as a chat template's special token.
+@@ -294,6 +303,13 @@ pub const Tokenizer = struct {
+                 continue;
+             }
+             if (seg.end == seg.start) continue;
++            // the ids of a segment with no added token in it follow from its text and `first` alone, whatever the mask
++            const kept: ?*Memo = if (seg.end - seg.start >= @import("memo.zig").min_bytes) t.between else null;
++            const at = ids.items.len;
++            if (kept) |m| if (try m.append(normalized[seg.start..seg.end], seg.start < zero, ctx.a, ids)) {
++                if (spans.len > 0) try t.refuseAdded(ids.items[at..]);
++                continue;
++            };
+             var pieces: std.ArrayList(steps.Piece) = .empty;
+             try pieces.append(ctx.a, .{ .text = normalized[seg.start..seg.end], .first = seg.start < zero });
+             if (t.pre_tokenizer) |*p| try p.apply(ctx, &pieces);
+@@ -302,6 +318,7 @@ pub const Tokenizer = struct {
+                 try t.model.tokenize(ctx, &t.vocab, piece.text, ids);
+                 if (spans.len > 0) try t.refuseAdded(ids.items[from..]);
+             }
++            if (kept) |m| m.put(normalized[seg.start..seg.end], seg.start < zero, ids.items[at..]);
+         }
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 92a7b7b781..dca63702fc 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 145, 82, 45, 60 }, counts);
++    try t.expectEqual([4]usize{ 146, 82, 45, 60 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 320b8304f2..b78f4b151b 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -115,6 +115,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_SESSION_MARKS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1 keeps up to two more prompt snapshots: the system block's cuts and a rewind point near the end; unset or blank: 0)" },
+     .{ .name = "TF_DSV41_SESSION_REWIND", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1 resumes a changed prompt inside a longer kept one, at the page where they part; replay prefill; unset or blank: 0)" },
+     .{ .name = "TF_DSV41_SCHEMA_PROMPT", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_TOKEN_CACHE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1 keeps the ids of a chat's earlier messages between requests, the same ids; unset or blank: 0)" },
+     .{ .name = "TF_DSV41_TOOL_GRAMMAR", .scope = .dsv41, .kind = .flag, .trim = " ", .alias_of = "TENSORFOLD_TOOL_GRAMMAR", .forms = "0 or 1 (ignored while TENSORFOLD_TOOL_GRAMMAR is set)" },
+     .{ .name = "TF_DSV41_PIECE_RUNS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_REPLAY_RUNS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+diff --git a/zig/src/server/hf_text.zig b/zig/src/server/hf_text.zig
+index 5eb5d46895..247920c04e 100644
+--- a/zig/src/server/hf_text.zig
++++ b/zig/src/server/hf_text.zig
+@@ -164,6 +164,8 @@ pub const HfText = struct {
+             t.tool_source = "";
+             t.schema_prompt = try schemaPrompt(@import("sys").environment.rawText("TF_DSV41_SCHEMA_PROMPT"));
+             t.session_marks = try @import("sys").environment.read(bool, "TF_DSV41_SESSION_MARKS", false);
++            // its role words are normalized added tokens: without this no render of a chat ever reads the memo above
++            if (try @import("sys").environment.read(bool, "TF_DSV41_TOKEN_CACHE", false)) t.tok.between = try tokenizer.Memo.create(std.heap.smp_allocator, 32 << 20);
+         }
+         t.specials = try specialsOf(a, config);
+         t.eos = t.eosIds(a, model_config, generation, config, t.tok.id_to_token.tokens.items.len) catch |e| {
