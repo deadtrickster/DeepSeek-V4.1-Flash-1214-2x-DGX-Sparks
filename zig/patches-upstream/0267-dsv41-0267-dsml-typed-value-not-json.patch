@@ -1,0 +1,125 @@
+From 6714838be2e221f09279df97efecee63ec7613bf Mon Sep 17 00:00:00 2001
+From: Iliia Khaprov <i.khaprov@gmail.com>
+Date: Fri, 25 Dec 2026 12:49:21 +0100
+Subject: [PATCH] dsv41: 0139 a DSML string="false" value that is not JSON is a
+ string
+
+V4.1 writes plain strings such as 256M under string="false". The whole
+parser failed the block and kept every invoke as content, while the stream
+had already sent the call's header and key. Both now take the text as a
+JSON string, as the bare form does.
+---
+ zig/build/server.zig                     |  2 +-
+ zig/src/server/tool_dsml.zig             |  3 ++-
+ zig/src/server/tool_dsml_reply_test.zig  | 16 ++++++++++++++++
+ zig/src/server/tool_dsml_stream.zig      | 14 ++++++++------
+ zig/src/server/tool_dsml_stream_test.zig |  2 --
+ 5 files changed, 27 insertions(+), 10 deletions(-)
+
+diff --git a/zig/build/server.zig b/zig/build/server.zig
+index 670219f08..124db9951 100644
+--- a/zig/build/server.zig
++++ b/zig/build/server.zig
+@@ -267,7 +267,7 @@ pub fn toolHostTests(b: *std.Build, parser: *std.Build.Module, server: *std.Buil
+     b.step("test-tool-visibility-http-host", "Rejected tool envelopes survive actual chat JSON and SSE replies").dependOn(&http.step);
+     const glm_commit = b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{"GLM commit:"} }));
+     b.step("test-tool-glm-commit-host", "GLM envelope commitment, whole/SSE parity and kept counters without a socket").dependOn(&glm_commit.step);
+-    const stream_regressions = b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{ "tool_glm_stream_test.", "tool_stream_test.", "tool_cut_test.", "tool_json_cut_routes_test.", "tool_dsml_stream_test." } }));
++    const stream_regressions = b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{ "tool_glm_stream_test.", "tool_stream_test.", "tool_cut_test.", "tool_json_cut_routes_test.", "tool_dsml_stream_test.", "tool_dsml_reply_test." } }));
+     b.step("test-tool-stream-regressions-host", "Tool delta, GLM, DSML and length-cut regressions without devices").dependOn(&stream_regressions.step);
+     const finish = b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{"tool finish:"} }));
+     b.step("test-tool-finish-host", "A capped tool reply's finish_reason, whole and streamed, without devices").dependOn(&finish.step);
+diff --git a/zig/src/server/tool_dsml.zig b/zig/src/server/tool_dsml.zig
+index 951c48cb8..bf95f0422 100644
+--- a/zig/src/server/tool_dsml.zig
++++ b/zig/src/server/tool_dsml.zig
+@@ -468,12 +468,13 @@ pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call
+             pos = pe + pair.close.len;
+             switch (kind) {
+                 .string => try arguments.put(a, block[ns..nq], .{ .string = value }),
++                // V4.1 marks plain strings ``string="false"`` too (``256M``): text that is not JSON is that string
+                 .typed => switch (try json.parseText(a, value)) {
+                     .ok => |v| {
+                         if (!tool_params.finiteJson(value) or !tool_params.finiteDecoded(v)) return error.Invalid;
+                         try arguments.put(a, block[ns..nq], v);
+                     },
+-                    .err => return error.Invalid,
++                    .err => try arguments.put(a, block[ns..nq], .{ .string = value }),
+                 },
+                 .inferred => switch (try json.parseText(a, value)) {
+                     .ok => |v| {
+diff --git a/zig/src/server/tool_dsml_reply_test.zig b/zig/src/server/tool_dsml_reply_test.zig
+index d579eac5a..2449cf6aa 100644
+--- a/zig/src/server/tool_dsml_reply_test.zig
++++ b/zig/src/server/tool_dsml_reply_test.zig
+@@ -173,6 +173,22 @@ test "DSML parameter omitting string= parses finite JSON or string, whole and st
+     }
+ }
+ 
++test "DSML string=\"false\" value that is not JSON is a string, so both invokes parse and no markup is content" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const body = try chatBody(a, t.tools_text, ",\"max_tokens\":2000");
++    for (spellings) |*sp| {
++        const first = try t.invoke(a, sp, "lookup", &.{ .{ "q", true, "cd /tmp\necho hi" }, .{ "n", false, "256M" }, .{ "tags", false, "[1]" } });
++        const second = try t.invoke(a, sp, "write_file", &.{ .{ "path", true, "a.md" }, .{ "content", false, "plain text" } });
++        const seen = try agree(a, try std.mem.concat(a, u8, &.{ "Two at once.\n\n", try t.block(a, sp, &.{ first, second }) }), body);
++        try std.testing.expectEqual(@as(usize, 2), seen.calls);
++        try std.testing.expectEqualStrings("{\"q\":\"cd /tmp\\necho hi\",\"n\":\"256M\",\"tags\":[1]}{\"path\":\"a.md\",\"content\":\"plain text\"}", seen.args);
++        try std.testing.expect(std.mem.indexOf(u8, seen.content, "DSML") == null);
++        try std.testing.expectEqualStrings("tool_calls", seen.finish);
++    }
++}
++
+ test "DSML malformed parameter in sibling invoke rejects whole block without duplicating streamed calls (#176)" {
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
+diff --git a/zig/src/server/tool_dsml_stream.zig b/zig/src/server/tool_dsml_stream.zig
+index 07d71d49f..7bb7bf21c 100644
+--- a/zig/src/server/tool_dsml_stream.zig
++++ b/zig/src/server/tool_dsml_stream.zig
+@@ -222,12 +222,14 @@ fn value(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Err
+             if (d.param_depth == 0) {
+                 try sendValue(s, text, lt, out);
+                 if (d.typed) {
+-                    const v = switch (try json.parseText(s.a, s.buffer.items)) {
+-                        .ok => |v| v,
+-                        .err => return .rejected,
+-                    };
+-                    if (!tool_params.finiteJson(s.buffer.items) or !tool_params.finiteDecoded(v)) return .invalid;
+-                    try send(s, out, try json.stringify(s.a, v, .{ .ascii = false, .compact = true }));
++                    // as ``tool_dsml.calls``: a ``string="false"`` value that is not JSON goes out as a string
++                    switch (try json.parseText(s.a, s.buffer.items)) {
++                        .ok => |v| {
++                            if (!tool_params.finiteJson(s.buffer.items) or !tool_params.finiteDecoded(v)) return .invalid;
++                            try send(s, out, try json.stringify(s.a, v, .{ .ascii = false, .compact = true }));
++                        },
++                        .err => try send(s, out, try json.quote(s.a, s.buffer.items, .{ .ascii = false })),
++                    }
+                 } else if (d.inferred) {
+                     switch (try json.parseText(s.a, s.buffer.items)) {
+                         .ok => |v| {
+diff --git a/zig/src/server/tool_dsml_stream_test.zig b/zig/src/server/tool_dsml_stream_test.zig
+index 4fdca2564..3d26ea183 100644
+--- a/zig/src/server/tool_dsml_stream_test.zig
++++ b/zig/src/server/tool_dsml_stream_test.zig
+@@ -222,7 +222,6 @@ pub fn lateBreaks(a: Allocator, sp: *const Spelling) ![]const []const u8 {
+     for ([_][]const []const u8{
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\" string=\"yes\">a", sp.param_close, sp.invoke_close, sp.close },
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\" string=>a", sp.param_close, sp.invoke_close, sp.close },
+-        &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "n\" string=\"false\">{oops", sp.param_close, sp.param_open, "q", q, "b", sp.param_close, sp.invoke_close, sp.close },
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q", q, "<tool_call><function=lookup></function></tool_call>" }, // never closed
+         &.{ first, sp.close }, // the block closed with its invoke open
+         &.{ first, other_invoke.invoke_close, sp.close }, // another spelling's invoke closer
+@@ -280,7 +279,6 @@ test "a DSML block that breaks after a header went out: the whole reply keeps it
+     const head = try std.mem.concat(a, u8, &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\" string=\"true\">a", sp.param_close, sp.param_open });
+     const cases = [_]struct { []const u8, []const u8 }{
+         .{ try std.mem.concat(a, u8, &.{ head, "n\" string=\"yes\">3", sp.param_close, sp.invoke_close, sp.close }), "{\"q\":\"a\"" },
+-        .{ try std.mem.concat(a, u8, &.{ head, "n\" string=\"false\">{oops", sp.param_close, sp.invoke_close, sp.close }), "{\"q\":\"a\",\"n\":" },
+         .{ try std.mem.concat(a, u8, &.{ head, "n\" string=\"true\">b", sp.param_close, sp.invoke_close, sp.invoke_open, "launch\">", sp.invoke_close, sp.close }), "{\"q\":\"a\",\"n\":\"b\"}" },
+     };
+     for (cases) |case| {
+-- 
+2.53.0
+

@@ -1,0 +1,318 @@
+From 538dad5d5755c35aed5716d61ed0af385986e80e Mon Sep 17 00:00:00 2001
+From: Iliia Khaprov <i.khaprov@gmail.com>
+Date: Fri, 25 Dec 2026 12:54:10 +0100
+Subject: [PATCH] dsv41: 0140 prompt progress from round-planner pieces, in
+ llama.cpp's chunk shape
+
+A backend that fills prompts in round-planner pieces (DeepSeek V4.1 on
+TP=2) never stored fill_at, so return_progress streams got no count. The
+lane host now sends the rows to each piece's end, then the whole prompt
+before its prefilled event, as the stepped fill does.
+
+Chat and completions chunks carry llama.cpp's prompt_progress {total,
+cache, processed, time_ms} beside a choice that writes nothing, and keep
+tensorfold.progress. time_ms counts from the start of the prompt pass.
+---
+ zig/build/cuda.zig                       |  1 +
+ zig/src/core/engine_api.zig              |  5 +--
+ zig/src/core/lane_host_progress.zig      | 21 ++++++++++--
+ zig/src/core/lane_host_progress_test.zig |  9 ++++-
+ zig/src/core/lane_rounds.zig             | 10 ++++++
+ zig/src/core/lane_rounds_test.zig        |  9 ++++-
+ zig/src/server/openai.zig                |  4 +--
+ zig/src/server/prompt_progress.zig       | 42 +++++++++++++++++++-----
+ zig/src/server/prompt_progress_test.zig  |  9 ++++-
+ 9 files changed, 92 insertions(+), 18 deletions(-)
+
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 25abc6e03..71f45efae 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -537,6 +537,7 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, build_options: *st
+     const runtime_api = b.step("test-runtime-api", "Optional planner, prompt piece, proposer and halt API tests");
+     _ = @import("shard_helper.zig").attach(b, runtime_api, b.addTest(.{ .root_module = native_modules.api }), 4);
+     b.step("test-api-boundaries", "Runtime thread initialization failure regression").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native_modules.api, .filters = &.{"Failure boundaries:"} })).step);
++    b.step("test-lane-rounds-progress-host", "Round planner pieces and prompt progress on the real lane host, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native_modules.api, .filters = &.{ "a round planner", "a failed piece", "prompt progress:" } })).step);
+     b.step("test-review-api", "Ownership rollback: ownership and final batching regressions").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native_modules.api, .filters = &.{"Ownership rollback:"} })).step);
+     const check_native = nativeServer(b, cuda_target, .debug, check_cuda, check_mods.core, check_mods.lanes, check_mods.nemotron, check_mods.heat, check_mods.qwen35, check_mods.qwen_vision, check_mods.tokenizer, check_mods.living, build_options, false, null);
+     b.step("check-native-cuda-host", "Compile the real native CUDA server without kernels or GPU execution").dependOn(&check_native.step);
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 93a127afa..e724021d6 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -95,8 +95,9 @@ pub const Reason = enum { stop, length, cancelled, failed, silence };
+ pub const speech_guard = @import("speech_guard.zig");
+ 
+ pub const Stats = @import("engine_stats.zig").Stats;
+-/// ``done`` of a prompt's ``total`` rows are in the cache, ``cached`` of them restored from a kept prefix.
+-pub const Progress = struct { done: u32, total: u32, cached: u32 };
++/// ``done`` of a prompt's ``total`` rows are in the cache, ``cached`` of them restored from a kept prefix;
++/// ``time_ms`` since its prompt pass began.
++pub const Progress = struct { done: u32, total: u32, cached: u32, time_ms: u64 = 0 };
+ 
+ /// A failed reply's machine-readable cause, independent of its human-facing message.
+ pub const FailureCode = enum { handover_not_loaded };
+diff --git a/zig/src/core/lane_host_progress.zig b/zig/src/core/lane_host_progress.zig
+index 626d87b21..ee9d85d9d 100644
+--- a/zig/src/core/lane_host_progress.zig
++++ b/zig/src/core/lane_host_progress.zig
+@@ -1,7 +1,14 @@
+ //! Prompt progress for ``return_progress`` requests: a fill's rows after each call that leaves it open, then its end.
++const std = @import("std");
+ const LaneHost = @import("lane_host.zig").LaneHost;
+ const Job = LaneHost.Job;
+ 
++fn send(job: *Job, done: u32, total: u32) void {
++    const now = std.Io.Clock.awake.now(job.host.io).toNanoseconds();
++    const ms: u64 = if (now > job.began) @intCast(@divTrunc(now - job.began, std.time.ns_per_ms)) else 0;
++    LaneHost.emit(job, .{ .progress = .{ .done = done, .total = total, .cached = job.stream.cached, .time_ms = ms } });
++}
++
+ /// After a prompt call that left the pass open: its rows so far, sent when they pass the last count sent.
+ pub fn chunk(h: *const LaneHost, job: *Job) void {
+     if (!job.request.return_progress or !h.core.backend.vtable.reports_fill) return; // no `fill_at`: no honest count
+@@ -10,7 +17,17 @@ pub fn chunk(h: *const LaneHost, job: *Job) void {
+     const done = @min(@max(s.cached, s.fill_at.load(.monotonic)), total);
+     if (done <= job.progress_rows) return; // a call that moved nothing, or a requeued pass: never a count back
+     job.progress_rows = done;
+-    LaneHost.emit(job, .{ .progress = .{ .done = done, .total = total, .cached = s.cached } });
++    send(job, done, total);
++}
++
++/// A round planner's piece that left the prompt open: the rows to its ``end``; the last count waits for ``filled``.
++pub fn piece(job: *Job, end: u64) void {
++    if (!job.request.return_progress) return;
++    const total: u32 = @intCast(job.stream.prompt_len);
++    const done: u32 = @intCast(@min(@max(job.stream.cached, end), total));
++    if (done <= job.progress_rows or done >= total) return;
++    job.progress_rows = done;
++    send(job, done, total);
+ }
+ 
+ /// The pass reported: a fill that sent progress ends at its whole prompt, before the prefilled event and any token.
+@@ -18,5 +35,5 @@ pub fn filled(job: *Job) void {
+     const total: u32 = @intCast(job.stream.prompt_len);
+     if (job.progress_rows == 0 or job.progress_rows >= total) return; // filled in one call, or its end already sent
+     job.progress_rows = total;
+-    LaneHost.emit(job, .{ .progress = .{ .done = total, .total = total, .cached = job.stream.cached } });
++    send(job, total, total);
+ }
+diff --git a/zig/src/core/lane_host_progress_test.zig b/zig/src/core/lane_host_progress_test.zig
+index fcd8845ec..a71154a54 100644
+--- a/zig/src/core/lane_host_progress_test.zig
++++ b/zig/src/core/lane_host_progress_test.zig
+@@ -14,6 +14,8 @@ const Seen = struct {
+     counts: std.ArrayList(api.Progress) = .empty,
+     tokens: std.ArrayList(u32) = .empty,
+     done: std.atomic.Value(u32) = .init(0),
++    last_ms: u64 = 0,
++    backwards: bool = false, // a count's time_ms below the one before it
+ 
+     fn event(ptr: *anyopaque, _: api.Id, value: *const api.Event) void {
+         const s: *Seen = @ptrCast(@alignCast(ptr));
+@@ -21,7 +23,11 @@ const Seen = struct {
+         defer s.mutex.unlock(t.io);
+         const kind: u8 = switch (value.*) {
+             .progress => |p| blk: {
+-                s.counts.append(a, p) catch {};
++                var counted = p;
++                counted.time_ms = 0; // the counts are compared; the clock reading is checked by `sameTimes`
++                s.counts.append(a, counted) catch {};
++                if (p.time_ms < s.last_ms) s.backwards = true;
++                s.last_ms = p.time_ms;
+                 break :blk 'p';
+             },
+             .prefilled => 'c',
+@@ -57,6 +63,7 @@ const Seen = struct {
+             try t.expectEqual(total, p.total);
+             if (i > 0) try t.expect(p.done > s.counts.items[i - 1].done);
+         }
++        try t.expect(!s.backwards);
+         try t.expectEqual(total, s.counts.items[s.counts.items.len - 1].done);
+         const first_other = std.mem.indexOfNone(u8, s.kinds.items, "p") orelse return error.TestUnexpectedResult;
+         try t.expectEqual(s.counts.items.len, first_other); // every count before the prefilled event and any token
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index fc80daeca..667f2afe3 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -7,6 +7,7 @@ const lane_stream = @import("lane_stream.zig");
+ const learn = @import("lane_host_learn.zig");
+ const status = @import("lane_host_status.zig");
+ const ends = @import("lane_host_end.zig");
++const progress = @import("lane_host_progress.zig");
+ const rows_host = @import("lane_host_rows.zig");
+ const pressure = @import("lane_host_pressure.zig");
+ const load = @import("lane_host_load.zig");
+@@ -178,6 +179,13 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+                 n += 1;
+             }
+             if (n > 0) if (h.core.pieces(list[0..n])) |_| {
++                // progress before any drop below frees a job: only for jobs none of whose pieces failed
++                for (jobs[0..n], list[0..n]) |job, p| {
++                    const hurt = for (jobs[0..n], own[0..n]) |other, y| {
++                        if (other == job and y != null) break true;
++                    } else false;
++                    if (!hurt) progress.piece(job, p.end);
++                }
+                 // a piece that failed by itself: its request ends, the round's others have their rows
+                 for (jobs[0..n], own[0..n], 0..) |job, x, i| if (x) |e| {
+                     const seen = for (jobs[0..i], own[0..i]) |previous, y| {
+@@ -205,7 +213,9 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         h.core.piece(&job.stream, piece.start, piece.end, piece.save) catch |e| {
+             ends.failed(h, e);
+             dropPiece(h, job, h.words(e));
++            continue;
+         };
++        progress.piece(job, piece.end);
+     }
+     if (lend) |f| f(rd.ctx, null);
+     if (writers.failed) |e| {
+diff --git a/zig/src/core/lane_rounds_test.zig b/zig/src/core/lane_rounds_test.zig
+index 3119d2444..5ae645f7a 100644
+--- a/zig/src/core/lane_rounds_test.zig
++++ b/zig/src/core/lane_rounds_test.zig
+@@ -80,6 +80,7 @@ test "a round planner: prompts in pieces between the other streams' decode round
+     const Box = struct {
+         mutex: std.Io.Mutex = .init,
+         tokens: std.ArrayList(u32) = .empty,
++        shown: std.ArrayList(u32) = .empty, // progress counts, before any token
+         done: ?Reason = null,
+         fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
+             const b: *@This() = @ptrCast(@alignCast(ctx));
+@@ -87,6 +88,7 @@ test "a round planner: prompts in pieces between the other streams' decode round
+             defer b.mutex.unlock(std.testing.io);
+             switch (e.*) {
+                 .tokens => |t| b.tokens.appendSlice(gpa, t) catch {},
++                .progress => |p| if (b.tokens.items.len == 0 and p.total == 10 and p.cached == 0) b.shown.append(gpa, p.done) catch {},
+                 .finished => |f| b.done = f.reason,
+                 else => {},
+             }
+@@ -108,7 +110,9 @@ test "a round planner: prompts in pieces between the other streams' decode round
+     var b2: Box = .{};
+     defer b1.tokens.deinit(gpa);
+     defer b2.tokens.deinit(gpa);
+-    const r1: Request = .{ .prompt = &p1, .max_tokens = 40 };
++    defer b1.shown.deinit(gpa);
++    defer b2.shown.deinit(gpa);
++    const r1: Request = .{ .prompt = &p1, .max_tokens = 40, .return_progress = true };
+     const r2: Request = .{ .prompt = &p2, .max_tokens = 12 };
+     const e = host.engine();
+     // both queued before the first round, so the second waits whatever the scheduler does
+@@ -133,6 +137,9 @@ test "a round planner: prompts in pieces between the other streams' decode round
+     }
+     try std.testing.expectEqual(@as(usize, 40), b1.tokens.items.len);
+     try std.testing.expectEqual(@as(usize, 12), b2.tokens.items.len);
++    // return_progress: each piece's end, then the whole prompt; none for the request that did not ask
++    try std.testing.expectEqualSlices(u32, &.{ 3, 6, 9, 10 }, b1.shown.items);
++    try std.testing.expectEqual(@as(usize, 0), b2.shown.items.len);
+     // the second prompt waited queued, then ran its pieces while the first decoded
+     try std.testing.expect(pl.waits > 0 and pl.mixed >= 3);
+     try std.testing.expectEqual(@as(usize, 3 + 4), target.pieces_run);
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index b0efcd80a..af23300f2 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -484,13 +484,13 @@ pub const Run = struct {
+             s.pending.clearRetainingCapacity();
+         }
+ 
+-        /// A prompt's progress (``return_progress``) as a chunk with no choices, which a client reading choices skips.
++        /// A prompt's progress (``return_progress``) as llama.cpp's server sends it (``prompt_progress.put``).
+         fn progress(ctx: *anyopaque, p: @import("engine_api").Progress) error{Closed}!void {
+             const s: *StreamSink = @ptrCast(@alignCast(ctx));
+             if (!s.opened) return; // nothing goes before the stream's head
+             if (s.run.out.vt.progress) |own| return own(s.run.out.ctx, p);
+             const c = s.run.chunk(null, null) catch return error.Closed;
+-            @import("prompt_progress.zig").put(s.run.a, c.object, p) catch return error.Closed;
++            @import("prompt_progress.zig").put(s.run.a, c.object, p, s.run.is_chat) catch return error.Closed;
+             return s.run.emit(c);
+         }
+ 
+diff --git a/zig/src/server/prompt_progress.zig b/zig/src/server/prompt_progress.zig
+index 043e8c8b9..fab393521 100644
+--- a/zig/src/server/prompt_progress.zig
++++ b/zig/src/server/prompt_progress.zig
+@@ -1,27 +1,51 @@
+-//! A prompt's progress on a chat or completions stream (``return_progress``): a chunk with no choices.
++//! A prompt's progress on a chat or completions stream (``return_progress``): llama.cpp's ``prompt_progress`` chunk.
+ const std = @import("std");
+ const json = @import("json");
+ const api = @import("engine_api");
+ const Allocator = std.mem.Allocator;
+ 
+-/// `chunk` with an empty ``choices`` and ``tensorfold.progress``, as the usage chunk has its ``usage``.
+-pub fn put(a: Allocator, chunk: *json.Object, p: api.Progress) Allocator.Error!void {
++/// `chunk` as llama.cpp's server streams it: ``prompt_progress`` beside a choice that writes nothing (chat: a role
++/// delta with null content), and the same counts under ``tensorfold.progress``.
++pub fn put(a: Allocator, chunk: *json.Object, p: api.Progress, is_chat: bool) Allocator.Error!void {
++    const llama = try json.newObject(a);
++    try llama.put(a, "total", try json.intValue(a, p.total));
++    try llama.put(a, "cache", try json.intValue(a, p.cached));
++    try llama.put(a, "processed", try json.intValue(a, p.done));
++    try llama.put(a, "time_ms", try json.intValue(a, p.time_ms));
++    const choice = try json.newObject(a);
++    try choice.put(a, "index", .{ .int = "0" });
++    if (is_chat) {
++        const delta = try json.newObject(a);
++        try delta.put(a, "role", .{ .string = "assistant" });
++        try delta.put(a, "content", .null);
++        try choice.put(a, "delta", .{ .object = delta });
++    } else try choice.put(a, "text", .{ .string = "" });
++    try choice.put(a, "finish_reason", .null);
++    if (!is_chat) try choice.put(a, "logprobs", .null);
++    const choices = try a.alloc(json.Value, 1);
++    choices[0] = .{ .object = choice };
++    try chunk.put(a, "choices", .{ .array = choices });
++    try chunk.put(a, "prompt_progress", .{ .object = llama });
+     const counts = try json.newObject(a);
+     try counts.put(a, "done", try json.intValue(a, p.done));
+     try counts.put(a, "total", try json.intValue(a, p.total));
+     try counts.put(a, "cached", try json.intValue(a, p.cached));
+     const block = try json.newObject(a);
+     try block.put(a, "progress", .{ .object = counts });
+-    try chunk.put(a, "choices", .{ .array = &.{} });
+     try chunk.put(a, "tensorfold", .{ .object = block });
+ }
+ 
+-test "prompt progress: a chunk's choices give way to an empty list and its counts go under tensorfold.progress" {
++test "prompt progress: a chunk carries llama.cpp's prompt_progress and a choice that writes nothing" {
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+-    const chunk = (try json.parse(a, "{\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0}]}")).ok;
+-    try put(a, chunk.object, .{ .done = 512, .total = 2048, .cached = 256 });
+-    const want = "{\"id\": \"c\", \"object\": \"chat.completion.chunk\", \"choices\": [], \"tensorfold\": {\"progress\": {\"done\": 512, \"total\": 2048, \"cached\": 256}}}";
+-    try std.testing.expectEqualStrings(want, try json.stringify(a, chunk, .{}));
++    const p: api.Progress = .{ .done = 512, .total = 2048, .cached = 256, .time_ms = 75 };
++    const chat = (try json.parse(a, "{\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0}]}")).ok;
++    try put(a, chat.object, p, true);
++    try std.testing.expectEqualStrings("{\"id\": \"c\", \"object\": \"chat.completion.chunk\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": null}, \"finish_reason\": null}], " ++
++        "\"prompt_progress\": {\"total\": 2048, \"cache\": 256, \"processed\": 512, \"time_ms\": 75}, \"tensorfold\": {\"progress\": {\"done\": 512, \"total\": 2048, \"cached\": 256}}}", try json.stringify(a, chat, .{}));
++    const text = (try json.parse(a, "{\"id\":\"c\",\"object\":\"text_completion\",\"choices\":[{\"index\":0}]}")).ok;
++    try put(a, text.object, p, false);
++    try std.testing.expectEqualStrings("{\"id\": \"c\", \"object\": \"text_completion\", \"choices\": [{\"index\": 0, \"text\": \"\", \"finish_reason\": null, \"logprobs\": null}], " ++
++        "\"prompt_progress\": {\"total\": 2048, \"cache\": 256, \"processed\": 512, \"time_ms\": 75}, \"tensorfold\": {\"progress\": {\"done\": 512, \"total\": 2048, \"cached\": 256}}}", try json.stringify(a, text, .{}));
+ }
+diff --git a/zig/src/server/prompt_progress_test.zig b/zig/src/server/prompt_progress_test.zig
+index 5cf628fb3..94fda6c4a 100644
+--- a/zig/src/server/prompt_progress_test.zig
++++ b/zig/src/server/prompt_progress_test.zig
+@@ -157,7 +157,14 @@ test "prompt progress: each count streams once, in order, before the reply's fir
+                     try std.testing.expectEqual(@as(?i64, 4), c.get("cached").?.int64());
+                     try shown.append(a, c.get("done").?.int64().?);
+                     if (f.event == null) {
+-                        try std.testing.expectEqual(@as(usize, 0), f.data.get("choices").?.array.len);
++                        // llama.cpp's shape beside ours: one choice that writes nothing
++                        try std.testing.expectEqual(@as(usize, 1), f.data.get("choices").?.array.len);
++                        try std.testing.expectEqualStrings("", textOf(f));
++                        const llama = f.data.get("prompt_progress").?;
++                        try std.testing.expectEqual(@as(?i64, 32), llama.get("total").?.int64());
++                        try std.testing.expectEqual(@as(?i64, 4), llama.get("cache").?.int64());
++                        try std.testing.expectEqual(c.get("done").?.int64(), llama.get("processed").?.int64());
++                        try std.testing.expect(llama.get("time_ms") != null);
+                         try std.testing.expectEqualStrings(json.strOr(frames[0].data.get("id")), json.strOr(f.data.get("id")));
+                     }
+                 }
+-- 
+2.53.0
+
