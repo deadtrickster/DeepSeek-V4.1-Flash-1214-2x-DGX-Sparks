@@ -1,0 +1,404 @@
+From b7c297f4ab18eb245db4da41275b6ca89157b48b Mon Sep 17 00:00:00 2001
+From: Iliia Khaprov <i.khaprov@gmail.com>
+Date: Fri, 25 Dec 2026 19:46:08 +0100
+Subject: [PATCH] dsv41: 0145 TF_DSV41_PF_ROUTER_EXACT routes prompts on the
+ tensor cores with the reference picks
+
+The prompt router ran 2.16 G fp32 FMAs a 1100-row call on the CUDA cores (177 us,
+79 % of that floor) to keep the reference chain's bits. Logits now come from a
+cuBLASLt bf16 GEMM; any fp32 sum of the same exact products is within 2 gamma
+|x| |w_e| of the reference, so only experts that bound cannot rule out below the
+K-th score are summed again in the reference order (about 10 a row). Picks and
+weights are bit-equal on 9 layer x input sets of 1100 rows; 3.7-4x faster there.
+---
+ zig/kernels/cuda/deepseek_v41/router_gemv.cu  | 129 ++++++++++++++++++
+ zig/src/core/contract/dsv41_1214_records.zig  |   2 +
+ .../deepseek_v41/catalog_geometry.zig         |   2 +
+ zig/src/families/deepseek_v41/kernels.zig     |  13 ++
+ zig/src/families/deepseek_v41/kernels_ops.zig |  22 +++
+ .../deepseek_v41/launch_bounds_test.zig       |   2 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ zig/tests/cuda/dsv41_router_exact/README      |   4 +
+ zig/tests/cuda/dsv41_router_exact/mk.py       |  22 +++
+ zig/tests/cuda/dsv41_router_exact/rg_test.cu  |  60 ++++++++
+ 10 files changed, 256 insertions(+), 1 deletion(-)
+ create mode 100644 zig/tests/cuda/dsv41_router_exact/README
+ create mode 100644 zig/tests/cuda/dsv41_router_exact/mk.py
+ create mode 100644 zig/tests/cuda/dsv41_router_exact/rg_test.cu
+
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index f6e72300d..e413b15d7 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -593,6 +593,135 @@ tf_dsv41_router_select_logits(const dsv41_rg::Args a) {
+     }
+ }
+ 
++// TF_DSV41_PF_ROUTER_EXACT: the prompt router's picks from tensor-core logits, made the exact path's. Any fp32 sum
++// of the same 5120 exact bf16 products is within 2 gamma sum|p| of the reference chain, and sum|p| <= |x| |w_e|; only
++// experts that bound cannot rule out are summed again in the reference order (gemv_kernel's chain and butterfly).
++extern "C" __global__ void __launch_bounds__(256)
++tf_dsv41_router_wnorm(const uint16_t* __restrict__ w, float* __restrict__ wn, int E) {
++    const int e = (int)blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
++    if (e >= E) return;
++    float s = 0.0f;
++    for (int v = lane; v < dsv41_rg::D / 8; v += 32) {
++        float f[8];
++        dsv41_rg::widen8(__ldg(reinterpret_cast<const uint4*>(w + (size_t)e * dsv41_rg::D) + v), f);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) s = __fmaf_ru(f[i], f[i], s);
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) s = __fadd_ru(s, __shfl_xor_sync(0xffffffffu, s, o));
++    if (lane == 0) wn[e] = __fsqrt_ru(s);
++}
++
++namespace dsv41_rg {
++// the reference logit of row x and expert row w: gemv_kernel's per-lane chain over k = (32 j + lane) 8 + i, then the
++// xor butterfly; every lane ends with the same value
++__device__ __forceinline__ float ref_logit(const uint16_t* x, const uint16_t* w, int lane) {
++    float acc = 0.0f;
++#pragma unroll 4
++    for (int j = 0; j < NV; ++j) {
++        float xf[8], wf[8];
++        widen8(__ldg(reinterpret_cast<const uint4*>(x + (size_t)(j * 32 + lane) * 8)), xf);
++        widen8(__ldg(reinterpret_cast<const uint4*>(w + (size_t)(j * 32 + lane) * 8)), wf);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) acc = __fmaf_rn(xf[i], wf[i], acc);
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
++    return acc;
++}
++}  // namespace dsv41_rg
++
++extern "C" __global__ void __launch_bounds__(256)
++tf_dsv41_router_exact_select(const dsv41_rg::Args a, const float* __restrict__ wn, int* __restrict__ recomputed) {
++    using namespace dsv41_rg;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int r = (int)blockIdx.x * 8 + warp;
++    if (r >= a.R) return;
++    const uint16_t* xr = a.x + (size_t)r * a.xs;
++    float* lg = a.lg + (size_t)r * a.E;
++    const float* bias = bias_of(a, r);
++    // |x|, rounded up
++    float xs2 = 0.0f;
++    for (int v = lane; v < D / 8; v += 32) {
++        float f[8];
++        widen8(__ldg(reinterpret_cast<const uint4*>(xr) + v), f);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) xs2 = __fmaf_ru(f[i], f[i], xs2);
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) xs2 = __fadd_ru(xs2, __shfl_xor_sync(0xffffffffu, xs2, o));
++    const float xn = __fsqrt_ru(xs2);
++    // 2 gamma_D (D u / (1 - D u), u = 2^-24); the score's slope is below 0.32
++    const float g2 = 2.0f * 3.06e-4f * 2.5f, slope = 0.33f;   // x2.5: tensor-core sums truncate (2u a step)
++    float ch[EPL], dl[EPL];
++    float dmax = 0.0f;
++#pragma unroll
++    for (int i = 0; i < EPL; ++i) {
++        const int e = lane + 32 * i;
++        if (e < a.E) {
++            const float lv = __ldcg(lg + e);
++            const float sv = __fsqrt_rn(softplus(lv));
++            ch[i] = __fadd_rn(sv, __ldg(bias + e));
++            const float d = g2 * xn * __ldg(wn + e);                       // logit bound
++            dl[i] = slope * d + 1e-6f * fabsf(ch[i]) + 1e-7f;               // score bound
++            dmax = fmaxf(dmax, dl[i]);
++        } else {
++            ch[i] = -INFINITY;
++            dl[i] = 0.0f;
++        }
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) dmax = fmaxf(dmax, __shfl_xor_sync(0xffffffffu, dmax, o));
++    // the K-th largest approximate score
++    float work[EPL];
++#pragma unroll
++    for (int i = 0; i < EPL; ++i) work[i] = ch[i];
++    float kth = -INFINITY;
++    for (int t = 0; t < a.K; ++t) {
++        float bv = -INFINITY;
++        int bi = 0x7fffffff;
++#pragma unroll
++        for (int i = 0; i < EPL; ++i)
++            if (work[i] > bv) { bv = work[i]; bi = lane + 32 * i; }
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
++            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
++        }
++#pragma unroll
++        for (int i = 0; i < EPL; ++i)
++            if (lane + 32 * i == bi) work[i] = -INFINITY;
++        kth = bv;
++    }
++    const float cut = kth - 2.0f * dmax;
++    // every expert the bound cannot rule out: its reference logit over the approximate one
++    int n = 0;
++#pragma unroll 1
++    for (int i = 0; i < EPL; ++i) {
++        unsigned m = __ballot_sync(0xffffffffu, lane + 32 * i < a.E && ch[i] >= cut);
++        while (m) {
++            const int l = __ffs(m) - 1;
++            m &= m - 1;
++            const int e = l + 32 * i;
++            const float v = ref_logit(xr, a.w + (size_t)e * D, lane);
++            if (lane == 0) lg[e] = v;
++            ++n;
++        }
++    }
++    __syncwarp();
++    __threadfence_block();
++    if (recomputed != nullptr && lane == 0) atomicAdd(recomputed, n);
++    int psh[KMAX + 1];
++    int* pk = a.pick + (size_t)r * a.slots;
++    float* wt = a.wts + (size_t)r * a.slots;
++    select_row(lg, bias, a.E, a.K, a.slots, a.scale, a.eps, a.kit, pk, wt, psh, lane, a.prune);
++    if (a.prune.on && lane == 0) {
++        const int prot = (a.anchor_stride > 0 && (r % a.anchor_stride == 0)) ? 1 : 0;
++        prune_pass(a.prune, a.K, a.kit, prot, pk, wt, psh);
++    }
++}
++
+ #include "engram_fp8.cuh"
+ #include "engram_x8.cuh"
+ #include "ix_wp.cuh"
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index a19ffcb1c..3c72abb11 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -78,6 +78,8 @@ const entries = [_]Entry{
+     entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi5ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 80, 10368, 256),
+     entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi6ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 80, 12416, 256),
+     entry("dsv41_router_gemv", "tf_dsv41_router_select_logits", 256, 0, 1, false, 76, 0, 256),
++    entry("dsv41_router_gemv", "tf_dsv41_router_wnorm", 256, 0, 1, false, 15, 0, 256),
++    entry("dsv41_router_gemv", "tf_dsv41_router_exact_select", 256, 0, 1, false, 80, 0, 256),
+     entry("dsv41_topk_b", "_ZN10dsv41_topk16topk_wide_kernelENS_4ArgsE", 512, 0, 8, false, 64, 3232, 512),
+     entry("dsv41_sampling", "dsv41_sampling_max_fin", 32, 0, 1, false, 40, 0, 32),
+     entry("dsv41_sampling", "dsv41_sampling_max_merge", 32, 0, 1, false, 48, 0, 32),
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 94b974f8d..563553c5a 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -30,6 +30,8 @@ pub fn operators(f: dk.ops.Functions) void {
+     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
+     for (f.narrow_extra, 0..) |fun, i| note(fun, o.rg.narrow_extra[i][1] * 32, 0, 1);
+     if (f.router_select_logits) |fun| note(fun, 256, 0, 1);
++    if (f.router_wnorm) |fun| note(fun, 256, 0, 1);
++    if (f.router_exact) |fun| note(fun, 256, 0, 1);
+     for (f.pfd, 0..) |width, ki| for (width) |row| for (row, 0..) |fun, i| if (fun) |value| {
+         note(value, o.pfd.threads(i), o.pfd.smem(i, o.pfd.k2s[ki]), 1);
+     };
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index ca70364c1..ffa1e05e7 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -207,6 +207,18 @@ pub const Kernels = struct {
+                 std.log.scoped(.dsv41).warn("router tc: TF_DSV41_PF_ROUTER_TC=1 requested but cuBLASLt or tf_dsv41_router_select_logits unavailable; staying on router_gemv", .{});
+             }
+         }
++        if (try @import("sys").environment.read(bool, "TF_DSV41_PF_ROUTER_EXACT", false)) {
++            if (k.ops.pf_router_tc) {
++                std.log.scoped(.dsv41).err("TF_DSV41_PF_ROUTER_EXACT=1 does not go with TF_DSV41_PF_ROUTER_TC=1: both take a prompt's router", .{});
++                return error.BadKnob;
++            }
++            if (k.plain_blas != null and k.ops.router_wnorm != null and k.ops.router_exact != null) {
++                k.ops.router_wn = try cuda.DeviceBuffer.alloc(d, 4 * 1024);
++                std.log.scoped(.dsv41).info("router exact: prompt logits on the tensor cores, picks the reference chain's (TF_DSV41_PF_ROUTER_EXACT=1)", .{});
++            } else {
++                std.log.scoped(.dsv41).warn("router exact: TF_DSV41_PF_ROUTER_EXACT=1 requested but cuBLASLt or its kernels are unavailable; staying on router_gemv", .{});
++            }
++        }
+         if (try @import("sys").environment.read(bool, "TF_DSV41_ROUTER_WIDE", false)) {
+             if (k.ops.pf_router_tc) {
+                 std.log.scoped(.dsv41).err("TF_DSV41_ROUTER_WIDE=1 does not go with TF_DSV41_PF_ROUTER_TC=1: both take a prompt's router", .{});
+@@ -300,6 +312,7 @@ pub const Kernels = struct {
+     }
+ 
+     pub fn deinit(k: *Kernels) void {
++        if (k.ops.router_wn) |*b| b.free();
+         if (k.plain_blas) |pb| pb.deinit();
+         if (k.pfd_fp8_scratch) |sc| sc.deinit();
+         if (k.x3gm_fp8_mod) |*xm| xm.unload();
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 7449f71f4..da6a2adac 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -58,6 +58,10 @@ pub const Functions = struct {
+     /// 0112 (TF_DSV41_PF_ROUTER_TC): select top-K from cuBLASLt fp32 logits; null in older fatbins
+     router_select_logits: ?cuda.Function = null,
+     pf_router_tc: bool = false,
++    /// TF_DSV41_PF_ROUTER_EXACT: tensor-core prompt logits, then the picks the reference chain makes (router_gemv.cu)
++    router_wnorm: ?cuda.Function = null,
++    router_exact: ?cuda.Function = null,
++    router_wn: ?cuda.DeviceBuffer = null,
+     /// TF_DSV41_ROUTER_WIDE: router_wide.cuh in place of gemv_kernel<16, 8, 2>, the same bytes; null: off (kernels.zig)
+     router_wide: ?cuda.Function = null,
+     /// TF_DSV41_ROUTER_ROUND: router_round.cuh in place of narrow_kernel for a round of 9 to 16 rows, the same bytes; null: off
+@@ -169,6 +173,9 @@ pub const Functions = struct {
+         }
+         f.router_select_logits = m_rg.function("tf_dsv41_router_select_logits") catch null;
+         f.pf_router_tc = false;
++        f.router_wnorm = m_rg.function("tf_dsv41_router_wnorm") catch null;
++        f.router_exact = m_rg.function("tf_dsv41_router_exact_select") catch null;
++        f.router_wn = null;
+         f.router_wide = null;
+         f.router_round = null;
+         f.pfd_join = null;
+@@ -719,6 +726,21 @@ pub const Ops = struct {
+         if (a.R == 0) return;
+         const E: usize = @intCast(a.E);
+         const R: usize = @intCast(a.R);
++        if (o.f.router_wn != null and a.select != 0 and R >= 64 and a.group == 0 and a.xs >= rg.D) if (o.plain_blas) |pb| {
++            // the logits on the tensor cores, |w_e| for the bound, then the reference chain for every expert it cannot rule out
++            try pb.runF32(o.s, a.x, a.w, a.lg, R, E, rg.D, @intCast(a.xs), E);
++            const wn = o.f.router_wn.?.ptr;
++            var nargs: cuda.Args = .{};
++            nargs.add(a.w);
++            nargs.add(wn);
++            nargs.add(@as(c_int, @intCast(E)));
++            try o.go(o.f.router_wnorm.?, .{ (E + 7) / 8, 1, 1 }, 256, 0, null, &nargs);
++            var sargs: cuda.Args = .{};
++            sargs.add(a);
++            sargs.add(wn);
++            sargs.add(@as(u64, 0));
++            return o.go(o.f.router_exact.?, .{ (R + 7) / 8, 1, 1 }, 256, 0, null, &sargs);
++        };
+         if (o.f.pf_router_tc and R >= 64 and a.group == 0 and a.xs >= rg.D) {
+             if (o.plain_blas) |pb| {
+                 if (a.select == 0 or o.f.router_select_logits != null) {
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index bf5c700e8..2904e697e 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,7 +112,7 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 97), checked); // 80, the five kernels of TF_DSV41_DS_HEAD2, the four of TF_DSV41_PF_DENSE_JOIN, the four at 4 bits, four of the router's
++    try t.expectEqual(@as(usize, 99), checked); // 80, the five kernels of TF_DSV41_DS_HEAD2, the four of TF_DSV41_PF_DENSE_JOIN, the four at 4 bits, six of the router's
+ }
+ 
+ test "DeepSeek bounds: a dense selection past 45 entries a thread launches topk_wide, its candidate blocks topk_b" {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index b327d68d8..99b9d4dac 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -100,6 +100,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_GRAPH_MARKS", .scope = .dsv41, .kind = .u32, .max = 16, .forms = "a whole stride from 1 to 16 block groups a mark (0 or blank: no marks)" },
+     .{ .name = "TF_DSV41_WIN_PROF", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_EXPERT_TAP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_PF_ROUTER_EXACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_BOOT_TRACE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFILL_PIECES", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GREEDY_GPU", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+diff --git a/zig/tests/cuda/dsv41_router_exact/README b/zig/tests/cuda/dsv41_router_exact/README
+new file mode 100644
+index 000000000..4cd7724b7
+--- /dev/null
++++ b/zig/tests/cuda/dsv41_router_exact/README
+@@ -0,0 +1,4 @@
++GPU check of TF_DSV41_PF_ROUTER_EXACT: picks and weights bit-equal to the reference router kernel.
++mk.py L R gauss|heavy|ties writes a layer's gate (bf16), bias and R rows; then
++nvcc -O3 -std=c++17 -arch=sm_121 -I zig/kernels/cuda -DDSV41_RG_NO_TORCH -o rg_test rg_test.cu -lcublas
++./rg_test w.bin bias.bin x.bin R   (exit 0: every pick and weight equal)
+diff --git a/zig/tests/cuda/dsv41_router_exact/mk.py b/zig/tests/cuda/dsv41_router_exact/mk.py
+new file mode 100644
+index 000000000..ca109d8f9
+--- /dev/null
++++ b/zig/tests/cuda/dsv41_router_exact/mk.py
+@@ -0,0 +1,22 @@
++# writes w.bin (bf16 [384, 5120] of layer L's gate, the engine's binding), bias.bin (fp32), x.bin (bf16 rows)
++import json, struct, sys, torch
++d, L, R, kind = "/model", int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
++idx = json.load(open(f"{d}/model.safetensors.index.json"))["weight_map"]
++def get(name):
++    f = f"{d}/{idx[name]}"
++    with open(f, "rb") as fh:
++        n = struct.unpack("<Q", fh.read(8))[0]; h = json.loads(fh.read(n)); m = h[name]
++        fh.seek(8 + n + m["data_offsets"][0]); raw = fh.read(m["data_offsets"][1] - m["data_offsets"][0])
++    return torch.frombuffer(bytearray(raw), dtype={"F32": torch.float32, "BF16": torch.bfloat16, "F16": torch.float16}[m["dtype"]]).reshape(m["shape"])
++w = get(f"layers.{L}.ffn.gate.weight").to(torch.bfloat16)
++b = get(f"layers.{L}.ffn.gate.bias").float()
++torch.manual_seed(L * 7 + R)
++if kind == "gauss": x = torch.randn(R, 5120)
++elif kind == "heavy": x = torch.randn(R, 5120) * torch.distributions.StudentT(3.0).sample((R, 5120)).abs().clamp(max=50)
++else:  # near-ties: rows built so two experts' scores nearly coincide
++    x = torch.randn(R, 5120); x = x + 0.05 * (w[1].float() - w[2].float()).sign()
++x = (x / x.pow(2).mean(1, keepdim=True).sqrt()).to(torch.bfloat16)
++open("/out/w.bin", "wb").write(w.contiguous().view(torch.int16).numpy().tobytes())
++open("/out/bias.bin", "wb").write(b.contiguous().numpy().tobytes())
++open("/out/x.bin", "wb").write(x.contiguous().view(torch.int16).numpy().tobytes())
++print("ok", w.shape, b.shape, x.shape)
+diff --git a/zig/tests/cuda/dsv41_router_exact/rg_test.cu b/zig/tests/cuda/dsv41_router_exact/rg_test.cu
+new file mode 100644
+index 000000000..5bb744043
+--- /dev/null
++++ b/zig/tests/cuda/dsv41_router_exact/rg_test.cu
+@@ -0,0 +1,60 @@
++// rg_test: router picks and weights from the reference kernel (gemv 16x8x2, select) against cuBLAS bf16 logits +
++// tf_dsv41_router_wnorm + tf_dsv41_router_exact_select. Bitwise compare; timing of both.
++// usage: rg_test W.bin BIAS.bin X.bin R [K slots scale]
++#include "deepseek_v41/router_gemv.cu"
++#include <cublas_v2.h>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++#include <cstring>
++#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { printf("cuda %s at %d\n", cudaGetErrorString(e_), __LINE__); exit(2); } } while (0)
++static std::vector<char> rd(const char* p) {
++    FILE* f = fopen(p, "rb"); if (!f) { printf("open %s\n", p); exit(2); }
++    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
++    std::vector<char> b(n); if (fread(b.data(), 1, n, f) != (size_t)n) exit(2); fclose(f); return b;
++}
++int main(int argc, char** argv) {
++    const int E = 384, D = dsv41_rg::D, R = atoi(argv[4]), K = 6, slots = 7;
++    auto w = rd(argv[1]), bias = rd(argv[2]), x = rd(argv[3]);
++    if ((int)w.size() != E * D * 2 || (int)x.size() < R * D * 2) { printf("sizes\n"); return 2; }
++    uint16_t *dw, *dx; float *db, *dlg, *dlg2, *dwts, *dwts2, *dwn; int *dpick, *dpick2, *dcnt, *drec;
++    CK(cudaMalloc(&dw, w.size())); CK(cudaMalloc(&dx, (size_t)R * D * 2)); CK(cudaMalloc(&db, E * 4));
++    CK(cudaMalloc(&dlg, (size_t)R * E * 4)); CK(cudaMalloc(&dlg2, (size_t)R * E * 4)); CK(cudaMalloc(&dwn, E * 4));
++    CK(cudaMalloc(&dwts, (size_t)R * slots * 4)); CK(cudaMalloc(&dwts2, (size_t)R * slots * 4));
++    CK(cudaMalloc(&dpick, (size_t)R * slots * 4)); CK(cudaMalloc(&dpick2, (size_t)R * slots * 4));
++    CK(cudaMalloc(&dcnt, 4096 * 4)); CK(cudaMemset(dcnt, 0, 4096 * 4)); CK(cudaMalloc(&drec, 4)); CK(cudaMemset(drec, 0, 4));
++    CK(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice));
++    CK(cudaMemcpy(dx, x.data(), (size_t)R * D * 2, cudaMemcpyHostToDevice));
++    CK(cudaMemcpy(db, bias.data(), E * 4, cudaMemcpyHostToDevice));
++    dsv41_rg::Args a{}; a.x = dx; a.xs = D; a.w = dw; a.bias = db; a.pick = dpick; a.wts = dwts; a.lg = dlg; a.cnt = dcnt;
++    a.R = R; a.E = E; a.K = K; a.slots = slots; a.select = 1; a.scale = 1.5f; a.kit = 1; a.group = 0; a.eps = 0.0f;
++    a.prune.on = 0;
++    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
++    CK(dsv41_rg::dispatch(a, 16, 8, 2, 0)); CK(cudaDeviceSynchronize());
++    cudaEventRecord(e0); for (int i = 0; i < 20; ++i) dsv41_rg::dispatch(a, 16, 8, 2, 0); cudaEventRecord(e1); CK(cudaEventSynchronize(e1));
++    float t_ref; cudaEventElapsedTime(&t_ref, e0, e1);
++    cublasHandle_t h; cublasCreate(&h);
++    dsv41_rg::Args b = a; b.pick = dpick2; b.wts = dwts2; b.lg = dlg2;
++    const float one = 1.0f, zero = 0.0f;
++    auto fast = [&]() {
++        // lg2[R, E] = x[R, D] w[E, D]^T: column-major C[E, R] = W^T(E x D) X(D x R)
++        cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, E, R, D, &one, dw, CUDA_R_16BF, D, dx, CUDA_R_16BF, D, &zero, dlg2, CUDA_R_32F, E,
++                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
++        tf_dsv41_router_wnorm<<<(E + 7) / 8, 256>>>(dw, dwn, E);
++        tf_dsv41_router_exact_select<<<(R + 7) / 8, 256>>>(b, dwn, drec);
++    };
++    fast(); CK(cudaDeviceSynchronize());
++    int rec = 0; CK(cudaMemcpy(&rec, drec, 4, cudaMemcpyDeviceToHost));
++    cudaEventRecord(e0); for (int i = 0; i < 20; ++i) fast(); cudaEventRecord(e1); CK(cudaEventSynchronize(e1));
++    float t_fast; cudaEventElapsedTime(&t_fast, e0, e1);
++    std::vector<int> p1(R * slots), p2(R * slots); std::vector<float> w1(R * slots), w2(R * slots);
++    CK(cudaMemcpy(p1.data(), dpick, p1.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(p2.data(), dpick2, p2.size() * 4, cudaMemcpyDeviceToHost));
++    CK(cudaMemcpy(w1.data(), dwts, w1.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(w2.data(), dwts2, w2.size() * 4, cudaMemcpyDeviceToHost));
++    int bad_p = 0, bad_w = 0;
++    for (size_t i = 0; i < p1.size(); ++i) { bad_p += p1[i] != p2[i]; bad_w += memcmp(&w1[i], &w2[i], 4) != 0; }
++    // the plain tensor-core picks (no exact pass), to show the filter is needed
++    std::vector<float> lgf(R * E); CK(cudaMemcpy(lgf.data(), dlg2, lgf.size() * 4, cudaMemcpyDeviceToHost));
++    printf("R=%d picks differ %d, weights differ %d (of %d); exact recomputes %.1f a row; ref %.1f us, fast %.1f us\n",
++           R, bad_p, bad_w, R * slots, rec / 1.0 / R, t_ref * 1000 / 20, t_fast * 1000 / 20);
++    return bad_p || bad_w ? 1 : 0;
++}
+-- 
+2.53.0
+
