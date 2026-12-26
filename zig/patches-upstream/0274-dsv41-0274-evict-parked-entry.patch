@@ -1,0 +1,80 @@
+From ee2b801ad3388ee7137a0d2f14e443bb38bda55b Mon Sep 17 00:00:00 2001
+From: Iliia Khaprov <i.khaprov@gmail.com>
+Date: Sat, 26 Dec 2026 02:07:08 +0100
+Subject: [PATCH] dsv41: 0146 a spill that names an entry already parked lets
+ it be instead of failing the pair
+
+Two admissions of one round can plan the same coldest RAM entries. The
+first parks one; the second's evict reached beginPark on an entry no longer
+in RAM, NotParkable failed the round, and the follower died on it (Mia
+12-26 02:02 under 16 concurrent clients). evict is a no-op for entries out
+of RAM or with a job, and applyAdmit skips ids the index no longer holds.
+---
+ .../families/deepseek_v41/sessions_gpu.zig    |  5 ++++-
+ zig/src/sessions/store.zig                    |  3 ++-
+ zig/src/sessions/store_test.zig               | 22 +++++++++++++++++++
+ 3 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 5f8f515ef..8184f31c9 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -667,7 +667,10 @@ pub const Sessions = struct {
+     }
+ 
+     fn applyAdmit(s: *Sessions, need: u32, spills: []const u32) !void {
+-        for (spills) |id| _ = try s.store.evict(id);
++        // two admissions of one round may plan the same coldest entries: one that left already is skipped on every rank
++        for (spills) |id| if (s.store.index.has(id)) {
++            _ = try s.store.evict(id);
++        };
+         if (spills.len > 0) try s.settleParks();
+         s.stats.spills += spills.len;
+         s.kx.slot.reserve(need);
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index b49945f63..b3d838000 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -470,7 +470,8 @@ pub const Store = struct {
+     /// Lets go of a RAM entry: dropped when covered, parked if the tier takes it, else dropped; returns a started park.
+     pub fn evict(s: *Store, id: u32) !?*Job {
+         const e = s.index.get(id);
+-        if (e.extra.job != null) return null;
++        // already out of RAM (an earlier spill of the same plan parked or dropped it) or being written: nothing to let go
++        if (!e.ram or e.extra.job != null) return null;
+         if (s.policy.skip_covered and (e.extra.covered_by or s.index.covered(id, .any))) {
+             const pos = e.pos;
+             const key = e.key;
+diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
+index 1cd5c7601..a6ba0f61e 100644
+--- a/zig/src/sessions/store_test.zig
++++ b/zig/src/sessions/store_test.zig
+@@ -705,3 +705,25 @@ test "a planned stop: idle chats listed newest first, parked, and a restart's sc
+     const s = try r.pool.newSlot(64 * page);
+     try testing.expectEqualStrings("disk", try turn(gpa, &r, s, 1, a));
+ }
++
++test "a spill list naming an entry twice: the second evict finds it parked and lets it be (NotParkable took the pair down)" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmpRoot(gpa, &tmp, "evict-twice");
++    defer gpa.free(root);
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{});
++    defer r.deinit();
++    const slot = try r.pool.newSlot(64 * page);
++    const ids = try chatIds(gpa, 1, 5 * page);
++    defer gpa.free(ids);
++    _ = try turn(gpa, &r, slot, 1, ids);
++    const id = r.store.oldest;
++    try testing.expect(id != store_mod.none and r.store.entry(id).ram);
++    // two admissions of one round planned the same coldest entry: the first parks it (sync), the second must not fail
++    try testing.expectEqual(@as(?*@import("jobs.zig").Job, null), try r.store.evict(id));
++    try testing.expect(!r.store.entry(id).ram and r.store.entry(id).extra.file);
++    try testing.expectEqual(@as(?*@import("jobs.zig").Job, null), try r.store.evict(id));
++    try testing.expectEqual(@as(u64, 1), r.store.stats.parks);
++}
+-- 
+2.53.0
+
